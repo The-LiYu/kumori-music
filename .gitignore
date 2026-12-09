@@ -1,0 +1,10 @@
+/target/
+/dist/
+*.exe
+*.pdb
+library.json
+session.dat
+lastfm.dat
+audio-cache/
+.env
+.env.*

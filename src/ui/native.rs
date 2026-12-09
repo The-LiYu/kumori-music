@@ -1,0 +1,3089 @@
+#[path = "pages.rs"]
+mod pages;
+
+use super::*;
+use std::time::Instant;
+use std::{collections::HashMap, os::windows::ffi::OsStringExt};
+
+const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+const BG: u32 = rgb(34, 34, 34);
+const SIDEBAR: u32 = rgb(37, 37, 37);
+const PANEL: u32 = rgb(38, 38, 38);
+const CONTROL: u32 = rgb(50, 50, 50);
+const HOVER: u32 = rgb(58, 58, 58);
+const BORDER: u32 = rgb(65, 65, 65);
+const TEXT: u32 = rgb(255, 255, 255);
+const MUTED: u32 = rgb(176, 176, 176);
+const DISABLED: u32 = rgb(116, 116, 116);
+const ACCENT: u32 = rgb(51, 94, 234);
+const PINK: u32 = rgb(255, 109, 159);
+const INK: u32 = rgb(16, 30, 57);
+const SELECTED: u32 = rgb(45, 55, 83);
+const TBM_GETPOS: u32 = WM_USER;
+const RELEASE_TIMER: usize = 3;
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain([0]).collect()
+}
+
+unsafe fn caption(hwnd: HWND, value: &str) {
+    SetWindowTextW(hwnd, wide(value).as_ptr());
+}
+
+unsafe fn value(hwnd: HWND) -> String {
+    let length = GetWindowTextLengthW(hwnd);
+    if length <= 0 {
+        return String::new();
+    }
+    let mut buffer = vec![0; length as usize + 1];
+    let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), length + 1);
+    String::from_utf16_lossy(&buffer[..copied.max(0) as usize])
+}
+
+pub struct Row([Vec<u16>; 4]);
+
+impl Row {
+    pub fn new(track: &Track) -> Self {
+        let artist = if track.artist.is_empty() {
+            "—"
+        } else {
+            &track.artist
+        };
+        let album = if track.album.is_empty() {
+            "—"
+        } else {
+            &track.album
+        };
+        let time = if track.milliseconds == 0 {
+            "—".into()
+        } else {
+            music::time(track.milliseconds)
+        };
+        Self([wide(&track.name), wide(artist), wide(album), wide(&time)])
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Geometry {
+    width: i32,
+    height: i32,
+    main: i32,
+    right: i32,
+    footer: i32,
+    lyrics: bool,
+}
+
+struct Visual {
+    dpi: i32,
+    font: HFONT,
+    large: HFONT,
+    bold: HFONT,
+    small: HFONT,
+    digits: HFONT,
+    cjk: [HFONT; 4],
+    layout: Geometry,
+    view: View,
+    title: String,
+    count: usize,
+    empty: String,
+    now: String,
+    artist: String,
+    provider: String,
+    status: String,
+    duration: String,
+    position: String,
+    volume: i32,
+    lyrics: Vec<LyricLine>,
+    lyric_active: Option<usize>,
+    lyric_hover: Option<usize>,
+    lyric_scroll: Option<usize>,
+    lyric_translation: bool,
+    lyrics_surface: u32,
+    album: String,
+    liked_now: bool,
+    detail: Option<pages::Detail>,
+    audio_retry: bool,
+    playing: bool,
+    auth_method: LoginMethod,
+    account: Option<String>,
+    avatar: Option<Cover>,
+    qr: Option<(i32, Vec<bool>)>,
+    back: bool,
+    home_sections: Vec<Section>,
+    covers: HashMap<u64, Cover>,
+    track_cover: Option<Cover>,
+    scroll: i32,
+    tile_hover: Option<u64>,
+    explore_feed: HomeFeed,
+    shuffle: bool,
+    cloud: bool,
+}
+
+impl Default for Visual {
+    fn default() -> Self {
+        Self {
+            dpi: 96,
+            font: null_mut(),
+            large: null_mut(),
+            bold: null_mut(),
+            small: null_mut(),
+            digits: null_mut(),
+            cjk: [null_mut(); 4],
+            layout: Geometry::default(),
+            view: View::Local,
+            title: String::new(),
+            count: 0,
+            empty: String::new(),
+            now: "尚未播放".into(),
+            artist: String::new(),
+            provider: String::new(),
+            status: String::new(),
+            duration: "0:00".into(),
+            position: "0:00".into(),
+            volume: 75,
+            lyrics: Vec::new(),
+            lyric_active: None,
+            lyric_hover: None,
+            lyric_scroll: None,
+            lyric_translation: true,
+            lyrics_surface: pages::lyrics_color(None),
+            album: String::new(),
+            liked_now: false,
+            detail: None,
+            audio_retry: false,
+            playing: false,
+            auth_method: LoginMethod::Qr,
+            account: None,
+            avatar: None,
+            qr: None,
+            back: false,
+            home_sections: Vec::new(),
+            covers: HashMap::new(),
+            track_cover: None,
+            scroll: 0,
+            tile_hover: None,
+            explore_feed: HomeFeed::Recommended,
+            shuffle: false,
+            cloud: false,
+        }
+    }
+}
+
+thread_local! {
+    static VISUAL: RefCell<Visual> = RefCell::new(Visual::default());
+    static ROWS: RefCell<Vec<Row>> = const { RefCell::new(Vec::new()) };
+    static EDIT_BRUSH: Cell<HBRUSH> = Cell::new(unsafe { CreateSolidBrush(CONTROL) });
+    static PALETTE: Cell<(bool, Accent)> = const { Cell::new((false, Accent::Mint)) };
+    static POINTER: Cell<HWND> = const { Cell::new(null_mut()) };
+    static PRESSED: Cell<HWND> = const { Cell::new(null_mut()) };
+    static RELEASE: Cell<Option<(HWND, Instant)>> = const { Cell::new(None) };
+}
+
+pub struct Native {
+    pub window: HWND,
+    pub query: HWND,
+    pub list: HWND,
+    pub seek: HWND,
+    pub volume: HWND,
+    user: HWND,
+    password: HWND,
+    code: HWND,
+    buttons: Vec<(i32, HWND)>,
+    show_lyrics: bool,
+}
+
+impl Native {
+    pub unsafe fn new(window: HWND, volume: i32) -> Self {
+        for font in [
+            include_bytes!("../../assets/fonts/Barlow-Regular.ttf").as_slice(),
+            include_bytes!("../../assets/fonts/Barlow-SemiBold.ttf").as_slice(),
+            include_bytes!("../../assets/fonts/Barlow-Bold.ttf").as_slice(),
+        ] {
+            let mut count = 0;
+            AddFontMemResourceEx(
+                font.as_ptr() as *mut _,
+                font.len() as u32,
+                null(),
+                &mut count,
+            );
+        }
+        let instance = GetModuleHandleW(null());
+        let control = |class, id, style| {
+            CreateWindowExW(
+                0,
+                class,
+                windows_sys::w!(""),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
+                0,
+                0,
+                0,
+                0,
+                window,
+                id as usize as HMENU,
+                instance,
+                null(),
+            )
+        };
+        let query = control(windows_sys::w!("EDIT"), QUERY, ES_AUTOHSCROLL as u32);
+        SendMessageW(query, EM_LIMITTEXT, 512, 0);
+        SetWindowSubclass(query, Some(query_proc), 1, 0);
+        let user = control(windows_sys::w!("EDIT"), ACCOUNT_NAME, ES_AUTOHSCROLL as u32);
+        let password = control(
+            windows_sys::w!("EDIT"),
+            PASSWORD,
+            (ES_AUTOHSCROLL | ES_PASSWORD) as u32,
+        );
+        let code = control(
+            windows_sys::w!("EDIT"),
+            CODE,
+            (ES_AUTOHSCROLL | ES_NUMBER) as u32,
+        );
+        for (entry, max) in [(user, 160), (password, 128), (code, 8)] {
+            SendMessageW(entry, EM_LIMITTEXT, max, 0);
+            ShowWindow(entry, SW_HIDE);
+        }
+        let list = control(
+            WC_LISTVIEWW,
+            LIST,
+            LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER | LVS_OWNERDATA,
+        );
+        SendMessageW(
+            list,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            0,
+            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
+        );
+        SendMessageW(list, LVM_SETBKCOLOR, 0, BG as isize);
+        SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, BG as isize);
+        SendMessageW(list, LVM_SETTEXTCOLOR, 0, TEXT as isize);
+        for column in 0..4 {
+            let definition = LVCOLUMNW {
+                mask: LVCF_WIDTH | LVCF_FMT,
+                cx: 100,
+                fmt: LVCFMT_LEFT,
+                ..zeroed()
+            };
+            SendMessageW(
+                list,
+                LVM_INSERTCOLUMNW,
+                column,
+                &definition as *const _ as LPARAM,
+            );
+        }
+        let seek = control(TRACKBAR_CLASSW, SEEK, TBS_NOTICKS);
+        SendMessageW(seek, TBM_SETRANGEMAX, 0, 10_000);
+        let volume_bar = control(TRACKBAR_CLASSW, VOLUME, TBS_NOTICKS);
+        SendMessageW(volume_bar, TBM_SETRANGEMAX, 0, 100);
+        SendMessageW(volume_bar, TBM_SETPOS, 1, volume as isize);
+        let labels = [
+            (LOCAL, "音乐库"),
+            (HOME, "首页"),
+            (EXPLORE, "发现"),
+            (NAV_BACK, "后退"),
+            (NAV_FORWARD, "前进"),
+            (PROFILE, "账号与设置"),
+            (FAVORITE_NOW, "喜欢当前歌曲"),
+            (SHUFFLE, "随机播放"),
+            (LIB_PLAYLISTS, "我的歌单"),
+            (LIB_CLOUD, "云盘"),
+            (LIB_RECENT, "最近播放"),
+            (LIB_LOCAL, "本地"),
+            (LIB_SIGN_IN, "登录网易云"),
+            (AUDIO_SIGN_IN, "登录后重试"),
+            (DISCOVER_RECOMMENDED, "推荐歌单"),
+            (DISCOVER_CHARTS, "排行榜"),
+            (DISCOVER_ARTISTS, "艺人"),
+            (DISCOVER_ALBUMS, "新专辑"),
+            (CLOUD_UPLOAD, "上传歌曲"),
+            (NETEASE, "网易云音乐"),
+            (FAVORITES, "收藏"),
+            (QUEUE, "播放队列"),
+            (ACCOUNT, "网易云账号"),
+            (SETTINGS, "设置"),
+            (LYRICS, "打开歌词"),
+            (LYRICS_EXPAND, "最大化 / 还原"),
+            (LYRICS_ADD, "添加到歌单"),
+            (DETAIL_PLAY, "播放歌单"),
+            (DETAIL_MENU, "歌单选项"),
+            (FIND, "筛选"),
+            (ADD_FILES, "添加文件"),
+            (FOLDER, "添加文件夹"),
+            (PLAY_ROW, "播放所选"),
+            (SAVE_ROW, "收藏"),
+            (ONLINE_MENU, "歌曲 · 发现"),
+            (BACK, "返回"),
+            (PREVIOUS, "上一首"),
+            (TOGGLE, "播放"),
+            (NEXT, "下一首"),
+            (MODE, "顺序"),
+            (QR, "扫码"),
+            (PHONE, "手机号"),
+            (EMAIL, "邮箱"),
+            (AUTH_SUBMIT, "生成二维码"),
+            (SEND_CODE, "发验证码"),
+            (AUTH_LOGOUT, "退出登录"),
+        ];
+        let buttons = labels
+            .into_iter()
+            .map(|(id, label)| {
+                let button = control(windows_sys::w!("BUTTON"), id, BS_OWNERDRAW as u32);
+                caption(button, label);
+                SetWindowSubclass(button, Some(button_proc), 1, 0);
+                (id, button)
+            })
+            .collect();
+        let mut ui = Self {
+            window,
+            query,
+            list,
+            seek,
+            volume: volume_bar,
+            user,
+            password,
+            code,
+            buttons,
+            show_lyrics: false,
+        };
+        ui.volume_label(volume);
+        ui.audio_sign_in(false);
+        ui.clear_query(View::Local);
+        ui.scale();
+        ui.layout();
+        ui
+    }
+
+    unsafe fn button(&self, id: i32) -> HWND {
+        self.buttons
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map_or(null_mut(), |(_, hwnd)| *hwnd)
+    }
+
+    pub unsafe fn scale(&mut self) {
+        let dpi = GetDpiForWindow(self.window).max(96) as i32;
+        let make_font = |size: i32, weight, family| {
+            CreateFontW(
+                -size * dpi / 96,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                family,
+            )
+        };
+        let sizes = [(14, 400), (28, 700), (17, 700), (12, 600)];
+        let fonts = sizes.map(|(size, weight)| make_font(size, weight, windows_sys::w!("Barlow")));
+        let chinese = sizes
+            .map(|(size, weight)| make_font(size, weight, windows_sys::w!("Microsoft YaHei UI")));
+        let digits = CreateFontW(
+            -12 * dpi / 96,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            windows_sys::w!("Consolas"),
+        );
+        for hwnd in [
+            self.query,
+            self.list,
+            self.seek,
+            self.volume,
+            self.user,
+            self.password,
+            self.code,
+        ]
+        .into_iter()
+        .chain(self.buttons.iter().map(|(_, hwnd)| *hwnd))
+        {
+            SendMessageW(hwnd, WM_SETFONT, chinese[0] as usize, 1);
+        }
+        let h = 27 * dpi / 96;
+        let images = ImageList_Create(1, h, ILC_COLOR32, 1, 0);
+        let previous = SendMessageW(
+            self.list,
+            LVM_SETIMAGELIST,
+            LVSIL_SMALL as usize,
+            images as LPARAM,
+        );
+        if previous != 0 {
+            ImageList_Destroy(previous as HIMAGELIST);
+        }
+        VISUAL.with_borrow_mut(|state| {
+            for font in [
+                state.font,
+                state.large,
+                state.bold,
+                state.small,
+                state.digits,
+            ] {
+                if !font.is_null() {
+                    DeleteObject(font);
+                }
+            }
+            [state.font, state.large, state.bold, state.small] = fonts;
+            for font in state.cjk {
+                if !font.is_null() {
+                    DeleteObject(font);
+                }
+            }
+            state.digits = digits;
+            state.cjk = chinese;
+            state.dpi = dpi;
+        });
+        for entry in [self.query, self.user, self.password, self.code] {
+            SendMessageW(
+                entry,
+                EM_SETMARGINS,
+                (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize,
+                ((10 * dpi / 96) as isize) * 65537,
+            );
+        }
+    }
+
+    pub unsafe fn layout(&self) {
+        let mut client: RECT = zeroed();
+        GetClientRect(self.window, &mut client);
+        let dpi = VISUAL.with_borrow(|state| state.dpi);
+        let p = |px| px * dpi / 96;
+        let width = client.right * 96 / dpi;
+        let height = client.bottom * 96 / dpi;
+        let margin = if width <= 1336 {
+            (width / 20).max(62)
+        } else {
+            width / 10
+        };
+        let geometry = Geometry {
+            width,
+            height,
+            main: margin,
+            right: width - margin,
+            footer: height - 64,
+            lyrics: self.show_lyrics,
+        };
+        let (view, method, connected, back, count, cloud) = VISUAL.with_borrow_mut(|state| {
+            state.layout = geometry;
+            (
+                state.view,
+                state.auth_method,
+                state.account.is_some(),
+                state.back,
+                state.count,
+                state.cloud,
+            )
+        });
+        let place = |hwnd, x, y, w: i32, h: i32| {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                p(x),
+                p(y),
+                p(w.max(1)),
+                p(h.max(1)),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        };
+        let button = |id, x, y, w, h| place(self.button(id), x, y, w, h);
+        let show = |hwnd, visible| ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+        let show_button = |id, show_it| show(self.button(id), show_it);
+        let middle = width / 2;
+        let right = geometry.right;
+        let footer = geometry.footer;
+        let library = matches!(view, View::Library | View::Local | View::Favorites);
+        let grid = view.gallery();
+        let detail = self.detail_open();
+        let list = !grid && !detail && view != View::Account && !self.show_lyrics;
+        let account = view == View::Account && !self.show_lyrics;
+        for (id, x, wide) in [
+            (HOME, middle - 121, 64),
+            (EXPLORE, middle - 36, 68),
+            (LOCAL, middle + 48, 84),
+        ] {
+            button(id, x, 10, wide, 40);
+        }
+        button(NAV_BACK, margin, 10, 38, 40);
+        button(NAV_FORWARD, margin + 48, 10, 38, 40);
+        button(PROFILE, right - 32, 13, 32, 32);
+        place(self.query, right - 213, 16, 155, 26);
+        button(FIND, right - 239, 13, 26, 32);
+        for id in [
+            HOME,
+            EXPLORE,
+            LOCAL,
+            NAV_BACK,
+            NAV_FORWARD,
+            PROFILE,
+            FIND,
+            QUEUE,
+        ] {
+            show_button(id, !self.show_lyrics);
+        }
+        show(self.query, !self.show_lyrics);
+        show_button(LYRICS_EXPAND, self.show_lyrics);
+        show_button(LYRICS_ADD, self.show_lyrics);
+        button(LYRICS_EXPAND, 28, 13, 34, 34);
+        for id in [NETEASE, ACCOUNT, SETTINGS] {
+            show_button(id, false);
+        }
+        button(LIB_SIGN_IN, right - 115, 129, 115, 31);
+        show_button(
+            LIB_SIGN_IN,
+            view == View::Library && !connected && !self.show_lyrics,
+        );
+        button(AUDIO_SIGN_IN, right - 113, footer - 31, 113, 29);
+        show_button(
+            AUDIO_SIGN_IN,
+            VISUAL.with_borrow(|state| state.audio_retry) && !self.show_lyrics,
+        );
+        for (i, id) in [FAVORITES, LIB_PLAYLISTS, LIB_CLOUD, LIB_RECENT, LIB_LOCAL]
+            .into_iter()
+            .enumerate()
+        {
+            button(id, margin + i as i32 * 84, 129, 79, 31);
+            show_button(id, library && !self.show_lyrics);
+        }
+        for (i, id) in [
+            DISCOVER_RECOMMENDED,
+            DISCOVER_CHARTS,
+            DISCOVER_ARTISTS,
+            DISCOVER_ALBUMS,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            button(id, margin + i as i32 * 88, 73, 81, 32);
+            show_button(id, view == View::Explore && !self.show_lyrics);
+        }
+        for id in [ADD_FILES, FOLDER] {
+            show_button(id, view == View::Local && !self.show_lyrics);
+        }
+        button(ADD_FILES, right - 175, 129, 78, 31);
+        button(FOLDER, right - 91, 129, 91, 31);
+        show_button(
+            ONLINE_MENU,
+            view == View::Online && !detail && !self.show_lyrics,
+        );
+        button(ONLINE_MENU, right - 133, 73, 133, 30);
+        show_button(
+            CLOUD_UPLOAD,
+            cloud && view == View::Online && !self.show_lyrics,
+        );
+        button(CLOUD_UPLOAD, right - 278, 73, 130, 30);
+        show_button(BACK, view == View::Online && back && !self.show_lyrics);
+        button(BACK, right - 254, 129, 66, 31);
+        show_button(PLAY_ROW, list);
+        show_button(SAVE_ROW, list);
+        button(
+            PLAY_ROW,
+            right - 178,
+            if view == View::Local { 168 } else { 129 },
+            84,
+            31,
+        );
+        button(
+            SAVE_ROW,
+            right - 84,
+            if view == View::Local { 168 } else { 129 },
+            84,
+            31,
+        );
+        let list_w = (right - margin).max(80);
+        let list_top = if view == View::Local { 229 } else { 201 };
+        show(self.list, list && count > 0);
+        place(
+            self.list,
+            margin,
+            list_top,
+            list_w,
+            (footer - list_top - 29).max(32),
+        );
+        for (index, width) in columns(list_w).into_iter().enumerate() {
+            SendMessageW(self.list, LVM_SETCOLUMNWIDTH, index, p(width) as LPARAM);
+        }
+        button(PREVIOUS, middle - 74, footer + 9, 40, 45);
+        button(TOGGLE, middle - 22, footer + 9, 44, 45);
+        button(NEXT, middle + 34, footer + 9, 40, 45);
+        button(
+            FAVORITE_NOW,
+            (middle - 172).max(margin + 210),
+            footer + 13,
+            36,
+            38,
+        );
+        button(QUEUE, right - 288, footer + 13, 31, 38);
+        button(MODE, right - 248, footer + 13, 31, 38);
+        button(SHUFFLE, right - 208, footer + 13, 31, 38);
+        button(LYRICS, right - 32, footer + 13, 32, 38);
+        place(self.seek, 0, footer - 5, width, 12);
+        place(self.volume, right - 138, footer + 21, 92, 24);
+        if self.show_lyrics {
+            let page = pages::LyricsLayout::new(geometry);
+            let x = page.artwork_x;
+            let end = x + page.artwork;
+            let middle = x + page.artwork / 2;
+            let y = page.playback_y();
+            for (id, offset) in [
+                (MODE, -117),
+                (PREVIOUS, -59),
+                (TOGGLE, 0),
+                (NEXT, 59),
+                (SHUFFLE, 117),
+            ] {
+                button(id, middle + offset - 20, y, 40, 38);
+            }
+            button(LYRICS, width - 65, 13, 38, 34);
+            button(FAVORITE_NOW, end - 68, page.metadata_y() - 2, 32, 31);
+            button(LYRICS_ADD, end - 31, page.metadata_y() - 2, 31, 31);
+            place(self.seek, x + 34, page.seek_y(), page.artwork - 72, 18);
+            place(self.volume, end - 133, page.metadata_y() + 3, 58, 22);
+        }
+        self.layout_detail();
+        let form_width = (right - margin).min(400);
+        let form = account && !connected;
+        let text_fields = form && method != LoginMethod::Qr;
+        for (i, id) in [QR, PHONE, EMAIL].into_iter().enumerate() {
+            button(id, margin + i as i32 * 79, 148, 72, 33);
+            show_button(id, form);
+        }
+        place(self.user, margin, 211, form_width, 25);
+        place(self.password, margin, 264, form_width, 25);
+        place(self.code, margin, 317, form_width - 90, 25);
+        button(SEND_CODE, margin + form_width - 82, 310, 82, 34);
+        for hwnd in [self.user, self.password] {
+            show(hwnd, text_fields);
+        }
+        for hwnd in [self.code, self.button(SEND_CODE)] {
+            show(hwnd, text_fields && method == LoginMethod::Phone);
+        }
+        let submit_y = match method {
+            LoginMethod::Qr => 186,
+            LoginMethod::Email => 301,
+            LoginMethod::Phone => 352,
+        };
+        button(AUTH_SUBMIT, margin, submit_y, 118, 34);
+        show_button(AUTH_SUBMIT, form);
+        button(AUTH_LOGOUT, margin, 195, 100, 35);
+        show_button(AUTH_LOGOUT, account && connected);
+        InvalidateRect(self.window, null(), 0);
+    }
+
+    pub unsafe fn clear_query(&self, screen: View) {
+        caption(self.query, "");
+        let online = screen == View::Online;
+        InvalidateRect(self.query, null(), 0);
+        caption(self.button(FIND), if online { "搜索" } else { "筛选" });
+    }
+
+    pub unsafe fn query(&self) -> String {
+        value(self.query)
+    }
+
+    pub unsafe fn set_query(&self, input: &str) {
+        caption(self.query, input);
+    }
+
+    pub unsafe fn cloud_tools(&self, show: bool) {
+        let visible = VISUAL.with_borrow_mut(|state| {
+            state.cloud = show;
+            show && state.view == View::Online && !state.layout.lyrics
+        });
+        ShowWindow(
+            self.button(CLOUD_UPLOAD),
+            if visible { SW_SHOWNA } else { SW_HIDE },
+        );
+    }
+
+    pub unsafe fn navigation(&self, back: bool, forward: bool) {
+        EnableWindow(self.button(NAV_BACK), i32::from(back));
+        EnableWindow(self.button(NAV_FORWARD), i32::from(forward));
+    }
+
+    pub unsafe fn sections(&self, sections: Vec<Section>, category: HomeFeed) {
+        VISUAL.with_borrow_mut(|state| {
+            if state.explore_feed != category {
+                state.scroll = 0;
+            }
+            state.explore_feed = category;
+            state.home_sections = sections;
+            state.scroll = state.scroll.min(max_scroll(state));
+        });
+        for id in [
+            DISCOVER_RECOMMENDED,
+            DISCOVER_CHARTS,
+            DISCOVER_ARTISTS,
+            DISCOVER_ALBUMS,
+        ] {
+            InvalidateRect(self.button(id), null(), 0);
+        }
+        InvalidateRect(self.window, null(), 0);
+    }
+
+    pub fn has_cover(&self, id: u64) -> bool {
+        VISUAL.with_borrow(|state| state.covers.contains_key(&id))
+    }
+
+    pub fn visible_gallery_tiles(&self) -> Vec<covers::Tile> {
+        VISUAL.with_borrow(|state| {
+            grid(state)
+                .0
+                .into_iter()
+                .flat_map(|band| band.placements)
+                .filter(|item| {
+                    item.y < state.layout.footer + 150 && item.y + item.height > gallery_top(state)
+                })
+                .map(|item| item.tile.clone())
+                .collect()
+        })
+    }
+
+    pub unsafe fn forget_cover(&self, id: u64) {
+        VISUAL.with_borrow_mut(|state| {
+            state.covers.remove(&id);
+            invalidate_tile(self.window, state, id);
+        });
+    }
+
+    pub unsafe fn audio_sign_in(&self, show: bool) {
+        VISUAL.with_borrow_mut(|state| state.audio_retry = show);
+        ShowWindow(
+            self.button(AUDIO_SIGN_IN),
+            if show && !self.show_lyrics {
+                SW_SHOWNA
+            } else {
+                SW_HIDE
+            },
+        );
+    }
+
+    pub unsafe fn cover(&self, id: u64, cover: Cover) {
+        VISUAL.with_borrow_mut(|state| {
+            if state.covers.len() >= 64 && !state.covers.contains_key(&id) {
+                let visible: std::collections::HashSet<_> = grid(state)
+                    .0
+                    .into_iter()
+                    .flat_map(|band| band.placements)
+                    .filter(|tile| {
+                        tile.y < state.layout.footer && tile.y + tile.height > gallery_top(state)
+                    })
+                    .map(|tile| tile.tile.id)
+                    .collect();
+                if let Some(old) = state
+                    .covers
+                    .keys()
+                    .copied()
+                    .find(|key| !visible.contains(key))
+                {
+                    state.covers.remove(&old);
+                }
+            }
+            state.covers.insert(id, cover);
+            invalidate_tile(self.window, state, id);
+        });
+    }
+
+    pub fn has_track_cover(&self) -> bool {
+        VISUAL.with_borrow(|state| state.track_cover.is_some())
+    }
+
+    pub fn has_large_track_cover(&self) -> bool {
+        VISUAL.with_borrow(|state| {
+            state
+                .track_cover
+                .as_ref()
+                .is_some_and(|cover| cover.width.max(cover.height) > 192)
+        })
+    }
+
+    pub unsafe fn track_cover(&self, cover: Option<Cover>) {
+        let lyrics = VISUAL.with_borrow_mut(|state| {
+            if matches!((&state.track_cover, &cover), (Some(old), Some(new))
+                if old.width.max(old.height) > new.width.max(new.height))
+            {
+                return None;
+            }
+            state.lyrics_surface = pages::lyrics_color(cover.as_ref());
+            state.track_cover = cover;
+            Some(state.layout.lyrics)
+        });
+        if lyrics == Some(true) {
+            RedrawWindow(
+                self.window,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
+        } else if lyrics == Some(false) {
+            self.repaint_footer();
+        }
+    }
+
+    pub unsafe fn release_covers(&self) {
+        VISUAL.with_borrow_mut(|state| {
+            state.covers = HashMap::new();
+            state.track_cover = None;
+            Self::release_detail(state);
+            state.tile_hover = None;
+        });
+    }
+
+    pub unsafe fn scroll(&self, delta: i32) {
+        VISUAL.with_borrow_mut(|state| {
+            state.scroll = (state.scroll - delta.signum() * 93).clamp(0, max_scroll(state))
+        });
+        InvalidateRect(self.window, null(), 0);
+    }
+
+    pub unsafe fn reveal_playlists(&self) {
+        VISUAL.with_borrow_mut(|state| {
+            if let Some(band) = grid(state)
+                .0
+                .into_iter()
+                .find(|band| band.title == "我的歌单")
+            {
+                state.scroll =
+                    (state.scroll + band.y - gallery_top(state)).clamp(0, max_scroll(state));
+            }
+        });
+        InvalidateRect(self.window, null(), 0);
+    }
+
+    pub unsafe fn hover_tile(&self, lp: LPARAM) {
+        let changed = VISUAL.with_borrow_mut(|state| {
+            let hit = find_tile(state, lp).map(|(tile, _)| tile.id);
+            if hit.is_some() {
+                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+            }
+            let old = state.tile_hover;
+            state.tile_hover = hit;
+            if old != hit {
+                for id in [old, hit].into_iter().flatten() {
+                    invalidate_tile(self.window, state, id);
+                }
+            }
+            old != hit
+        });
+        if changed {
+            let mut event = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.window,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut event);
+        }
+    }
+
+    pub unsafe fn leave_tiles(&self) {
+        VISUAL.with_borrow_mut(|state| {
+            if let Some(id) = state.tile_hover.take() {
+                invalidate_tile(self.window, state, id);
+            }
+        });
+    }
+
+    pub fn tile_hit(&self, lp: LPARAM) -> Option<(TileTarget, String, bool)> {
+        VISUAL.with_borrow(|state| {
+            find_tile(state, lp).map(|(tile, play)| (tile.target, tile.title.clone(), play))
+        })
+    }
+
+    pub unsafe fn shuffle(&self, enabled: bool) {
+        VISUAL.with_borrow_mut(|state| state.shuffle = enabled);
+        InvalidateRect(self.button(SHUFFLE), null(), 0);
+    }
+
+    pub unsafe fn profile_menu(&self, connected: bool) -> i32 {
+        let menu = CreatePopupMenu();
+        for (id, name) in [
+            (SETTINGS, "设置"),
+            (
+                ACCOUNT,
+                if connected {
+                    "网易云账号"
+                } else {
+                    "登录"
+                },
+            ),
+            (AUTH_LOGOUT, "退出登录"),
+        ] {
+            if id != AUTH_LOGOUT || connected {
+                AppendMenuW(menu, MF_STRING, id as usize, wide(name).as_ptr());
+            }
+        }
+        let mut rect: RECT = zeroed();
+        GetWindowRect(self.button(PROFILE), &mut rect);
+        let selected = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN,
+            rect.right,
+            rect.bottom + 6,
+            0,
+            self.window,
+            null(),
+        );
+        DestroyMenu(menu);
+        selected
+    }
+
+    pub unsafe fn credentials(&self) -> (String, String, String) {
+        (value(self.user), value(self.password), value(self.code))
+    }
+    pub unsafe fn account_name(&self) -> String {
+        value(self.user)
+    }
+    pub unsafe fn clear_secret_fields(&self) {
+        caption(self.password, "");
+        caption(self.code, "");
+    }
+    pub unsafe fn clear_credentials(&self) {
+        caption(self.user, "");
+        self.clear_secret_fields();
+    }
+
+    pub unsafe fn account(&self, method: LoginMethod, account: Option<&str>) {
+        let changed = VISUAL.with_borrow_mut(|state| {
+            if state.auth_method == method && state.account.as_deref() == account {
+                return false;
+            }
+            state.auth_method = method;
+            state.account = account.map(str::to_owned);
+            true
+        });
+        if !changed {
+            return;
+        }
+        caption(
+            self.button(AUTH_SUBMIT),
+            if method == LoginMethod::Qr {
+                "生成二维码"
+            } else {
+                "登录"
+            },
+        );
+        self.layout();
+        for id in [QR, EMAIL, PHONE] {
+            InvalidateRect(self.button(id), null(), 0);
+        }
+    }
+
+    pub unsafe fn avatar(&self, avatar: Option<Cover>) {
+        let repaint = VISUAL.with_borrow_mut(|state| {
+            state.avatar = avatar;
+            (state.view == View::Account && !state.layout.lyrics).then(|| RECT {
+                left: state.layout.main * state.dpi / 96,
+                top: 143 * state.dpi / 96,
+                right: state.layout.right * state.dpi / 96,
+                bottom: 190 * state.dpi / 96,
+            })
+        });
+        InvalidateRect(self.button(PROFILE), null(), 0);
+        if let Some(rect) = repaint {
+            InvalidateRect(self.window, &rect, 0);
+        }
+    }
+
+    pub unsafe fn qr(&self, matrix: Option<&qrcode::QrCode>) {
+        VISUAL.with_borrow_mut(|state| {
+            state.qr = matrix.map(|matrix| {
+                (
+                    matrix.width() as i32,
+                    matrix
+                        .to_colors()
+                        .into_iter()
+                        .map(|color| color == qrcode::Color::Dark)
+                        .collect(),
+                )
+            });
+        });
+        InvalidateRect(self.window, null(), 0);
+    }
+
+    pub unsafe fn search_type(&self, kind: SearchType) {
+        caption(
+            self.button(ONLINE_MENU),
+            &format!("{} · 发现", kind.label()),
+        );
+    }
+
+    pub unsafe fn back_available(&self, available: bool) {
+        let online = VISUAL.with_borrow_mut(|state| {
+            state.back = available;
+            state.view == View::Online
+        });
+        ShowWindow(
+            self.button(BACK),
+            if available && online {
+                SW_SHOWNA
+            } else {
+                SW_HIDE
+            },
+        );
+    }
+
+    pub unsafe fn rows(
+        &self,
+        rows: Vec<Row>,
+        selected: Option<usize>,
+        title: &str,
+        empty: &str,
+        view: View,
+    ) {
+        let count = rows.len();
+        let view_changed = VISUAL.with_borrow_mut(|state| {
+            let view_changed = state.view != view;
+            state.view = view;
+            if view_changed {
+                state.scroll = 0;
+                state.tile_hover = None;
+            }
+            state.title = title.to_owned();
+            state.empty = empty.to_owned();
+            state.count = count;
+            view_changed
+        });
+        ROWS.with_borrow_mut(|old| *old = rows);
+        let state = LVITEMW {
+            stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+            ..zeroed()
+        };
+        SendMessageW(
+            self.list,
+            LVM_SETITEMSTATE,
+            usize::MAX,
+            &state as *const _ as LPARAM,
+        );
+        SendMessageW(self.list, LVM_SETITEMCOUNT, count, 0);
+        if let Some(row) = selected.filter(|&row| row < count) {
+            let item = LVITEMW {
+                state: LVIS_SELECTED | LVIS_FOCUSED,
+                ..state
+            };
+            SendMessageW(
+                self.list,
+                LVM_SETITEMSTATE,
+                row,
+                &item as *const _ as LPARAM,
+            );
+            SendMessageW(self.list, LVM_ENSUREVISIBLE, row, 0);
+        } else if count > 0 {
+            SendMessageW(self.list, LVM_ENSUREVISIBLE, 0, 0);
+        }
+        ShowWindow(
+            self.list,
+            if count > 0 && !self.show_lyrics && !self.detail_open() {
+                SW_SHOWNA
+            } else {
+                SW_HIDE
+            },
+        );
+        if view_changed {
+            self.layout();
+        }
+        for id in [LOCAL, NETEASE, FAVORITES, QUEUE, ACCOUNT] {
+            InvalidateRect(self.button(id), null(), 0);
+        }
+        for id in [HOME, EXPLORE] {
+            InvalidateRect(self.button(id), null(), 0);
+        }
+        InvalidateRect(self.list, null(), 0);
+        InvalidateRect(self.window, null(), 0);
+    }
+
+    pub fn selected(&self) -> Option<usize> {
+        if self.detail_open() {
+            return VISUAL.with_borrow(Self::detail_selected);
+        }
+        let row = unsafe {
+            SendMessageW(
+                self.list,
+                LVM_GETNEXTITEM,
+                usize::MAX,
+                LVNI_SELECTED as isize,
+            )
+        };
+        usize::try_from(row).ok()
+    }
+
+    pub unsafe fn selection_state(
+        &self,
+        active: bool,
+        can_favorite: bool,
+        collection: bool,
+        favorite: bool,
+    ) {
+        EnableWindow(self.button(PLAY_ROW), i32::from(active));
+        EnableWindow(self.button(SAVE_ROW), i32::from(can_favorite));
+        caption(
+            self.button(PLAY_ROW),
+            if collection { "打开" } else { "播放所选" },
+        );
+        caption(
+            self.button(SAVE_ROW),
+            if favorite { "取消收藏" } else { "收藏" },
+        );
+    }
+
+    pub unsafe fn player(
+        &self,
+        track: Option<&Track>,
+        playing: bool,
+        pending: bool,
+        mode: Mode,
+        liked: bool,
+    ) {
+        VISUAL.with_borrow_mut(|state| {
+            state.playing = playing;
+            state.liked_now = liked;
+            state.album = track.map_or_else(String::new, |track| track.album.clone());
+            state.now = track.map_or_else(|| "尚未播放".into(), |track| track.name.clone());
+            state.artist = track.map_or_else(String::new, |track| track.artist.clone());
+            state.provider = track.map_or_else(String::new, |track| match track.origin {
+                Origin::Local(_) => "本地音频".into(),
+                _ => "网易云音乐".into(),
+            });
+        });
+        caption(
+            self.button(TOGGLE),
+            if pending {
+                "取消"
+            } else if playing {
+                "暂停"
+            } else {
+                "播放"
+            },
+        );
+        caption(self.button(MODE), mode.label());
+        caption(
+            self.window,
+            &track.map_or_else(
+                || "YesPlayMusic".into(),
+                |track| format!("{} - YesPlayMusic", track.name),
+            ),
+        );
+        EnableWindow(
+            self.button(LYRICS_ADD),
+            i32::from(track.is_some_and(|track| matches!(track.origin, Origin::NetEase(_)))),
+        );
+        for id in [PREVIOUS, NEXT] {
+            EnableWindow(self.button(id), i32::from(track.is_some()));
+        }
+        InvalidateRect(self.window, null(), 0);
+    }
+
+    pub unsafe fn progress(&self, position: u64, duration: u64, scrubbing: bool) {
+        if !scrubbing {
+            let units = position
+                .saturating_mul(10_000)
+                .checked_div(duration)
+                .unwrap_or(0)
+                .min(10_000) as isize;
+            if SendMessageW(self.seek, TBM_GETPOS, 0, 0) != units {
+                SendMessageW(self.seek, TBM_SETPOS, 1, units);
+            }
+        }
+        let position = music::time(position);
+        let duration_text = music::time(duration);
+        let rect = VISUAL.with_borrow_mut(|state| {
+            let changed = state.position != position || state.duration != duration_text;
+            state.position = position;
+            state.duration = duration_text;
+            (state.layout.lyrics && changed).then(|| {
+                let page = pages::LyricsLayout::new(state.layout);
+                let px = |n| n * state.dpi / 96;
+                RECT {
+                    left: px(page.artwork_x),
+                    right: px(page.artwork_x + page.artwork),
+                    top: px(page.seek_y()),
+                    bottom: px(page.seek_y() + 18),
+                }
+            })
+        });
+        if let Some(rect) = rect {
+            InvalidateRect(self.window, &rect, 0);
+        }
+        if (IsWindowEnabled(self.seek) != 0) != (duration > 0) {
+            EnableWindow(self.seek, i32::from(duration > 0));
+        }
+    }
+
+    unsafe fn repaint_footer(&self) {
+        let rect = VISUAL.with_borrow(|state| RECT {
+            left: 0,
+            top: state.layout.footer * state.dpi / 96,
+            right: state.layout.width * state.dpi / 96,
+            bottom: state.layout.height * state.dpi / 96,
+        });
+        InvalidateRect(self.window, &rect, 0);
+    }
+
+    pub unsafe fn status(&self, status: &str) {
+        VISUAL.with_borrow_mut(|state| {
+            if state.status == status {
+                return;
+            }
+            state.status = status.to_owned();
+            if state.layout.lyrics {
+                let page = pages::LyricsLayout::new(state.layout);
+                let p = |px| px * state.dpi / 96;
+                let y = page.playback_y() + 38;
+                InvalidateRect(
+                    self.window,
+                    &RECT {
+                        left: p(page.artwork_x),
+                        right: p(page.artwork_x + page.artwork),
+                        top: p(y),
+                        bottom: p(y + 23),
+                    },
+                    0,
+                );
+                return;
+            }
+            let p = |px| px * state.dpi / 96;
+            let rect = RECT {
+                left: p(state.layout.main),
+                top: p(state.layout.footer - 27),
+                right: p(state.layout.right),
+                bottom: p(state.layout.footer),
+            };
+            InvalidateRect(self.window, &rect, 0);
+        });
+    }
+
+    pub unsafe fn lyrics(&self, source: &[LyricLine], current: Option<usize>) {
+        VISUAL.with_borrow_mut(|state| {
+            state.lyric_scroll = None;
+            state.lyric_hover = None;
+        });
+        self.lyrics_with_translation(source, current, true, true);
+    }
+
+    pub unsafe fn lyrics_with_translation(
+        &self,
+        source: &[LyricLine],
+        current: Option<usize>,
+        translation: bool,
+        replace_source: bool,
+    ) {
+        VISUAL.with_borrow_mut(|state| {
+            if replace_source {
+                state.lyrics = source.to_vec();
+            }
+            state.lyric_active = current;
+            state.lyric_translation = translation;
+        });
+        if self.show_lyrics {
+            self.invalidate_lyrics_column();
+        }
+    }
+
+    pub unsafe fn toggle_lyrics(&mut self) {
+        self.show_lyrics = !self.show_lyrics;
+        if !self.show_lyrics {
+            KillTimer(self.window, LYRICS_FOLLOW_TIMER);
+        }
+        caption(
+            self.button(LYRICS),
+            if self.show_lyrics {
+                "收起歌词"
+            } else {
+                "打开歌词"
+            },
+        );
+        self.follow_lyrics();
+        self.layout();
+        SetFocus(self.button(LYRICS));
+    }
+
+    pub unsafe fn volume_label(&self, volume: i32) {
+        VISUAL.with_borrow_mut(|state| state.volume = volume);
+        self.repaint_footer();
+    }
+
+    pub unsafe fn set_volume(&self, volume: i32) {
+        SendMessageW(self.volume, TBM_SETPOS, 1, volume as isize);
+        self.volume_label(volume);
+    }
+
+    pub unsafe fn theme(&self, appearance: Appearance, accent: Accent) {
+        let light = match appearance {
+            Appearance::Auto => system_uses_light(),
+            Appearance::Light => true,
+            Appearance::Dark => false,
+        };
+        let old = PALETTE.with(|colors| colors.replace((light, accent)));
+        if old != (light, accent) {
+            EDIT_BRUSH.with(|slot| {
+                DeleteObject(slot.replace(CreateSolidBrush(themed(CONTROL))));
+            });
+        }
+        let dark = i32::from(!light);
+        SetWindowTheme(
+            self.list,
+            if light {
+                windows_sys::w!("Explorer")
+            } else {
+                windows_sys::w!("DarkMode_Explorer")
+            },
+            null(),
+        );
+        DwmSetWindowAttribute(
+            self.window,
+            20,
+            (&dark as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        SendMessageW(self.list, LVM_SETBKCOLOR, 0, themed(BG) as isize);
+        SendMessageW(self.list, LVM_SETTEXTBKCOLOR, 0, themed(BG) as isize);
+        SendMessageW(self.list, LVM_SETTEXTCOLOR, 0, themed(TEXT) as isize);
+        RedrawWindow(
+            self.window,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+        );
+    }
+
+    pub unsafe fn prompt(&self, title: &str, initial: &str) -> Option<String> {
+        let mut data = Prompt {
+            title,
+            initial,
+            result: None,
+            secret: false,
+        };
+        DialogBoxParamW(
+            GetModuleHandleW(null()),
+            201usize as *const u16,
+            self.window,
+            Some(prompt_proc),
+            (&mut data as *mut Prompt<'_>) as LPARAM,
+        );
+        data.result
+    }
+
+    pub unsafe fn secret_prompt(&self, title: &str) -> Option<String> {
+        let mut prompt = Prompt {
+            title,
+            initial: "",
+            result: None,
+            secret: true,
+        };
+        DialogBoxParamW(
+            GetModuleHandleW(null()),
+            201usize as *const u16,
+            self.window,
+            Some(prompt_proc),
+            (&mut prompt as *mut Prompt<'_>) as LPARAM,
+        );
+        prompt.result
+    }
+
+    pub unsafe fn open_url(&self, url: &str) {
+        ShellExecuteW(
+            self.window,
+            windows_sys::w!("open"),
+            wide(url).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
+
+    pub unsafe fn settings_menu(&self, preferences: &music::Preferences) -> Option<Setting> {
+        use Setting::*;
+        let root = CreatePopupMenu();
+        let mut actions = Vec::new();
+        let mut submenu = |name: &str, items: Vec<(&str, Setting, bool)>| {
+            let menu = CreatePopupMenu();
+            for (label, action, selected) in items {
+                actions.push(action);
+                AppendMenuW(
+                    menu,
+                    MF_STRING | if selected { MF_CHECKED } else { 0 },
+                    actions.len(),
+                    wide(label).as_ptr(),
+                );
+            }
+            AppendMenuW(root, MF_POPUP, menu as usize, wide(name).as_ptr());
+        };
+        submenu(
+            "外观",
+            [
+                ("跟随系统", music::Appearance::Auto),
+                ("浅色", music::Appearance::Light),
+                ("深色", music::Appearance::Dark),
+            ]
+            .into_iter()
+            .map(|(name, option)| (name, Appearance(option), preferences.appearance == option))
+            .collect(),
+        );
+        submenu(
+            "强调色",
+            [
+                ("薄荷", music::Accent::Mint),
+                ("日落", music::Accent::Sunset),
+                ("海洋", music::Accent::Ocean),
+                ("森林", music::Accent::Forest),
+            ]
+            .into_iter()
+            .map(|(name, option)| (name, Accent(option), preferences.accent == option))
+            .collect(),
+        );
+        submenu(
+            "在线播放音质",
+            [
+                ("标准", music::Quality::Standard),
+                ("高音质", music::Quality::High),
+                ("无损", music::Quality::Lossless),
+            ]
+            .into_iter()
+            .map(|(name, option)| (name, Quality(option), preferences.quality == option))
+            .collect(),
+        );
+        submenu(
+            "窗口快捷键",
+            KEY_NAMES
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| (name, Shortcut(i, false), false))
+                .collect(),
+        );
+        submenu(
+            "全局快捷键设置",
+            KEY_NAMES
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| (name, Shortcut(i, true), false))
+                .collect(),
+        );
+        submenu(
+            "Last.fm",
+            vec![
+                ("连接 Last.fm…", LastFmAuthorize, false),
+                ("完成 Last.fm 授权", LastFmFinish, false),
+                ("断开 Last.fm", LastFmDisconnect, false),
+            ],
+        );
+        for (text, action, checked) in [
+            ("显示歌词翻译", Translation, preferences.translation),
+            ("启用全局快捷键", Global, preferences.global_shortcuts),
+            ("恢复默认快捷键", ResetShortcuts, false),
+            ("音频缓存上限…", CacheLimit, false),
+            ("音频输出设备…", AudioDevice, false),
+            ("清除音频缓存…", ClearCache, false),
+        ] {
+            actions.push(action);
+            AppendMenuW(
+                root,
+                MF_STRING | if checked { MF_CHECKED } else { 0 },
+                actions.len(),
+                wide(text).as_ptr(),
+            );
+        }
+        let mut trigger: RECT = zeroed();
+        GetWindowRect(self.button(PROFILE), &mut trigger);
+        let selected = TrackPopupMenu(
+            root,
+            TPM_RETURNCMD | TPM_NONOTIFY,
+            trigger.right + 4,
+            trigger.top,
+            0,
+            self.window,
+            null(),
+        );
+        DestroyMenu(root);
+        selected
+            .checked_sub(1)
+            .and_then(|index| actions.get(index as usize))
+            .copied()
+    }
+
+    pub unsafe fn seek_position(&self) -> i32 {
+        SendMessageW(self.seek, TBM_GETPOS, 0, 0) as i32
+    }
+    pub unsafe fn volume_position(&self) -> i32 {
+        SendMessageW(self.volume, TBM_GETPOS, 0, 0) as i32
+    }
+
+    pub unsafe fn pick_files(&self) -> Vec<PathBuf> {
+        use windows_sys::Win32::UI::Controls::Dialogs::*;
+        let mut buffer = vec![0u16; 65_536];
+        let filter = wide(
+            "音频文件（MP3、FLAC、WAV 等）\0*.mp3;*.flac;*.wav;*.m4a;*.aac;*.mp4;*.ogg;*.aif;*.aiff\0所有文件\0*.*\0",
+        );
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.window,
+            lpstrFilter: filter.as_ptr(),
+            nFilterIndex: 1,
+            lpstrFile: buffer.as_mut_ptr(),
+            nMaxFile: buffer.len() as u32,
+            lpstrTitle: windows_sys::w!("添加音乐文件"),
+            Flags: OFN_ALLOWMULTISELECT
+                | OFN_EXPLORER
+                | OFN_FILEMUSTEXIST
+                | OFN_NOCHANGEDIR
+                | OFN_PATHMUSTEXIST,
+            ..zeroed()
+        };
+        if GetOpenFileNameW(&mut dialog) == 0 {
+            return Vec::new();
+        }
+        let mut parts = buffer
+            .split(|&w| w == 0)
+            .take_while(|part| !part.is_empty())
+            .map(std::ffi::OsString::from_wide);
+        let Some(first) = parts.next() else {
+            return Vec::new();
+        };
+        let folder = PathBuf::from(first);
+        let children: Vec<_> = parts.map(|file| folder.join(file)).collect();
+        if children.is_empty() {
+            vec![folder]
+        } else {
+            children
+        }
+    }
+
+    pub unsafe fn pick_folder(&self) -> Option<PathBuf> {
+        let mut name = [0u16; 260];
+        let dialog = BROWSEINFOW {
+            hwndOwner: self.window,
+            pszDisplayName: name.as_mut_ptr(),
+            lpszTitle: windows_sys::w!("选择要扫描的音乐文件夹"),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            ..zeroed()
+        };
+        let folder = SHBrowseForFolderW(&dialog);
+        if folder.is_null() {
+            return None;
+        }
+        let mut buffer = [0u16; 260];
+        let ok = SHGetPathFromIDListW(folder, buffer.as_mut_ptr());
+        CoTaskMemFree(folder.cast());
+        let length = buffer.iter().position(|&w| w == 0).unwrap_or(buffer.len());
+        (ok != 0 && length > 0)
+            .then(|| PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length])))
+    }
+
+    pub unsafe fn tray_add(&self) -> bool {
+        let mut icon: NOTIFYICONDATAW = zeroed();
+        icon.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        icon.hWnd = self.window;
+        icon.uID = 1;
+        icon.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
+        icon.uCallbackMessage = TRAY;
+        icon.hIcon = GetClassLongPtrW(self.window, GCLP_HICON) as HICON;
+        let tip = wide("YesPlayMusic · 点击打开播放器");
+        icon.szTip[..tip.len()].copy_from_slice(&tip);
+        Shell_NotifyIconW(NIM_ADD, &icon) != 0
+    }
+
+    pub unsafe fn tray_remove(&self) {
+        let icon = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.window,
+            uID: 1,
+            ..zeroed()
+        };
+        Shell_NotifyIconW(NIM_DELETE, &icon);
+    }
+
+    pub unsafe fn tray_menu(&self) -> i32 {
+        let menu = CreatePopupMenu();
+        let playing = VISUAL.with_borrow(|state| state.playing);
+        for (id, name) in [
+            (TRAY_RESTORE, "打开 YesPlayMusic"),
+            (TOGGLE, if playing { "暂停" } else { "播放 / 继续" }),
+            (PREVIOUS, "上一首"),
+            (NEXT, "下一首"),
+        ] {
+            AppendMenuW(menu, MF_STRING, id as usize, wide(name).as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, TRAY_QUIT as usize, windows_sys::w!("退出"));
+        let mut point: POINT = zeroed();
+        GetCursorPos(&mut point);
+        SetForegroundWindow(self.window);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            0,
+            self.window,
+            null(),
+        );
+        DestroyMenu(menu);
+        PostMessageW(self.window, WM_NULL, 0, 0);
+        command
+    }
+
+    pub unsafe fn online_menu(&self, current: SearchType) -> Option<OnlineCommand> {
+        use OnlineCommand::{Feed as Show, Search};
+        let searches = [
+            SearchType::Song,
+            SearchType::Playlist,
+            SearchType::Album,
+            SearchType::Artist,
+            SearchType::Video,
+        ];
+        let feeds = [
+            Feed::Recommended,
+            Feed::Charts,
+            Feed::MyPlaylists,
+            Feed::Daily,
+            Feed::Radio,
+            Feed::Cloud,
+            Feed::Recent,
+            Feed::LikedAlbums,
+            Feed::LikedArtists,
+            Feed::LikedVideos,
+        ];
+        let menu = CreatePopupMenu();
+        for (index, item) in searches.into_iter().enumerate() {
+            let label = wide(&format!("搜索{}", item.label()));
+            let checked = if current == item { MF_CHECKED } else { 0 };
+            AppendMenuW(menu, MF_STRING | checked, index + 1, label.as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        for (index, item) in feeds.into_iter().enumerate() {
+            if index == 2 {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+            AppendMenuW(menu, MF_STRING, index + 10, wide(item.title()).as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, 20, windows_sys::w!("新建歌单…"));
+        let mut trigger: RECT = zeroed();
+        GetWindowRect(self.button(ONLINE_MENU), &mut trigger);
+        let selected = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN,
+            trigger.right,
+            trigger.bottom + 4,
+            0,
+            self.window,
+            null(),
+        );
+        DestroyMenu(menu);
+        match selected {
+            1..=5 => Some(Search(searches[(selected - 1) as usize])),
+            10..=19 => Some(Show(feeds[(selected - 10) as usize])),
+            20 => Some(OnlineCommand::CreatePlaylist),
+            _ => None,
+        }
+    }
+
+    pub unsafe fn row_menu(&self, actions: &[(&str, RowAction)]) -> Option<RowAction> {
+        let index = self.cursor_menu(actions.iter().map(|(label, _)| *label))?;
+        actions.get(index).map(|(_, action)| *action)
+    }
+
+    pub unsafe fn pick_playlist(&self, playlists: &[(String, u64)]) -> Option<u64> {
+        let index = self.cursor_menu(playlists.iter().map(|(label, _)| label.as_str()))?;
+        playlists.get(index).map(|(_, id)| *id)
+    }
+
+    pub unsafe fn audio_device_menu(&self, devices: &[String]) -> Option<Option<String>> {
+        let labels = std::iter::once("系统默认输出").chain(devices.iter().map(String::as_str));
+        let index = self.cursor_menu(labels)?;
+        Some(
+            index
+                .checked_sub(1)
+                .and_then(|index| devices.get(index))
+                .cloned(),
+        )
+    }
+
+    unsafe fn cursor_menu<'a>(&self, labels: impl Iterator<Item = &'a str>) -> Option<usize> {
+        let menu = CreatePopupMenu();
+        for (index, label) in labels.enumerate() {
+            AppendMenuW(menu, MF_STRING, index + 1, wide(label).as_ptr());
+        }
+        let mut point: POINT = zeroed();
+        GetCursorPos(&mut point);
+        let result = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            0,
+            self.window,
+            null(),
+        );
+        DestroyMenu(menu);
+        (result > 0).then(|| result as usize - 1)
+    }
+
+    pub unsafe fn confirm(&self, question: &str) -> bool {
+        MessageBoxW(
+            self.window,
+            wide(question).as_ptr(),
+            windows_sys::w!("YesPlayMusic"),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) == IDYES
+    }
+}
+
+struct Prompt<'a> {
+    title: &'a str,
+    initial: &'a str,
+    result: Option<String>,
+    secret: bool,
+}
+
+unsafe extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    match msg {
+        WM_INITDIALOG => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp);
+            let prompt = &*(lp as *const Prompt<'_>);
+            caption(hwnd, prompt.title);
+            let edit = GetDlgItem(hwnd, 1001);
+            if prompt.secret {
+                SendMessageW(edit, EM_SETPASSWORDCHAR, 0x2022, 0);
+            }
+            caption(edit, prompt.initial);
+            caption(GetDlgItem(hwnd, IDOK), "确定");
+            caption(GetDlgItem(hwnd, IDCANCEL), "取消");
+            SendMessageW(edit, EM_LIMITTEXT, 160, 0);
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+            1
+        }
+        WM_COMMAND if wp as u16 as i32 == IDOK => {
+            let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Prompt<'_>;
+            if let Some(data) = data.as_mut() {
+                data.result = Some(value(GetDlgItem(hwnd, 1001)));
+            }
+            EndDialog(hwnd, 1);
+            1
+        }
+        WM_CLOSE => {
+            EndDialog(hwnd, 0);
+            1
+        }
+        WM_COMMAND if wp as u16 as i32 == IDCANCEL => {
+            EndDialog(hwnd, 0);
+            1
+        }
+        _ => 0,
+    }
+}
+
+unsafe fn system_uses_light() -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let mut value = 0u32;
+    let mut length = 4u32;
+    RegGetValueW(
+        HKEY_CURRENT_USER,
+        windows_sys::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        windows_sys::w!("AppsUseLightTheme"),
+        RRF_RT_REG_DWORD,
+        null_mut(),
+        (&mut value as *mut u32).cast(),
+        &mut length,
+    );
+    value != 0
+}
+
+fn themed(color: u32) -> u32 {
+    PALETTE.with(|slot| {
+        let (light, accent) = slot.get();
+        if color == ACCENT {
+            return match accent {
+                Accent::Mint => ACCENT,
+                Accent::Sunset => rgb(255, 210, 162),
+                Accent::Ocean => rgb(178, 224, 255),
+                Accent::Forest => rgb(202, 231, 160),
+            };
+        }
+        if !light {
+            return color;
+        }
+        match color {
+            BG => rgb(250, 250, 251),
+            SIDEBAR => rgb(241, 242, 244),
+            PANEL => rgb(245, 246, 248),
+            CONTROL => rgb(231, 233, 236),
+            HOVER => rgb(217, 221, 227),
+            BORDER => rgb(207, 210, 215),
+            TEXT => rgb(31, 34, 37),
+            MUTED => rgb(80, 86, 93),
+            DISABLED => rgb(121, 127, 136),
+            SELECTED => rgb(215, 235, 227),
+            _ => color,
+        }
+    })
+}
+
+fn columns(width: i32) -> [i32; 4] {
+    let time = 52;
+    let album = if width >= 430 { width / 4 } else { 0 };
+    let artist = width / 4;
+    // Allow for the vertical scrollbar even when the current list is short.
+    [width - time - album - artist - 20, artist, album, time]
+}
+
+pub unsafe fn dropped(drop: HDROP) -> Vec<PathBuf> {
+    let mut result = Vec::new();
+    for index in 0..DragQueryFileW(drop, u32::MAX, null_mut(), 0) {
+        let length = DragQueryFileW(drop, index, null_mut(), 0);
+        let mut path = vec![0; length as usize + 1];
+        let copied = DragQueryFileW(drop, index, path.as_mut_ptr(), length + 1);
+        if copied > 0 {
+            result.push(PathBuf::from(std::ffi::OsString::from_wide(
+                &path[..copied as usize],
+            )));
+        }
+    }
+    DragFinish(drop);
+    result
+}
+
+pub unsafe fn list_display(info: &mut NMLVDISPINFOW) {
+    let item = &mut info.item;
+    if item.mask & LVIF_TEXT == 0 || item.pszText.is_null() || item.cchTextMax <= 0 {
+        return;
+    }
+    ROWS.with_borrow(|rows| {
+        let text = rows
+            .get(item.iItem as usize)
+            .and_then(|r| r.0.get(item.iSubItem as usize))
+            .map(Vec::as_slice)
+            .unwrap_or(&[0]);
+        let count = (text.len() - 1).min(item.cchTextMax as usize - 1);
+        std::ptr::copy_nonoverlapping(text.as_ptr(), item.pszText, count);
+        *item.pszText.add(count) = 0;
+    });
+}
+
+pub unsafe fn list_paint(lp: LPARAM) -> LRESULT {
+    let draw = &mut *(lp as *mut NMLVCUSTOMDRAW);
+    match draw.nmcd.dwDrawStage {
+        CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
+        CDDS_ITEMPREPAINT => (CDRF_NOTIFYSUBITEMDRAW | CDRF_NEWFONT) as LRESULT,
+        stage if stage == CDDS_ITEMPREPAINT | CDDS_SUBITEM => {
+            draw.clrText = themed(if draw.iSubItem == 0 { TEXT } else { MUTED });
+            draw.clrTextBk = themed(if draw.nmcd.dwItemSpec % 2 == 0 {
+                BG
+            } else {
+                SIDEBAR
+            });
+            CDRF_NEWFONT as LRESULT
+        }
+        _ => CDRF_DODEFAULT as LRESULT,
+    }
+}
+
+pub unsafe fn slider_paint(lp: LPARAM) -> LRESULT {
+    let draw = &*(lp as *const NMCUSTOMDRAW);
+    if draw.dwDrawStage != CDDS_PREPAINT {
+        return CDRF_DODEFAULT as LRESULT;
+    }
+    let hdc = draw.hdc;
+    let slider = draw.hdr.hwndFrom;
+    let mut channel: RECT = zeroed();
+    let mut thumb: RECT = zeroed();
+    let mut client: RECT = zeroed();
+    GetClientRect(slider, &mut client);
+    SendMessageW(
+        slider,
+        TBM_GETCHANNELRECT,
+        0,
+        &mut channel as *mut _ as LPARAM,
+    );
+    SendMessageW(slider, TBM_GETTHUMBRECT, 0, &mut thumb as *mut _ as LPARAM);
+    let (dpi, lyrics, surface) =
+        VISUAL.with_borrow(|state| (state.dpi, state.layout.lyrics, state.lyrics_surface));
+    let p = |units| units * dpi / 96;
+    let center = (client.bottom + client.top) / 2;
+    let position = (thumb.left + thumb.right) / 2;
+    let seek = draw.hdr.idFrom == SEEK as usize;
+    buffer_paint(hdc, client, |hdc| {
+        fill(hdc, &client, if lyrics { surface } else { PANEL });
+        if seek && !lyrics {
+            let rail = RECT {
+                left: 0,
+                right: client.right,
+                top: center - p(1),
+                bottom: center + p(1),
+            };
+            fill(hdc, &rail, BORDER);
+            if IsWindowEnabled(slider) != 0 {
+                fill(
+                    hdc,
+                    &RECT {
+                        right: position,
+                        ..rail
+                    },
+                    ACCENT,
+                );
+                if GetFocus() == slider {
+                    circle(hdc, position - p(4), center - p(4), p(8), ACCENT);
+                }
+            }
+            return;
+        }
+        let rail = RECT {
+            left: channel.left,
+            right: channel.right,
+            top: center - p(2),
+            bottom: center + p(2),
+        };
+        rounded(
+            hdc,
+            rail,
+            p(4),
+            if lyrics {
+                surface + rgb(27, 27, 27)
+            } else {
+                BORDER
+            },
+        );
+        if IsWindowEnabled(slider) != 0 {
+            if position > rail.left {
+                rounded(
+                    hdc,
+                    RECT {
+                        right: position,
+                        ..rail
+                    },
+                    p(4),
+                    if lyrics { rgb(218, 214, 222) } else { MUTED },
+                );
+            }
+            if GetFocus() == slider {
+                circle(hdc, position - p(4), center - p(4), p(8), TEXT);
+            }
+            if GetFocus() == slider {
+                let mut focus = client;
+                InflateRect(&mut focus, -1, -1);
+                DrawFocusRect(hdc, &focus);
+            }
+        }
+    });
+    CDRF_SKIPDEFAULT as LRESULT
+}
+
+unsafe extern "system" fn query_proc(
+    hwnd: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    if message == WM_NCDESTROY {
+        RemoveWindowSubclass(hwnd, Some(query_proc), id);
+    }
+    let result = DefSubclassProc(hwnd, message, wp, lp);
+    match message {
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            InvalidateRect(hwnd, null(), 1);
+        }
+        WM_PAINT | WM_PRINTCLIENT if GetFocus() != hwnd && GetWindowTextLengthW(hwnd) == 0 => {
+            let hdc = if message == WM_PRINTCLIENT {
+                wp as HDC
+            } else {
+                GetDC(hwnd)
+            };
+            if hdc.is_null() {
+                return result;
+            }
+            let mut rect: RECT = zeroed();
+            GetClientRect(hwnd, &mut rect);
+            VISUAL.with_borrow(|state| {
+                rect.left += 10 * state.dpi / 96;
+                let hint = "搜索";
+                text(hdc, hint, rect, state.font, MUTED, 0);
+            });
+            if message != WM_PRINTCLIENT {
+                ReleaseDC(hwnd, hdc);
+            }
+        }
+        _ => {}
+    }
+    result
+}
+
+pub unsafe fn control_color(message: u32, hdc: HDC, _child: HWND) -> LRESULT {
+    SetTextColor(hdc, themed(TEXT));
+    SetBkColor(hdc, themed(CONTROL));
+    if message == WM_CTLCOLORSTATIC {
+        SetBkMode(hdc, TRANSPARENT as i32);
+    }
+    EDIT_BRUSH.with(|brush| brush.get() as LRESULT)
+}
+
+unsafe fn fill(hdc: HDC, rect: &RECT, color: u32) {
+    SetDCBrushColor(hdc, themed(color));
+    FillRect(hdc, rect, GetStockObject(DC_BRUSH) as HBRUSH);
+}
+
+unsafe fn rounded(hdc: HDC, rect: RECT, radius: i32, color: u32) {
+    let brush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+    let pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    SetDCBrushColor(hdc, themed(color));
+    RoundRect(
+        hdc,
+        rect.left,
+        rect.top,
+        rect.right + 1,
+        rect.bottom + 1,
+        radius,
+        radius,
+    );
+    SelectObject(hdc, pen);
+    SelectObject(hdc, brush);
+}
+
+unsafe fn circle(hdc: HDC, x: i32, y: i32, diameter: i32, color: u32) {
+    let brush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+    let pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    SetDCBrushColor(hdc, themed(color));
+    Ellipse(hdc, x, y, x + diameter, y + diameter);
+    SelectObject(hdc, pen);
+    SelectObject(hdc, brush);
+}
+
+unsafe fn text(hdc: HDC, value: &str, mut r: RECT, font: HFONT, color: u32, extra: u32) {
+    if value.is_empty() || r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    let font = if value
+        .chars()
+        .any(|c| matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'))
+    {
+        VISUAL.with_borrow(|state| {
+            [state.font, state.large, state.bold, state.small]
+                .iter()
+                .position(|handle| *handle == font)
+                .map_or(font, |index| state.cjk[index])
+        })
+    } else {
+        font
+    };
+    let old = SelectObject(hdc, font);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    let foreground = if color == INK {
+        INK
+    } else if color == ACCENT && PALETTE.with(|p| p.get().0) {
+        rgb(27, 99, 66)
+    } else {
+        themed(color)
+    };
+    SetTextColor(hdc, foreground);
+    let contents = wide(value);
+    DrawTextW(
+        hdc,
+        contents.as_ptr(),
+        (contents.len() - 1) as i32,
+        &mut r,
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | extra,
+    );
+    SelectObject(hdc, old);
+}
+
+pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
+    let id = draw.CtlID as i32;
+    if draw.CtlType != ODT_BUTTON {
+        return;
+    }
+    VISUAL.with_borrow(|state| {
+        let hdc = draw.hDC;
+        if draw_main_button(hdc, draw, state, id) {
+            return;
+        }
+        let mut rect = draw.rcItem;
+        let nav = (LOCAL..=SETTINGS).contains(&id) || id == LYRICS;
+        let selected = state.view.id() == id
+            || (id == LYRICS && state.layout.lyrics)
+            || matches!(
+                (state.auth_method, id),
+                (LoginMethod::Qr, QR) | (LoginMethod::Email, EMAIL) | (LoginMethod::Phone, PHONE)
+            )
+            || matches!(
+                (state.explore_feed, id),
+                (HomeFeed::Recommended, DISCOVER_RECOMMENDED)
+                    | (HomeFeed::Artists, DISCOVER_ARTISTS)
+                    | (HomeFeed::Albums, DISCOVER_ALBUMS)
+                    | (HomeFeed::Charts, DISCOVER_CHARTS)
+            );
+        let accent =
+            matches!(id, TOGGLE | AUTH_SUBMIT) || (id == FIND && state.view == View::Online);
+        let disabled = draw.itemState & ODS_DISABLED != 0;
+        let pressed = draw.itemState & ODS_SELECTED != 0;
+        let hovering = POINTER.with(|slot| slot.get() == draw.hwndItem);
+        let compress = if pressed && PRESSED.with(|slot| slot.get() == draw.hwndItem) {
+            1.0
+        } else {
+            RELEASE.with(|slot| {
+                slot.get()
+                    .filter(|(hwnd, _)| *hwnd == draw.hwndItem)
+                    .map_or(0.0, |(_, start)| {
+                        (1.0 - start.elapsed().as_secs_f64() / 0.14)
+                            .max(0.0)
+                            .powi(3)
+                    })
+            })
+        };
+        let surface = if nav {
+            SIDEBAR
+        } else if id >= PREVIOUS && id <= MODE {
+            PANEL
+        } else {
+            BG
+        };
+        fill(hdc, &rect, surface);
+        let inset_x = (f64::from(rect.right - rect.left) * 0.015 * compress).round() as i32;
+        let inset_y = (f64::from(rect.bottom - rect.top) * 0.015 * compress).round() as i32;
+        InflateRect(&mut rect, -inset_x, -inset_y);
+        let background = if disabled {
+            surface
+        } else if pressed && !accent {
+            SELECTED
+        } else if accent {
+            ACCENT
+        } else if selected {
+            SELECTED
+        } else if hovering {
+            HOVER
+        } else if nav {
+            surface
+        } else {
+            CONTROL
+        };
+        rounded(hdc, rect, 10 * state.dpi / 96, background);
+        let foreground = if disabled {
+            DISABLED
+        } else if accent {
+            INK
+        } else if selected {
+            ACCENT
+        } else {
+            TEXT
+        };
+        let label = value(draw.hwndItem);
+        let mut inset = rect;
+        if nav {
+            inset.left += 15 * state.dpi / 96;
+            inset.right -= 6;
+        }
+        text(
+            hdc,
+            &label,
+            inset,
+            state.font,
+            foreground,
+            if nav { 0 } else { DT_CENTER },
+        );
+        if draw.itemState & ODS_FOCUS != 0 {
+            inset = rect;
+            InflateRect(&mut inset, -3, -3);
+            DrawFocusRect(hdc, &inset);
+        }
+    });
+}
+
+unsafe fn draw_mark(hdc: HDC, x: i32, y: i32, size: i32, dpi: i32, mark: &str, color: u32) {
+    let px = size * dpi / 96;
+    let font = CreateFontW(
+        -px,
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        ANTIALIASED_QUALITY as u32,
+        0,
+        windows_sys::w!("Segoe MDL2 Assets"),
+    );
+    let r = RECT {
+        left: x * dpi / 96 - px,
+        top: y * dpi / 96 - px,
+        right: x * dpi / 96 + px,
+        bottom: y * dpi / 96 + px,
+    };
+    text(hdc, mark, r, font, color, DT_CENTER);
+    DeleteObject(font);
+}
+
+unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: i32) -> bool {
+    let nav = matches!(id, HOME | EXPLORE | LOCAL);
+    let icons = matches!(
+        id,
+        NAV_BACK
+            | NAV_FORWARD
+            | FIND
+            | PROFILE
+            | PREVIOUS
+            | TOGGLE
+            | NEXT
+            | FAVORITE_NOW
+            | QUEUE
+            | MODE
+            | SHUFFLE
+            | LYRICS
+            | LYRICS_ADD
+            | LYRICS_EXPAND
+            | DETAIL_PLAY
+            | DETAIL_MENU
+    );
+    if !nav && !icons {
+        return false;
+    }
+    let rect = draw.rcItem;
+    let footer = matches!(
+        id,
+        PREVIOUS | TOGGLE | NEXT | FAVORITE_NOW | QUEUE | MODE | SHUFFLE | LYRICS
+    );
+    let surface = if state.layout.lyrics {
+        state.lyrics_surface
+    } else if footer {
+        PANEL
+    } else if id == FIND {
+        CONTROL
+    } else {
+        BG
+    };
+    fill(hdc, &rect, surface);
+    let hovered = POINTER.with(|pointer| pointer.get() == draw.hwndItem);
+    if id == DETAIL_PLAY {
+        let color = if PALETTE.with(|p| p.get().0) {
+            rgb(255, 231, 242)
+        } else {
+            rgb(60, 25, 42)
+        };
+        rounded(
+            hdc,
+            rect,
+            12 * state.dpi / 96,
+            if hovered { HOVER } else { color },
+        );
+        triangle(
+            hdc,
+            16 * state.dpi / 96,
+            13 * state.dpi / 96,
+            14 * state.dpi / 96,
+            PINK,
+        );
+        let mut label = rect;
+        label.left += 16 * state.dpi / 96;
+        text(hdc, "播放", label, state.bold, PINK, DT_CENTER);
+        if draw.itemState & ODS_FOCUS != 0 {
+            DrawFocusRect(hdc, &rect);
+        }
+        return true;
+    }
+    if id == DETAIL_MENU {
+        rounded(
+            hdc,
+            rect,
+            12 * state.dpi / 96,
+            if hovered { HOVER } else { CONTROL },
+        );
+    }
+    if hovered && id != PROFILE && id != FIND && draw.itemState & ODS_DISABLED == 0 {
+        rounded(
+            hdc,
+            rect,
+            10 * state.dpi / 96,
+            if state.layout.lyrics {
+                state.lyrics_surface + rgb(16, 16, 16)
+            } else {
+                HOVER
+            },
+        );
+    }
+    if nav {
+        let selected = match id {
+            HOME => state.view == View::Home,
+            EXPLORE => state.view == View::Explore,
+            LOCAL => matches!(state.view, View::Library | View::Local | View::Favorites),
+            _ => false,
+        };
+        text(
+            hdc,
+            &value(draw.hwndItem),
+            rect,
+            state.bold,
+            if selected { PINK } else { TEXT },
+            DT_CENTER,
+        );
+    } else {
+        let x = (rect.left + rect.right) * 48 / state.dpi;
+        let y = (rect.top + rect.bottom) * 48 / state.dpi;
+        let label = value(draw.hwndItem);
+        let (mark, size) = match id {
+            NAV_BACK => ("\u{e76b}", 18),
+            NAV_FORWARD => ("\u{e76c}", 18),
+            FIND => ("\u{e721}", 14),
+            PREVIOUS => ("\u{e892}", 19),
+            TOGGLE if state.playing => ("\u{e769}", 24),
+            TOGGLE if label == "取消" => ("\u{e71a}", 20),
+            TOGGLE => ("\u{e768}", 24),
+            NEXT => ("\u{e893}", 19),
+            FAVORITE_NOW if state.liked_now => ("\u{eb52}", 15),
+            FAVORITE_NOW => ("\u{eb51}", 15),
+            LYRICS_ADD => ("\u{e710}", 15),
+            LYRICS_EXPAND => ("\u{e740}", 16),
+            DETAIL_MENU => ("\u{e712}", 16),
+            QUEUE => ("\u{e90b}", 17),
+            MODE if label == "单曲循环" => ("\u{e8ed}", 17),
+            MODE => ("\u{e8ee}", 17),
+            SHUFFLE => ("\u{e8b1}", 17),
+            LYRICS if state.layout.lyrics => ("\u{e70d}", 14),
+            LYRICS => ("\u{e70e}", 14),
+            PROFILE => ("\u{e77b}", 17),
+            _ => ("", 14),
+        };
+        let avatar = state.avatar.as_ref().filter(|_| id == PROFILE);
+        if id == PROFILE {
+            let size = 28 * state.dpi / 96;
+            let left = (rect.left + rect.right - size) / 2;
+            let top = (rect.top + rect.bottom - size) / 2;
+            if let Some(cover) = avatar {
+                cover_image(
+                    hdc,
+                    cover,
+                    RECT {
+                        left,
+                        top,
+                        right: left + size,
+                        bottom: top + size,
+                    },
+                    size,
+                );
+            } else {
+                circle(hdc, left, top, size, CONTROL);
+            }
+        }
+        let color = if draw.itemState & ODS_DISABLED != 0 {
+            DISABLED
+        } else if (id == SHUFFLE && state.shuffle)
+            || (id == MODE && label != "顺序")
+            || (id == FAVORITE_NOW && state.liked_now)
+        {
+            PINK
+        } else if id == FIND {
+            MUTED
+        } else if state.layout.lyrics {
+            rgb(255, 254, 253)
+        } else {
+            TEXT
+        };
+        if avatar.is_none() {
+            draw_mark(hdc, x, y, size, state.dpi, mark, color);
+        }
+    }
+    if draw.itemState & ODS_FOCUS != 0 && draw.itemState & ODS_NOFOCUSRECT == 0 {
+        let mut focus = rect;
+        InflateRect(&mut focus, -3, -3);
+        DrawFocusRect(hdc, &focus);
+    }
+    true
+}
+
+unsafe extern "system" fn button_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            let previous = POINTER.with(|slot| slot.replace(hwnd));
+            if previous != hwnd {
+                if !previous.is_null() {
+                    InvalidateRect(previous, null(), 0);
+                }
+                let track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let mut track = track;
+                TrackMouseEvent(&mut track);
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+        WM_MOUSELEAVE => {
+            POINTER.with(|slot| {
+                if slot.get() == hwnd {
+                    slot.set(null_mut());
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
+        }
+        WM_LBUTTONDOWN => {
+            PRESSED.with(|slot| slot.set(hwnd));
+            RELEASE.with(|slot| {
+                if let Some((old, _)) = slot.take() {
+                    KillTimer(old, RELEASE_TIMER);
+                }
+            });
+        }
+        WM_LBUTTONUP => {
+            let was_pressed = PRESSED.with(|slot| slot.replace(null_mut()) == hwnd);
+            // Frequently used controls act immediately. Only the primary pointer
+            // button has a short release tween, following the system motion setting.
+            let mut enabled = 0i32;
+            if was_pressed
+                && GetDlgCtrlID(hwnd) == TOGGLE
+                && SystemParametersInfoW(
+                    SPI_GETCLIENTAREAANIMATION,
+                    0,
+                    (&mut enabled as *mut i32).cast(),
+                    0,
+                ) != 0
+                && enabled != 0
+            {
+                RELEASE.with(|slot| slot.set(Some((hwnd, Instant::now()))));
+                SetTimer(hwnd, RELEASE_TIMER, 16, None);
+            }
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            PRESSED.with(|slot| {
+                if slot.get() == hwnd {
+                    slot.set(null_mut());
+                }
+            });
+        }
+        WM_TIMER if wp == RELEASE_TIMER => {
+            let active = RELEASE.with(|slot| {
+                slot.get().is_some_and(|(target, start)| {
+                    target == hwnd && start.elapsed().as_millis() < 140
+                })
+            });
+            if !active || IsWindowVisible(hwnd) == 0 {
+                KillTimer(hwnd, RELEASE_TIMER);
+                RELEASE.with(|slot| {
+                    if slot.get().is_some_and(|(target, _)| target == hwnd) {
+                        slot.set(None);
+                    }
+                });
+            }
+            InvalidateRect(hwnd, null(), 0);
+            return 0;
+        }
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(button_proc), id);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+struct Placement<'a> {
+    tile: &'a covers::Tile,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+struct Band<'a> {
+    title: &'a str,
+    y: i32,
+    columns: usize,
+    placements: Vec<Placement<'a>>,
+}
+
+fn grid(state: &Visual) -> (Vec<Band<'_>>, i32) {
+    let g = state.layout;
+    let mut y = gallery_top(state) + if state.view == View::Home { 14 } else { 6 };
+    let mut bands = Vec::new();
+    for section in &state.home_sections {
+        if section.tiles.is_empty() {
+            continue;
+        }
+        let count = section.columns as i32;
+        let gap = 24;
+        let width = ((g.right - g.main - gap * (count - 1)) / count).max(26);
+        let height = if section.columns == 2 { 145 } else { width };
+        let cards = section
+            .tiles
+            .iter()
+            .enumerate()
+            .map(|(index, tile)| {
+                let index = index as i32;
+                Placement {
+                    tile,
+                    x: g.main + index % count * (width + gap),
+                    y: y + 50 + index / count * (height + 84) - state.scroll,
+                    width,
+                    height,
+                }
+            })
+            .collect();
+        bands.push(Band {
+            title: section.title,
+            y: y - state.scroll,
+            columns: section.columns,
+            placements: cards,
+        });
+        y += 50 + (section.tiles.len().div_ceil(section.columns) as i32) * (height + 84) + 26;
+    }
+    (bands, y)
+}
+
+fn gallery_top(state: &Visual) -> i32 {
+    match state.view {
+        View::Home => 61,
+        View::Library => 166,
+        _ => 108,
+    }
+}
+
+fn max_scroll(state: &Visual) -> i32 {
+    (grid(state).1 - state.layout.footer).max(0)
+}
+
+unsafe fn invalidate_tile(window: HWND, state: &Visual, id: u64) {
+    if !state.view.gallery() || state.layout.lyrics {
+        return;
+    }
+    let p = |px| px * state.dpi / 96;
+    for item in grid(state).0.into_iter().flat_map(|band| band.placements) {
+        if item.tile.id != id {
+            continue;
+        }
+        let top = item.y.max(gallery_top(state));
+        let bottom = (item.y + item.height).min(state.layout.footer);
+        if top < bottom {
+            let region = RECT {
+                left: p(item.x),
+                top: p(top),
+                right: p(item.x + item.width) + 1,
+                bottom: p(bottom) + 1,
+            };
+            InvalidateRect(window, &region, 0);
+        }
+    }
+}
+
+unsafe fn buffer_paint(hdc: HDC, dirty: RECT, draw: impl FnOnce(HDC)) {
+    let width = dirty.right - dirty.left;
+    let height = dirty.bottom - dirty.top;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let memory = CreateCompatibleDC(hdc);
+    if memory.is_null() {
+        draw(hdc);
+        return;
+    }
+    let bitmap = CreateCompatibleBitmap(hdc, width, height);
+    if bitmap.is_null() {
+        DeleteDC(memory);
+        draw(hdc);
+        return;
+    }
+    let old = SelectObject(memory, bitmap);
+    SetViewportOrgEx(memory, -dirty.left, -dirty.top, null_mut());
+    IntersectClipRect(memory, dirty.left, dirty.top, dirty.right, dirty.bottom);
+    draw(memory);
+    BitBlt(
+        hdc, dirty.left, dirty.top, width, height, memory, dirty.left, dirty.top, SRCCOPY,
+    );
+    SelectObject(memory, old);
+    DeleteObject(bitmap);
+    DeleteDC(memory);
+}
+
+fn find_tile(state: &Visual, lp: LPARAM) -> Option<(&covers::Tile, bool)> {
+    if state.layout.lyrics {
+        return None;
+    }
+    let x = lp as u16 as i16 as i32 * 96 / state.dpi;
+    let y = (lp >> 16) as u16 as i16 as i32 * 96 / state.dpi;
+    let top = gallery_top(state);
+    if !(top..state.layout.footer).contains(&y) {
+        return None;
+    }
+    for band in grid(state).0 {
+        for place in band.placements {
+            if (place.x..place.x + place.width).contains(&x)
+                && (place.y..place.y + place.height + 41).contains(&y)
+            {
+                let play = matches!(
+                    place.tile.target,
+                    TileTarget::Playlist(_) | TileTarget::Album(_)
+                ) && (x - place.x - place.width / 2).abs() < 27
+                    && (y - place.y - place.height / 2).abs() < 27;
+                return Some((place.tile, play));
+            }
+        }
+    }
+    None
+}
+
+unsafe fn cover_image(hdc: HDC, cover: &Cover, rect: RECT, radius: i32) {
+    let saved = SaveDC(hdc);
+    let region = CreateRoundRectRgn(
+        rect.left,
+        rect.top,
+        rect.right + 1,
+        rect.bottom + 1,
+        radius,
+        radius,
+    );
+    if !region.is_null() {
+        // GDI regions use device coordinates, including on a partial back buffer.
+        let mut origin = POINT::default();
+        GetViewportOrgEx(hdc, &mut origin);
+        OffsetRgn(region, origin.x, origin.y);
+        ExtSelectClipRgn(hdc, region, RGN_AND);
+    }
+    DeleteObject(region);
+    SetStretchBltMode(hdc, HALFTONE);
+    let bitmap = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: cover.width,
+            biHeight: -cover.height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..zeroed()
+        },
+        ..zeroed()
+    };
+    StretchDIBits(
+        hdc,
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        0,
+        0,
+        cover.width,
+        cover.height,
+        cover.bgra.as_ptr().cast(),
+        &bitmap,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+    RestoreDC(hdc, saved);
+}
+
+unsafe fn triangle(hdc: HDC, x: i32, y: i32, size: i32, color: u32) {
+    let vertices = [
+        POINT { x, y },
+        POINT {
+            x: x + size,
+            y: y + size / 2,
+        },
+        POINT { x, y: y + size },
+    ];
+    let brush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+    let pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    SetDCBrushColor(hdc, color);
+    Polygon(hdc, vertices.as_ptr(), 3);
+    SelectObject(hdc, pen);
+    SelectObject(hdc, brush);
+}
+
+pub unsafe fn paint(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    buffer_paint(hdc, ps.rcPaint, |hdc| {
+        VISUAL.with_borrow(|state| {
+            let g = state.layout;
+            let p = |px| px * state.dpi / 96;
+            let rect = |x, y, w, h| RECT {
+                left: p(x),
+                top: p(y),
+                right: p(x + w),
+                bottom: p(y + h),
+            };
+            let write = |value: &str, x, y, w, h, font, color, flags| {
+                text(hdc, value, rect(x, y, w, h), font, color, flags)
+            };
+            let content_w = g.right - g.main;
+            if g.lyrics {
+                pages::paint_lyrics(hdc, state, ps.rcPaint);
+                return;
+            }
+            fill(hdc, &ps.rcPaint, BG);
+            rounded(hdc, rect(g.right - 240, 13, 201, 32), p(12), CONTROL);
+            if pages::detail_visible(state) {
+                pages::paint_detail(hdc, state);
+            } else if state.view.gallery() {
+                if state.view == View::Library {
+                    let title = state
+                        .account
+                        .as_ref()
+                        .map_or_else(|| "音乐库".to_owned(), |name| format!("{name} 的音乐库"));
+                    write(&title, g.main, 78, content_w, 48, state.large, TEXT, 0);
+                }
+                let clipped = SaveDC(hdc);
+                let limit = gallery_top(state);
+                IntersectClipRect(hdc, 0, p(limit), p(g.width), p(g.footer));
+                for band in grid(state).0 {
+                    if band.y + 34 >= limit {
+                        write(
+                            band.title,
+                            g.main,
+                            band.y,
+                            content_w,
+                            36,
+                            state.large,
+                            TEXT,
+                            0,
+                        );
+                    }
+                    if band.y > g.footer {
+                        break;
+                    }
+                    for tile in band.placements {
+                        if tile.y + tile.height + 55 < limit || tile.y >= g.footer {
+                            continue;
+                        }
+                        let r = rect(tile.x, tile.y, tile.width, tile.height);
+                        let corner = if band.columns == 6 {
+                            p(tile.width)
+                        } else {
+                            p(22)
+                        };
+                        let cover = state.covers.get(&tile.tile.id);
+                        if let Some(cover) = cover {
+                            if state.view == View::Library && band.columns == 2 {
+                                rounded(hdc, r, corner, CONTROL);
+                                cover_image(
+                                    hdc,
+                                    cover,
+                                    rect(
+                                        tile.x + tile.width - tile.height,
+                                        tile.y,
+                                        tile.height,
+                                        tile.height,
+                                    ),
+                                    corner,
+                                );
+                            } else {
+                                cover_image(hdc, cover, r, corner);
+                            }
+                        } else {
+                            rounded(
+                                hdc,
+                                r,
+                                corner,
+                                if band.columns == 2 { SELECTED } else { CONTROL },
+                            );
+                        }
+                        if band.columns == 2 {
+                            write(
+                                &tile.tile.title,
+                                tile.x + 22,
+                                tile.y + 38,
+                                tile.width - 44,
+                                55,
+                                state.large,
+                                TEXT,
+                                0,
+                            );
+                            if !tile.tile.caption.is_empty() {
+                                write(
+                                    &tile.tile.caption,
+                                    tile.x + 22,
+                                    tile.y + 91,
+                                    tile.width - 44,
+                                    24,
+                                    state.font,
+                                    MUTED,
+                                    0,
+                                );
+                            }
+                        } else {
+                            write(
+                                &tile.tile.title,
+                                tile.x,
+                                tile.y + tile.height + 8,
+                                tile.width,
+                                25,
+                                state.bold,
+                                TEXT,
+                                0,
+                            );
+                            write(
+                                &tile.tile.caption,
+                                tile.x,
+                                tile.y + tile.height + 33,
+                                tile.width,
+                                20,
+                                state.small,
+                                MUTED,
+                                0,
+                            );
+                            if state.tile_hover == Some(tile.tile.id) && band.columns != 6 {
+                                let x = tile.x + tile.width / 2;
+                                let y = tile.y + tile.height / 2;
+                                circle(hdc, p(x - 25), p(y - 25), p(50), rgb(81, 64, 116));
+                                triangle(hdc, p(x - 7), p(y - 9), p(18), rgb(255, 255, 255));
+                            }
+                        }
+                    }
+                }
+                if state.view == View::Explore && state.home_sections.is_empty() {
+                    write(
+                        "正在加载…",
+                        g.main,
+                        132,
+                        content_w,
+                        40,
+                        state.font,
+                        MUTED,
+                        0,
+                    );
+                }
+                RestoreDC(hdc, clipped);
+            } else {
+                write(
+                    &state.title,
+                    g.main,
+                    78,
+                    content_w - if state.view == View::Online { 144 } else { 0 },
+                    48,
+                    state.large,
+                    TEXT,
+                    0,
+                );
+                if state.view == View::Account {
+                    let form_width = content_w.min(400);
+                    if let Some(account) = &state.account {
+                        let offset = if let Some(cover) = &state.avatar {
+                            cover_image(hdc, cover, rect(g.main, 145, 42, 42), p(42));
+                            54
+                        } else {
+                            0
+                        };
+                        write(
+                            &format!("已登录 · {account}"),
+                            g.main + offset,
+                            150,
+                            content_w - offset,
+                            32,
+                            state.font,
+                            TEXT,
+                            0,
+                        );
+                    } else if state.auth_method == LoginMethod::Qr {
+                        if let Some((size, pixels)) = &state.qr {
+                            let size = *size;
+                            let square = (p((g.footer - 251).clamp(105, 176)) / (size + 8)).max(2);
+                            let x = p(g.main);
+                            let y = p(232);
+                            let extent = square * (size + 8);
+                            fill(
+                                hdc,
+                                &RECT {
+                                    left: x,
+                                    top: y,
+                                    right: x + extent,
+                                    bottom: y + extent,
+                                },
+                                rgb(254, 255, 255),
+                            );
+                            for (index, dark) in pixels.iter().enumerate() {
+                                if *dark {
+                                    let left = x + (4 + index as i32 % size) * square;
+                                    let top = y + (4 + index as i32 / size) * square;
+                                    fill(
+                                        hdc,
+                                        &RECT {
+                                            left,
+                                            top,
+                                            right: left + square,
+                                            bottom: top + square,
+                                        },
+                                        rgb(0, 0, 0),
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        write(
+                            if state.auth_method == LoginMethod::Phone {
+                                "中国大陆手机号"
+                            } else {
+                                "网易云账号邮箱"
+                            },
+                            g.main,
+                            186,
+                            form_width,
+                            18,
+                            state.small,
+                            MUTED,
+                            0,
+                        );
+                        write(
+                            if state.auth_method == LoginMethod::Phone {
+                                "密码（使用验证码时可留空）"
+                            } else {
+                                "密码"
+                            },
+                            g.main,
+                            239,
+                            form_width,
+                            18,
+                            state.small,
+                            MUTED,
+                            0,
+                        );
+                        rounded(
+                            hdc,
+                            rect(g.main - 1, 205, form_width + 2, 36),
+                            p(10),
+                            CONTROL,
+                        );
+                        rounded(
+                            hdc,
+                            rect(g.main - 1, 258, form_width + 2, 36),
+                            p(10),
+                            CONTROL,
+                        );
+                        if state.auth_method == LoginMethod::Phone {
+                            write(
+                                "短信验证码",
+                                g.main,
+                                292,
+                                form_width,
+                                18,
+                                state.small,
+                                MUTED,
+                                0,
+                            );
+                            rounded(
+                                hdc,
+                                rect(g.main - 1, 311, form_width - 88, 36),
+                                p(10),
+                                CONTROL,
+                            );
+                        }
+                    }
+                } else {
+                    let local = state.view == View::Local;
+                    let headings_y = if local { 203 } else { 174 };
+                    if state.view != View::Favorites {
+                        write(
+                            &format!("{} 项", state.count),
+                            g.main,
+                            if local { 174 } else { 132 },
+                            135,
+                            24,
+                            state.small,
+                            MUTED,
+                            0,
+                        );
+                    }
+                    let mut x = g.main + 6;
+                    for (&width, heading) in columns(content_w)
+                        .iter()
+                        .zip(["名称", "歌手", "专辑", "时长"])
+                    {
+                        if width > 0 {
+                            write(heading, x, headings_y, width - 6, 22, state.small, MUTED, 0);
+                        }
+                        x += width;
+                    }
+                    fill(hdc, &rect(g.main, headings_y + 25, content_w, 1), BORDER);
+                    if state.count == 0 {
+                        write(
+                            &state.empty,
+                            g.main,
+                            headings_y + 65,
+                            content_w,
+                            40,
+                            state.font,
+                            MUTED,
+                            DT_CENTER,
+                        );
+                    }
+                }
+            }
+            if !state.status.is_empty() {
+                write(
+                    &state.status,
+                    g.main,
+                    g.footer - 27,
+                    content_w,
+                    22,
+                    state.small,
+                    MUTED,
+                    0,
+                );
+            }
+            fill(hdc, &rect(0, g.footer, g.width, 64), PANEL);
+            let cover_rect = rect(g.main, g.footer + 10, 44, 44);
+            if let Some(cover) = &state.track_cover {
+                cover_image(hdc, cover, cover_rect, p(9));
+            } else if !state.provider.is_empty() {
+                rounded(hdc, cover_rect, p(9), CONTROL);
+            }
+            let has_track = !state.provider.is_empty();
+            if has_track {
+                let w = (g.width / 2 - g.main - 224).max(155);
+                write(
+                    &state.now,
+                    g.main + 56,
+                    g.footer + 11,
+                    w,
+                    24,
+                    state.bold,
+                    TEXT,
+                    0,
+                );
+                let artist = if state.artist.is_empty() {
+                    &state.provider
+                } else {
+                    &state.artist
+                };
+                write(
+                    artist,
+                    g.main + 56,
+                    g.footer + 36,
+                    w,
+                    17,
+                    state.small,
+                    MUTED,
+                    0,
+                );
+            }
+            draw_mark(
+                hdc,
+                g.right - 155,
+                g.footer + 33,
+                15,
+                state.dpi,
+                "\u{e767}",
+                TEXT,
+            );
+        })
+    });
+    EndPaint(hwnd, &ps);
+}

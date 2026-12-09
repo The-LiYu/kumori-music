@@ -1,0 +1,14 @@
+1 24 "qingyin.manifest"
+101 ICON "yesplaymusic.ico"
+102 RCDATA "YesPlayMusic-LICENSE.txt"
+103 RCDATA "fonts/OFL.txt"
+
+201 DIALOGEX 0, 0, 245, 66
+STYLE 0x80C800C0
+CAPTION "Qingyin"
+FONT 9, "Segoe UI"
+BEGIN
+    EDITTEXT 1001, 9, 10, 227, 15, 0x50800080
+    DEFPUSHBUTTON "OK", 1, 127, 40, 51, 15
+    PUSHBUTTON "Cancel", 2, 185, 40, 51, 15
+END
