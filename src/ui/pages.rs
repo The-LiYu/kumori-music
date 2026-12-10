@@ -872,31 +872,35 @@ impl Native {
     }
 
     pub unsafe fn hover_page(&self, lp: LPARAM) {
-        let (changed, hit, lyric) = VISUAL.with_borrow_mut(|state| {
+        // Measuring uncached lyrics may look up CJK fonts in VISUAL. Finish hit
+        // testing before taking the mutable borrow for the hover state.
+        let (hit, album, lyric) = VISUAL.with_borrow(|state| {
             let point = mouse(state, lp);
             if state.layout.lyrics {
-                let hit = lyric_hit(self.window, state, point);
-                let old = std::mem::replace(&mut state.lyric_hover, hit);
-                (old != hit, hit.is_some(), true)
+                (lyric_hit(self.window, state, point), None, true)
             } else {
-                let hit = detail_hit(state, point).map(|hit| hit.row);
-                let album = album_hit(state, point);
-                let Some(detail) = active_detail_mut(state) else {
-                    return (false, false, false);
-                };
+                (
+                    detail_hit(state, point).map(|hit| hit.row),
+                    album_hit(state, point),
+                    false,
+                )
+            }
+        });
+        let changed = VISUAL.with_borrow_mut(|state| {
+            if lyric {
+                std::mem::replace(&mut state.lyric_hover, hit) != hit
+            } else if let Some(detail) = active_detail_mut(state) {
                 let old = std::mem::replace(&mut detail.hover, hit);
                 let album_changed = detail
                     .albums
                     .as_mut()
                     .is_some_and(|section| std::mem::replace(&mut section.hover, album) != album);
-                (
-                    old != hit || album_changed,
-                    hit.is_some() || album.is_some(),
-                    false,
-                )
+                old != hit || album_changed
+            } else {
+                false
             }
         });
-        if hit {
+        if hit.is_some() || album.is_some() {
             SetCursor(LoadCursorW(null_mut(), IDC_HAND));
         }
         if changed {
