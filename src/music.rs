@@ -28,6 +28,12 @@ pub enum Origin {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArtistCredit {
+    pub name: String,
+    pub id: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Track {
     pub origin: Origin,
     pub name: String,
@@ -36,6 +42,10 @@ pub struct Track {
     pub milliseconds: u64,
     #[serde(default)]
     pub art: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<ArtistCredit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<u64>,
 }
 
 pub struct Collection {
@@ -45,6 +55,8 @@ pub struct Collection {
     pub art: Option<String>,
     pub updated: String,
     pub tracks: Vec<Track>,
+    pub total: usize,
+    pub remaining_ids: Vec<u64>,
 }
 
 impl Collection {
@@ -78,7 +90,9 @@ impl Collection {
                         .format("%Y年%m月%d日")
                         .to_string()
                 }),
+            total: tracks.len(),
             tracks,
+            remaining_ids: Vec::new(),
         }
     }
 }
@@ -98,6 +112,8 @@ pub struct SavedPlayback {
     pub tracks: Vec<Track>,
     pub index: usize,
     pub source_id: u64,
+    #[serde(default)]
+    pub collection: Option<(Origin, String)>,
     pub position_ms: u64,
     pub shuffle: bool,
     pub mode: u8,
@@ -182,6 +198,8 @@ pub struct Preferences {
     pub accent: Accent,
     pub quality: Quality,
     pub translation: bool,
+    pub lyric_reading: LyricReading,
+    pub other_lyric_reading: Option<bool>,
     pub global_shortcuts: bool,
     pub local_keys: [Shortcut; 7],
     pub global_keys: [Shortcut; 7],
@@ -196,6 +214,8 @@ impl Default for Preferences {
             accent: Accent::default(),
             quality: Quality::default(),
             translation: true,
+            lyric_reading: LyricReading::default(),
+            other_lyric_reading: None,
             global_shortcuts: false,
             local_keys: SHORTCUTS,
             global_keys: SHORTCUTS.map(|key| Shortcut {
@@ -205,6 +225,13 @@ impl Default for Preferences {
             cache_mib: 512,
             output_device: None,
         }
+    }
+}
+
+impl Preferences {
+    pub fn show_other_lyric_reading(&self) -> bool {
+        self.other_lyric_reading
+            .unwrap_or(self.lyric_reading != LyricReading::Off)
     }
 }
 
@@ -316,7 +343,28 @@ fn read_track(path: PathBuf) -> Track {
             .map_or(0, |f| f.properties().duration().as_millis() as u64),
         origin: Origin::Local(path),
         art: None,
+        artists: Vec::new(),
+        album_id: None,
     }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LyricReading {
+    Off,
+    #[default]
+    #[serde(alias = "Original")]
+    Romaji,
+    Kana,
+}
+
+#[path = "music/lyric_reading.rs"]
+mod lyric_reading;
+
+#[derive(Clone)]
+pub struct LyricReadingSpan {
+    pub text: String,
+    pub romaji: String,
+    pub kana: String,
 }
 
 #[derive(Clone)]
@@ -324,6 +372,10 @@ pub struct LyricLine {
     pub milliseconds: u64,
     pub text: String,
     pub translation: String,
+    pub reading: String,
+    pub kana: String,
+    pub japanese: bool,
+    pub spans: Vec<LyricReadingSpan>,
 }
 
 pub fn local_lyrics(path: &Path) -> Vec<LyricLine> {
@@ -339,9 +391,9 @@ pub fn local_lyrics(path: &Path) -> Vec<LyricLine> {
             .chunks_exact(2)
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
             .collect();
-        return parse_lyrics(&String::from_utf16_lossy(&wide), "");
+        return parse_lyrics(&String::from_utf16_lossy(&wide), "", "");
     }
-    parse_lyrics(&String::from_utf8_lossy(&bytes), "")
+    parse_lyrics(&String::from_utf8_lossy(&bytes), "", "")
 }
 
 fn timed_lines(text: &str) -> Vec<(u64, String)> {
@@ -389,15 +441,78 @@ fn timed_lines(text: &str) -> Vec<(u64, String)> {
     output
 }
 
-pub fn parse_lyrics(text: &str, translated: &str) -> Vec<LyricLine> {
+fn kana_reading(text: &str, reading: &str) -> String {
+    use wana_kana::ConvertJapanese;
+
+    if reading.is_empty() {
+        return String::new();
+    }
+    let original_words = text.split(|c: char| !c.is_ascii_alphabetic());
+    let mut result = String::new();
+    for word in reading.split_whitespace() {
+        let hiragana = word.to_hiragana();
+        if hiragana
+            .chars()
+            .all(|c| matches!(c, '\u{3041}'..='\u{3096}' | '\u{30fc}'))
+            && !original_words
+                .clone()
+                .any(|original| original.eq_ignore_ascii_case(word))
+        {
+            if result
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphabetic)
+            {
+                result.push(' ');
+            }
+            result.push_str(&hiragana);
+        } else {
+            if !result.is_empty() {
+                result.push(' ');
+            }
+            result.push_str(word);
+        }
+    }
+    result
+}
+
+pub fn parse_lyrics(text: &str, translated: &str, readings: &str) -> Vec<LyricLine> {
+    let read_at: std::collections::HashMap<_, _> = timed_lines(readings).into_iter().collect();
+    let source = timed_lines(text);
+    let japanese = source.iter().any(|(_, text)| {
+        text.chars()
+            .any(|c| matches!(c, '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}'))
+    });
     let translations: std::collections::HashMap<_, _> =
         timed_lines(translated).into_iter().collect();
-    timed_lines(text)
+    source
         .into_iter()
-        .map(|(milliseconds, text)| LyricLine {
-            milliseconds,
-            text,
-            translation: translations.get(&milliseconds).cloned().unwrap_or_default(),
+        .map(|(milliseconds, text)| {
+            let reading = read_at
+                .get(&milliseconds)
+                .filter(|value| *value != &text)
+                .cloned()
+                .unwrap_or_default();
+            let kana = if japanese {
+                kana_reading(&text, &reading)
+            } else {
+                String::new()
+            };
+            let spans =
+                if japanese && !kana.is_empty() && !text.contains(':') && !text.contains('：') {
+                    lyric_reading::align(&text, &reading)
+                } else {
+                    Vec::new()
+                };
+            LyricLine {
+                milliseconds,
+                text,
+                translation: translations.get(&milliseconds).cloned().unwrap_or_default(),
+                reading,
+                kana,
+                japanese,
+                spans,
+            }
         })
         .collect()
 }
@@ -437,17 +552,33 @@ pub fn track_list(items: &serde_json::Value) -> Vec<Track> {
         .filter_map(|item| {
             let id = item["id"].as_u64()?;
             let name = item["name"].as_str()?.to_owned();
-            let artists = item["artists"].as_array().or_else(|| item["ar"].as_array());
-            let artist = artists
+            let artists = item["ar"]
+                .as_array()
+                .or_else(|| item["artists"].as_array())
                 .into_iter()
                 .flatten()
-                .filter_map(|a| a["name"].as_str())
+                .filter_map(|artist| {
+                    Some(ArtistCredit {
+                        name: artist["name"].as_str()?.into(),
+                        id: artist["id"].as_u64().filter(|&id| id != 0),
+                    })
+                })
+                .collect::<Vec<_>>();
+            let artist = artists
+                .iter()
+                .map(|artist| artist.name.as_str())
                 .collect::<Vec<_>>()
                 .join(" / ");
+            let album_id = item["al"]["id"]
+                .as_u64()
+                .or_else(|| item["album"]["id"].as_u64())
+                .filter(|&id| id != 0);
             Some(Track {
                 origin: Origin::NetEase(id),
                 name,
                 artist,
+                artists,
+                album_id,
                 album: item["album"]["name"]
                     .as_str()
                     .or_else(|| item["al"]["name"].as_str())
@@ -516,12 +647,14 @@ pub fn online_lyrics(id: u64) -> Vec<LyricLine> {
             .get(&format!("{NETEASE}/api/song/lyric"))
             .query("id", &id.to_string())
             .query("lv", "1")
-            .query("tv", "1"),
+            .query("tv", "1")
+            .query("rv", "1"),
     )
     .map(|payload| {
         parse_lyrics(
             opt_str(&payload["lrc"]["lyric"]),
             opt_str(&payload["tlyric"]["lyric"]),
+            opt_str(&payload["romalrc"]["lyric"]),
         )
     })
     .unwrap_or_default()
@@ -876,6 +1009,7 @@ mod tests {
         let lines = parse_lyrics(
             "[offset:-100]\n[00:02.50][00:05.00]你好\n[ar:歌手]\n[00:03.010]下行",
             "[00:02.400]Hello",
+            "",
         );
         assert_eq!(
             lines.iter().map(|l| l.milliseconds).collect::<Vec<_>>(),
@@ -883,5 +1017,48 @@ mod tests {
         );
         assert_eq!(lines[0].translation, "Hello");
         assert_eq!(lines[2].text, "你好");
+    }
+
+    #[test]
+    fn aligns_readings_and_only_converts_japanese_to_kana() {
+        let japanese = parse_lyrics(
+            "[00:25.680]夏の雨上りの街に\n[00:37]Baby love again 二人",
+            "[00:25.680]在夏雨之后的街道上",
+            "[00:25.680]na tsu no a me a ga ri no ma chi ni\n[00:37]Baby love again fu ta ri",
+        );
+        assert_eq!(japanese[0].kana, "なつのあめあがりのまちに");
+        assert_eq!(japanese[1].kana, "Baby love again ふたり");
+        assert_eq!(japanese[0].translation, "在夏雨之后的街道上");
+        let cantonese = parse_lyrics(
+            "[00:16.610]無言來奉獻",
+            "",
+            "[00:16.610]mou yin loi fong hin",
+        );
+        assert_eq!(cantonese[0].reading, "mou yin loi fong hin");
+        assert!(cantonese[0].kana.is_empty());
+        let missing = parse_lyrics("[00:01]海", "", "[00:02]u mi");
+        assert!(missing[0].reading.is_empty());
+    }
+
+    #[test]
+    fn aligns_japanese_reading_spans_and_preserves_mixed_script() {
+        let lines = parse_lyrics(
+            "[00:18.62]月日が流れて 溢れ出す思い出\n[00:29.72]少年は今日 ネクタイして\n[00:37]Baby love again 二人",
+            "",
+            "[00:18.62]tsu ki hi ga na ga re te a fu re da su o mo i de\n[00:29.72]sho u ne n wa kyo u ne ku ta i shi te\n[00:37]Baby love again fu ta ri",
+        );
+        assert_eq!(
+            lines[0]
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            lines[0].text
+        );
+        assert_eq!(lines[0].spans[0].romaji, "tsu ki hi");
+        assert_eq!(lines[0].spans[2].kana, "なが");
+        assert_eq!(lines[1].spans[1].romaji, "wa");
+        assert_eq!(lines[2].spans[0].romaji, "");
+        assert_eq!(lines[2].spans.last().unwrap().kana, "ふたり");
     }
 }

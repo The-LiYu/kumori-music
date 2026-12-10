@@ -6,6 +6,7 @@ use ncm_api_rs::{ApiClient, ApiResponse, Query};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::{HashMap, HashSet},
     future::Future,
     io::{Read, Seek, Write},
     path::Path,
@@ -415,12 +416,17 @@ fn catalog(items: &Value, kind: SearchType) -> Vec<Track> {
                 origin,
                 name,
                 artist,
+                artists: Vec::new(),
+                album_id: None,
                 album: kind.label().to_owned(),
-                milliseconds: 0,
+                milliseconds: item["duration"].as_u64().unwrap_or_default(),
                 art: item["coverImgUrl"]
                     .as_str()
                     .or_else(|| item["picUrl"].as_str())
                     .or_else(|| item["img1v1Url"].as_str())
+                    .or_else(|| item["cover"].as_str())
+                    .or_else(|| item["imgurl16v9"].as_str())
+                    .or_else(|| item["imgurl"].as_str())
                     .map(str::to_owned),
             })
         })
@@ -432,25 +438,26 @@ pub fn search(
     kind: SearchType,
     session: Option<&Session>,
 ) -> Result<(String, Vec<Track>)> {
-    if kind == SearchType::Song {
-        return music::search(text);
-    }
     let (kind_code, key) = match kind {
         SearchType::Playlist => ("1000", "playlists"),
         SearchType::Album => ("10", "albums"),
         SearchType::Artist => ("100", "artists"),
         SearchType::Video => ("1004", "mvs"),
-        SearchType::Song => unreachable!(),
+        SearchType::Song => ("1", "songs"),
     };
     let query = Query::new()
         .param("keywords", text)
         .param("type", kind_code)
         .param("limit", "60");
-    let response = body(execute(client(session).cloudsearch(&query))?)?;
-    Ok((
-        format!("{}搜索结果", kind.label()),
-        catalog(&response["result"][key], kind),
-    ))
+    let response = execute(client(session).cloudsearch(&query)).and_then(body);
+    match response {
+        Ok(response) => Ok((
+            format!("{}搜索结果", kind.label()),
+            catalog(&response["result"][key], kind),
+        )),
+        Err(_) if kind == SearchType::Song => music::search(text),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn feed(which: Feed, session: Option<&Session>) -> Result<(String, Vec<Track>)> {
@@ -568,6 +575,36 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn playlist_first_page_keeps_server_order_and_defers_missing_ids() {
+        let page = playlist_page(
+            &json!({
+                "trackIds": [{"id": 2}, {"id": 1}, {"id": 3}, {"id": 4}],
+                "tracks": [{"id": 4, "name":"four"}, {"id": 1, "name":"one"}, {"id": 2, "name":"two"}]
+            }),
+            "test",
+        );
+        assert_eq!(
+            page.tracks
+                .iter()
+                .map(|track| track.name.as_str())
+                .collect::<Vec<_>>(),
+            ["two", "one"]
+        );
+        assert_eq!(page.remaining_ids, [3, 4]);
+        assert_eq!(page.total, 4);
+    }
+
+    #[test]
+    fn cloud_likes_distinguish_an_empty_list_from_an_invalid_response() {
+        assert_eq!(
+            parse_liked_ids(&json!({"ids":[1, "2", 1]})).unwrap(),
+            HashSet::from([1, 2])
+        );
+        assert!(parse_liked_ids(&json!({"ids":[]})).unwrap().is_empty());
+        assert!(parse_liked_ids(&json!({"code": 200})).is_err());
+    }
+
+    #[test]
     fn account_source_rejects_trial_and_unrelated_hosts() {
         let url = "https://m7.music.126.net/song.mp3";
         assert_eq!(
@@ -595,36 +632,28 @@ pub fn open_collection(
     let client = client(session);
     let collection = match *origin {
         Origin::Playlist(id) => {
-            if session.is_none() {
-                return music::public_playlist(id);
+            let response = execute(client.request(
+                "/api/v6/playlist/detail",
+                serde_json::json!({"id": id.to_string(), "n": FIRST_PLAYLIST_PAGE, "s": 0}),
+                Default::default(),
+            ))
+            .and_then(body);
+            let payload = match response {
+                Ok(payload) if payload["playlist"].is_object() => payload,
+                _ if session.is_none() => return music::public_playlist(id),
+                _ => body(execute(client.playlist_detail(&id_query(id)))?)?,
+            };
+            let detail = &payload["playlist"];
+            if !detail.is_object() {
+                return Err("网易云没有返回歌单详情。".into());
             }
-            let params = id_query(id);
-            let detail = body(execute(client.playlist_detail(&params))?)?;
-            let ids = detail["playlist"]["trackIds"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item["id"].as_u64())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let mut tracks = music::track_list(&detail["playlist"]["tracks"]);
-            if ids.len() > tracks.len() {
-                tracks.clear();
-                for batch in ids.chunks(300) {
-                    let ids = batch
-                        .iter()
-                        .map(u64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let payload = body(execute(
-                        client.song_detail(&Query::new().param("ids", &ids)),
-                    )?)?;
-                    tracks.extend(music::track_list(&payload["songs"]));
-                }
+            let mut collection = playlist_page(detail, name);
+            if collection.tracks.is_empty() && !collection.remaining_ids.is_empty() {
+                let count = collection.remaining_ids.len().min(FIRST_PLAYLIST_PAGE);
+                collection.tracks = collection_tracks(&collection.remaining_ids[..count], session)?;
+                collection.remaining_ids.drain(..count);
             }
-            music::Collection::from_payload(&detail["playlist"], name, tracks)
+            collection
         }
         Origin::Album(id) => {
             let result = body(execute(client.album(&id_query(id)))?)?;
@@ -645,6 +674,71 @@ pub fn open_collection(
         _ => return Err("请选择歌单、专辑或歌手。".into()),
     };
     Ok(collection)
+}
+
+const FIRST_PLAYLIST_PAGE: usize = 48;
+pub const PLAYLIST_BATCH: usize = 100;
+
+fn playlist_page(detail: &Value, title: &str) -> music::Collection {
+    let inline = music::track_list(&detail["tracks"]);
+    let ids = detail["trackIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["id"].as_u64().or_else(|| entry.as_u64()))
+        .collect::<Vec<_>>();
+    if ids.is_empty() {
+        return music::Collection::from_payload(detail, title, inline);
+    }
+    let by_id = tracks_by_id(inline);
+    let tracks = ids
+        .iter()
+        .take(FIRST_PLAYLIST_PAGE)
+        .map_while(|id| by_id.get(id).cloned())
+        .collect::<Vec<_>>();
+    let shown = tracks.len();
+    let mut collection = music::Collection::from_payload(detail, title, tracks);
+    collection.total = ids.len();
+    collection.remaining_ids = ids[shown..].to_vec();
+    collection
+}
+
+fn tracks_by_id(tracks: Vec<Track>) -> HashMap<u64, Track> {
+    tracks
+        .into_iter()
+        .filter_map(|track| match track.origin {
+            Origin::NetEase(id) => Some((id, track)),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn collection_tracks(ids: &[u64], session: Option<&Session>) -> Result<Vec<Track>> {
+    let serialized = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    let payload = body(execute(
+        client(session).song_detail(&Query::new().param("ids", &serialized)),
+    )?)?;
+    let songs = payload["songs"]
+        .as_array()
+        .ok_or_else(|| "网易云没有返回这一批歌曲。".to_owned())?;
+    let by_id = tracks_by_id(music::track_list(&Value::Array(songs.clone())));
+    Ok(ids.iter().filter_map(|id| by_id.get(id).cloned()).collect())
+}
+
+fn parse_liked_ids(payload: &Value) -> Result<HashSet<u64>> {
+    let ids = payload["ids"]
+        .as_array()
+        .ok_or_else(|| "网易云没有返回喜欢列表，请检查登录。".to_owned())?;
+    Ok(ids
+        .iter()
+        .filter_map(|item| item.as_u64().or_else(|| item.as_str()?.parse().ok()))
+        .collect())
+}
+
+pub fn liked_ids(session: &Session) -> Result<HashSet<u64>> {
+    let params = Query::new().param("uid", &session.id().to_string());
+    let payload = body(execute(client(Some(session)).likelist(&params))?)?;
+    parse_liked_ids(&payload)
 }
 
 pub fn mv_url(id: u64, session: Option<&Session>) -> Result<String> {
@@ -877,6 +971,45 @@ pub fn own_playlists(session: &Session) -> Result<Vec<(String, u64)>> {
             Some((item["name"].as_str()?.to_owned(), item["id"].as_u64()?))
         })
         .collect())
+}
+
+pub struct ArtistAlbumPage {
+    pub cards: Vec<covers::Tile>,
+    pub next_offset: Option<usize>,
+}
+
+pub fn artist_album_page(
+    id: u64,
+    offset: usize,
+    session: Option<&Session>,
+) -> Result<ArtistAlbumPage> {
+    const PAGE: usize = 40;
+    let params = id_query(id)
+        .param("limit", &PAGE.to_string())
+        .param("offset", &offset.to_string());
+    let response = body(execute(client(session).artist_album(&params))?)?;
+    let albums = response["hotAlbums"]
+        .as_array()
+        .ok_or_else(|| "网易云没有返回专辑列表。".to_owned())?;
+    let more = response["more"].as_bool().unwrap_or(albums.len() >= PAGE);
+    let cards = albums
+        .iter()
+        .filter_map(|album| {
+            let mut card = covers::album_card(album)?;
+            if let Some(time) = album["publishTime"]
+                .as_i64()
+                .filter(|&time| time > 0)
+                .and_then(chrono::DateTime::from_timestamp_millis)
+            {
+                card.caption = time.format("%Y").to_string();
+            }
+            Some(card)
+        })
+        .collect();
+    Ok(ArtistAlbumPage {
+        cards,
+        next_offset: (more && !albums.is_empty()).then_some(offset + albums.len()),
+    })
 }
 
 pub fn artist_catalog(

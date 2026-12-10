@@ -11,7 +11,20 @@
 - 最小化或点击 × 后，播放器收进系统托盘并继续播放。点击托盘图标恢复，右键选择「退出」结束程序。
 - 曲库、设置和通过 Windows DPAPI 加密的登录状态保存在用户本机的 `%LOCALAPPDATA%\Qingyin` 中。
 
-在 Windows 实机测试中，托盘后台播放网易云 MP3 的工作集中位数约为 **33 MiB**，样本连续采集 7 次。测试期间没有播放器子进程。
+在 v0.1.0 的 Windows 实机测试中，托盘后台播放网易云 MP3 的工作集中位数约为 **33 MiB**，样本连续采集 7 次。测试期间没有播放器子进程。
+
+## 当前版本
+
+- 在列表右下角点击圆形定位按钮可高亮当前歌曲。来源歌单和播放队列均可用于定位。
+- 歌词会随窗口宽度换行，点击续行可定位播放进度。日语读音可选假名、罗马字或关闭，能够确认对应关系时会对齐原文词组。
+- 搜索、歌单、专辑和歌手页在可见区域按需加载封面。歌单先显示首批歌曲，后续曲目和歌手专辑分批加载。
+- Windows 11 的标题栏随主题配色。歌词页支持真正的全屏，按 F11 切换，按 Esc 退出。
+
+## 技术栈
+
+Rust 2024 Edition、Win32/GDI/DWM、Rodio/Symphonia/WASAPI、Windows Media Foundation、ncm-api-rs、Tokio、ureq、Serde、Windows DPAPI 和 WanaKana。
+
+具体模块、播放与渲染流程、本地数据、构建步骤和第三方许可见[技术栈与实现说明](docs/TECH_STACK.md)。
 
 ## 原作者与许可
 
@@ -39,7 +52,7 @@
 git clone https://github.com/TheFlyFly/YesPlayMusic-Native.git
 cd YesPlayMusic-Native
 cargo build --release --locked
-cargo test --locked
+cargo test --release --locked
 ```
 
 可执行文件位于 `target/release/qingyin.exe`。

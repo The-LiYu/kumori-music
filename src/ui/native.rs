@@ -1,5 +1,9 @@
 #[path = "pages.rs"]
 mod pages;
+#[path = "search_native.rs"]
+mod search_native;
+#[path = "seekbar.rs"]
+mod seekbar;
 
 use super::*;
 use std::time::Instant;
@@ -84,6 +88,8 @@ struct Visual {
     digits: HFONT,
     cjk: [HFONT; 4],
     layout: Geometry,
+    query_height: i32,
+    search: search_native::SearchVisual,
     view: View,
     title: String,
     count: usize,
@@ -100,10 +106,15 @@ struct Visual {
     lyric_hover: Option<usize>,
     lyric_scroll: Option<usize>,
     lyric_translation: bool,
+    lyric_reading: LyricReading,
+    other_lyric_reading: bool,
+    lyric_layout: RefCell<pages::LyricCache>,
     lyrics_surface: u32,
     album: String,
     liked_now: bool,
     detail: Option<pages::Detail>,
+    song_list: Option<pages::Detail>,
+    library_feed: Option<Feed>,
     audio_retry: bool,
     playing: bool,
     auth_method: LoginMethod,
@@ -112,7 +123,7 @@ struct Visual {
     qr: Option<(i32, Vec<bool>)>,
     back: bool,
     home_sections: Vec<Section>,
-    covers: HashMap<u64, Cover>,
+    covers: HashMap<u64, (String, Cover)>,
     track_cover: Option<Cover>,
     scroll: i32,
     tile_hover: Option<u64>,
@@ -132,6 +143,8 @@ impl Default for Visual {
             digits: null_mut(),
             cjk: [null_mut(); 4],
             layout: Geometry::default(),
+            query_height: 19,
+            search: search_native::SearchVisual::default(),
             view: View::Local,
             title: String::new(),
             count: 0,
@@ -148,10 +161,15 @@ impl Default for Visual {
             lyric_hover: None,
             lyric_scroll: None,
             lyric_translation: true,
+            lyric_reading: LyricReading::default(),
+            other_lyric_reading: true,
+            lyric_layout: RefCell::default(),
             lyrics_surface: pages::lyrics_color(None),
             album: String::new(),
             liked_now: false,
             detail: None,
+            song_list: None,
+            library_feed: None,
             audio_retry: false,
             playing: false,
             auth_method: LoginMethod::Qr,
@@ -176,7 +194,9 @@ thread_local! {
     static ROWS: RefCell<Vec<Row>> = const { RefCell::new(Vec::new()) };
     static EDIT_BRUSH: Cell<HBRUSH> = Cell::new(unsafe { CreateSolidBrush(CONTROL) });
     static PALETTE: Cell<(bool, Accent)> = const { Cell::new((false, Accent::Mint)) };
+    static QUERY_COMPOSING: Cell<bool> = const { Cell::new(false) };
     static POINTER: Cell<HWND> = const { Cell::new(null_mut()) };
+    static KEYBOARD_FOCUS: Cell<bool> = const { Cell::new(false) };
     static PRESSED: Cell<HWND> = const { Cell::new(null_mut()) };
     static RELEASE: Cell<Option<(HWND, Instant)>> = const { Cell::new(None) };
 }
@@ -192,6 +212,7 @@ pub struct Native {
     code: HWND,
     buttons: Vec<(i32, HWND)>,
     show_lyrics: bool,
+    pub(super) fullscreen: Option<(u32, WINDOWPLACEMENT)>,
 }
 
 impl Native {
@@ -272,8 +293,8 @@ impl Native {
                 &definition as *const _ as LPARAM,
             );
         }
-        let seek = control(TRACKBAR_CLASSW, SEEK, TBS_NOTICKS);
-        SendMessageW(seek, TBM_SETRANGEMAX, 0, 10_000);
+        seekbar::register(instance);
+        let seek = control(seekbar::CLASS, SEEK, 0);
         let volume_bar = control(TRACKBAR_CLASSW, VOLUME, TBS_NOTICKS);
         SendMessageW(volume_bar, TBM_SETRANGEMAX, 0, 100);
         SendMessageW(volume_bar, TBM_SETPOS, 1, volume as isize);
@@ -303,16 +324,24 @@ impl Native {
             (ACCOUNT, "网易云账号"),
             (SETTINGS, "设置"),
             (LYRICS, "打开歌词"),
-            (LYRICS_EXPAND, "最大化 / 还原"),
+            (LYRICS_EXPAND, "全屏 / 退出全屏"),
+            (LOCATE_TRACK, "定位当前歌曲"),
             (LYRICS_ADD, "添加到歌单"),
             (DETAIL_PLAY, "播放歌单"),
             (DETAIL_MENU, "歌单选项"),
-            (FIND, "筛选"),
+            (DETAIL_ALBUMS, "专辑 ↓"),
+            (FIND, "搜索"),
+            (SEARCH_CLEAR, "清空搜索"),
+            (SEARCH_TABS[0], "综合"),
+            (SEARCH_TABS[1], "单曲"),
+            (SEARCH_TABS[2], "歌手"),
+            (SEARCH_TABS[3], "专辑"),
+            (SEARCH_TABS[4], "歌单"),
             (ADD_FILES, "添加文件"),
             (FOLDER, "添加文件夹"),
             (PLAY_ROW, "播放所选"),
             (SAVE_ROW, "收藏"),
-            (ONLINE_MENU, "歌曲 · 发现"),
+            (ONLINE_MENU, "更多"),
             (BACK, "返回"),
             (PREVIOUS, "上一首"),
             (TOGGLE, "播放"),
@@ -345,10 +374,41 @@ impl Native {
             code,
             buttons,
             show_lyrics: false,
+            fullscreen: None,
         };
+        let tooltip = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            TOOLTIPS_CLASSW,
+            null(),
+            WS_POPUP | TTS_NOPREFIX,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            window,
+            null_mut(),
+            instance,
+            null(),
+        );
+        if !tooltip.is_null() {
+            let tool = TTTOOLINFOW {
+                cbSize: size_of::<TTTOOLINFOW>() as u32,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                hwnd: window,
+                uId: ui.button(LOCATE_TRACK) as usize,
+                lpszText: windows_sys::w!("定位当前歌曲").cast_mut(),
+                ..zeroed()
+            };
+            SendMessageW(
+                tooltip,
+                TTM_ADDTOOLW,
+                0,
+                (&tool as *const TTTOOLINFOW) as LPARAM,
+            );
+        }
         ui.volume_label(volume);
         ui.audio_sign_in(false);
-        ui.clear_query(View::Local);
+        ui.clear_query();
         ui.scale();
         ui.layout();
         ui
@@ -415,6 +475,14 @@ impl Native {
         {
             SendMessageW(hwnd, WM_SETFONT, chinese[0] as usize, 1);
         }
+        let hdc = GetDC(self.query);
+        let mut metrics: TEXTMETRICW = zeroed();
+        if !hdc.is_null() {
+            let old = SelectObject(hdc, chinese[0]);
+            GetTextMetricsW(hdc, &mut metrics);
+            SelectObject(hdc, old);
+            ReleaseDC(self.query, hdc);
+        }
         let h = 27 * dpi / 96;
         let images = ImageList_Create(1, h, ILC_COLOR32, 1, 0);
         let previous = SendMessageW(
@@ -446,6 +514,7 @@ impl Native {
             }
             state.digits = digits;
             state.cjk = chinese;
+            state.query_height = metrics.tmHeight.max(17 * dpi / 96);
             state.dpi = dpi;
         });
         for entry in [self.query, self.user, self.password, self.code] {
@@ -478,17 +547,22 @@ impl Native {
             footer: height - 64,
             lyrics: self.show_lyrics,
         };
-        let (view, method, connected, back, count, cloud) = VISUAL.with_borrow_mut(|state| {
-            state.layout = geometry;
-            (
-                state.view,
-                state.auth_method,
-                state.account.is_some(),
-                state.back,
-                state.count,
-                state.cloud,
-            )
-        });
+        let (view, method, connected, back, count, cloud, query_height) =
+            VISUAL.with_borrow_mut(|state| {
+                state.layout = geometry;
+                (
+                    state.view,
+                    state.auth_method,
+                    state.account.is_some(),
+                    state.back,
+                    state.count,
+                    state.cloud,
+                    state.query_height,
+                )
+            });
+        // Repaint the final child rectangles together instead of copying pixels
+        // from each control's old position while its neighbors are still moving.
+        let position_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW;
         let place = |hwnd, x, y, w: i32, h: i32| {
             SetWindowPos(
                 hwnd,
@@ -497,7 +571,7 @@ impl Native {
                 p(y),
                 p(w.max(1)),
                 p(h.max(1)),
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                position_flags,
             );
         };
         let button = |id, x, y, w, h| place(self.button(id), x, y, w, h);
@@ -506,10 +580,13 @@ impl Native {
         let middle = width / 2;
         let right = geometry.right;
         let footer = geometry.footer;
-        let library = matches!(view, View::Library | View::Local | View::Favorites);
+        let library = VISUAL.with_borrow(pages::library_navigation);
         let grid = view.gallery();
         let detail = self.detail_open();
-        let list = !grid && !detail && view != View::Account && !self.show_lyrics;
+        let compact = VISUAL.with_borrow(pages::compact_visible);
+        let searching = view == View::Search && !self.show_lyrics;
+        let list =
+            !grid && !detail && !matches!(view, View::Account | View::Search) && !self.show_lyrics;
         let account = view == View::Account && !self.show_lyrics;
         for (id, x, wide) in [
             (HOME, middle - 121, 64),
@@ -521,8 +598,52 @@ impl Native {
         button(NAV_BACK, margin, 10, 38, 40);
         button(NAV_FORWARD, margin + 48, 10, 38, 40);
         button(PROFILE, right - 32, 13, 32, 32);
-        place(self.query, right - 213, 16, 155, 26);
-        button(FIND, right - 239, 13, 26, 32);
+        let (input_x, input_y, input_w, input_h) = if searching {
+            button(
+                FIND,
+                margin + 10,
+                search_native::FIELD_Y + 5,
+                26,
+                search_native::FIELD_H - 10,
+            );
+            button(
+                SEARCH_CLEAR,
+                right - 44,
+                search_native::FIELD_Y + 5,
+                33,
+                search_native::FIELD_H - 10,
+            );
+            (
+                margin + 37,
+                search_native::FIELD_Y,
+                right - margin - 84,
+                search_native::FIELD_H,
+            )
+        } else {
+            button(FIND, right - 235, 17, 23, 24);
+            (right - 213, 13, 155, 32)
+        };
+        // A single-line EDIT lays its text out at its top edge. Center the actual
+        // font line, which also centers the system caret and IME composition.
+        SetWindowPos(
+            self.query,
+            null_mut(),
+            p(input_x),
+            (p(input_y) + p(input_y + input_h) - query_height) / 2,
+            p(input_w),
+            query_height + 1,
+            position_flags,
+        );
+        show_button(SEARCH_CLEAR, searching);
+        let pills_w = right - margin - 14;
+        for (i, id) in SEARCH_TABS.into_iter().enumerate() {
+            if searching {
+                let left = margin + 7 + pills_w * i as i32 / SEARCH_TABS.len() as i32;
+                let next = margin + 7 + pills_w * (i as i32 + 1) / SEARCH_TABS.len() as i32;
+                button(id, left, search_native::TABS_Y + 3, next - left, 28);
+            }
+            show_button(id, searching);
+        }
         for id in [
             HOME,
             EXPLORE,
@@ -539,7 +660,9 @@ impl Native {
         show_button(LYRICS_EXPAND, self.show_lyrics);
         show_button(LYRICS_ADD, self.show_lyrics);
         button(LYRICS_EXPAND, 28, 13, 34, 34);
-        for id in [NETEASE, ACCOUNT, SETTINGS] {
+        button(SETTINGS, width - 108, 13, 34, 34);
+        show_button(SETTINGS, self.show_lyrics);
+        for id in [NETEASE, ACCOUNT] {
             show_button(id, false);
         }
         button(LIB_SIGN_IN, right - 115, 129, 115, 31);
@@ -576,34 +699,31 @@ impl Native {
         }
         button(ADD_FILES, right - 175, 129, 78, 31);
         button(FOLDER, right - 91, 129, 91, 31);
-        show_button(
+        show_button(ONLINE_MENU, view == View::Library && !self.show_lyrics);
+        button(
             ONLINE_MENU,
-            view == View::Online && !detail && !self.show_lyrics,
+            right - if connected { 73 } else { 198 },
+            129,
+            73,
+            31,
         );
-        button(ONLINE_MENU, right - 133, 73, 133, 30);
         show_button(
             CLOUD_UPLOAD,
             cloud && view == View::Online && !self.show_lyrics,
         );
-        button(CLOUD_UPLOAD, right - 278, 73, 130, 30);
+        button(CLOUD_UPLOAD, right - 108, 129, 108, 31);
         show_button(BACK, view == View::Online && back && !self.show_lyrics);
         button(BACK, right - 254, 129, 66, 31);
-        show_button(PLAY_ROW, list);
-        show_button(SAVE_ROW, list);
+        show_button(PLAY_ROW, list || compact);
+        show_button(SAVE_ROW, list || compact);
         button(
             PLAY_ROW,
             right - 178,
-            if view == View::Local { 168 } else { 129 },
+            if compact { 87 } else { 129 },
             84,
             31,
         );
-        button(
-            SAVE_ROW,
-            right - 84,
-            if view == View::Local { 168 } else { 129 },
-            84,
-            31,
-        );
+        button(SAVE_ROW, right - 84, if compact { 87 } else { 129 }, 84, 31);
         let list_w = (right - margin).max(80);
         let list_top = if view == View::Local { 229 } else { 201 };
         show(self.list, list && count > 0);
@@ -630,8 +750,21 @@ impl Native {
         button(QUEUE, right - 288, footer + 13, 31, 38);
         button(MODE, right - 248, footer + 13, 31, 38);
         button(SHUFFLE, right - 208, footer + 13, 31, 38);
+        let locate_size = 42;
+        let locate_x = right + (width - right - locate_size) / 2;
+        button(
+            LOCATE_TRACK,
+            locate_x,
+            footer - 63,
+            locate_size,
+            locate_size,
+        );
+        show_button(
+            LOCATE_TRACK,
+            !self.show_lyrics && VISUAL.with_borrow(|state| !state.provider.is_empty()),
+        );
         button(LYRICS, right - 32, footer + 13, 32, 38);
-        place(self.seek, 0, footer - 5, width, 12);
+        place(self.seek, 0, footer - 9, width, 20);
         place(self.volume, right - 138, footer + 21, 92, 24);
         if self.show_lyrics {
             let page = pages::LyricsLayout::new(geometry);
@@ -651,7 +784,7 @@ impl Native {
             button(LYRICS, width - 65, 13, 38, 34);
             button(FAVORITE_NOW, end - 68, page.metadata_y() - 2, 32, 31);
             button(LYRICS_ADD, end - 31, page.metadata_y() - 2, 31, 31);
-            place(self.seek, x + 34, page.seek_y(), page.artwork - 72, 18);
+            place(self.seek, x + 34, page.seek_y(), page.artwork - 72, 20);
             place(self.volume, end - 133, page.metadata_y() + 3, 58, 22);
         }
         self.layout_detail();
@@ -681,14 +814,26 @@ impl Native {
         show_button(AUTH_SUBMIT, form);
         button(AUTH_LOGOUT, margin, 195, 100, 35);
         show_button(AUTH_LOGOUT, account && connected);
-        InvalidateRect(self.window, null(), 0);
+        self.repaint_layout(false);
     }
 
-    pub unsafe fn clear_query(&self, screen: View) {
+    pub unsafe fn repaint_layout(&self, immediate: bool) {
+        let flags = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN;
+        RedrawWindow(
+            self.window,
+            null(),
+            null_mut(),
+            if immediate {
+                flags | RDW_UPDATENOW
+            } else {
+                flags
+            },
+        );
+    }
+
+    pub unsafe fn clear_query(&self) {
         caption(self.query, "");
-        let online = screen == View::Online;
         InvalidateRect(self.query, null(), 0);
-        caption(self.button(FIND), if online { "搜索" } else { "筛选" });
     }
 
     pub unsafe fn query(&self) -> String {
@@ -696,7 +841,11 @@ impl Native {
     }
 
     pub unsafe fn set_query(&self, input: &str) {
-        caption(self.query, input);
+        if value(self.query) != input {
+            caption(self.query, input);
+            let end = input.encode_utf16().count();
+            SendMessageW(self.query, EM_SETSEL, end, end as isize);
+        }
     }
 
     pub unsafe fn cloud_tools(&self, show: bool) {
@@ -735,8 +884,13 @@ impl Native {
         InvalidateRect(self.window, null(), 0);
     }
 
-    pub fn has_cover(&self, id: u64) -> bool {
-        VISUAL.with_borrow(|state| state.covers.contains_key(&id))
+    pub fn has_cover(&self, id: u64, url: &str) -> bool {
+        VISUAL.with_borrow(|state| {
+            state
+                .covers
+                .get(&id)
+                .is_some_and(|(cached, _)| cached == url)
+        })
     }
 
     pub fn visible_gallery_tiles(&self) -> Vec<covers::Tile> {
@@ -753,13 +907,6 @@ impl Native {
         })
     }
 
-    pub unsafe fn forget_cover(&self, id: u64) {
-        VISUAL.with_borrow_mut(|state| {
-            state.covers.remove(&id);
-            invalidate_tile(self.window, state, id);
-        });
-    }
-
     pub unsafe fn audio_sign_in(&self, show: bool) {
         VISUAL.with_borrow_mut(|state| state.audio_retry = show);
         ShowWindow(
@@ -772,7 +919,7 @@ impl Native {
         );
     }
 
-    pub unsafe fn cover(&self, id: u64, cover: Cover) {
+    pub unsafe fn cover(&self, id: u64, url: String, cover: Cover) {
         VISUAL.with_borrow_mut(|state| {
             if state.covers.len() >= 64 && !state.covers.contains_key(&id) {
                 let visible: std::collections::HashSet<_> = grid(state)
@@ -793,7 +940,7 @@ impl Native {
                     state.covers.remove(&old);
                 }
             }
-            state.covers.insert(id, cover);
+            state.covers.insert(id, (url, cover));
             invalidate_tile(self.window, state, id);
         });
     }
@@ -823,6 +970,7 @@ impl Native {
             Some(state.layout.lyrics)
         });
         if lyrics == Some(true) {
+            self.update_caption_theme();
             RedrawWindow(
                 self.window,
                 null(),
@@ -839,6 +987,7 @@ impl Native {
             state.covers = HashMap::new();
             state.track_cover = None;
             Self::release_detail(state);
+            Self::release_search_art(state);
             state.tile_hover = None;
         });
     }
@@ -1015,13 +1164,6 @@ impl Native {
         InvalidateRect(self.window, null(), 0);
     }
 
-    pub unsafe fn search_type(&self, kind: SearchType) {
-        caption(
-            self.button(ONLINE_MENU),
-            &format!("{} · 发现", kind.label()),
-        );
-    }
-
     pub unsafe fn back_available(&self, available: bool) {
         let online = VISUAL.with_borrow_mut(|state| {
             state.back = available;
@@ -1087,13 +1229,13 @@ impl Native {
         }
         ShowWindow(
             self.list,
-            if count > 0 && !self.show_lyrics && !self.detail_open() {
+            if count > 0 && view != View::Search && !self.show_lyrics && !self.detail_open() {
                 SW_SHOWNA
             } else {
                 SW_HIDE
             },
         );
-        if view_changed {
+        if view_changed || view == View::Online || self.detail_open() {
             self.layout();
         }
         for id in [LOCAL, NETEASE, FAVORITES, QUEUE, ACCOUNT] {
@@ -1184,6 +1326,12 @@ impl Native {
         for id in [PREVIOUS, NEXT] {
             EnableWindow(self.button(id), i32::from(track.is_some()));
         }
+        let locate = self.button(LOCATE_TRACK);
+        let show = !self.show_lyrics && track.is_some();
+        let visible = GetWindowLongW(locate, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+        if visible != show {
+            ShowWindow(locate, if show { SW_SHOWNA } else { SW_HIDE });
+        }
         InvalidateRect(self.window, null(), 0);
     }
 
@@ -1198,7 +1346,12 @@ impl Native {
                 SendMessageW(self.seek, TBM_SETPOS, 1, units);
             }
         }
-        let position = music::time(position);
+        let displayed = if scrubbing {
+            duration.saturating_mul(self.seek_position() as u64) / 10_000
+        } else {
+            position
+        };
+        let position = music::time(displayed);
         let duration_text = music::time(duration);
         let rect = VISUAL.with_borrow_mut(|state| {
             let changed = state.position != position || state.duration != duration_text;
@@ -1211,7 +1364,7 @@ impl Native {
                     left: px(page.artwork_x),
                     right: px(page.artwork_x + page.artwork),
                     top: px(page.seek_y()),
-                    bottom: px(page.seek_y() + 18),
+                    bottom: px(page.seek_y() + 20),
                 }
             })
         });
@@ -1271,22 +1424,33 @@ impl Native {
             state.lyric_scroll = None;
             state.lyric_hover = None;
         });
-        self.lyrics_with_translation(source, current, true, true);
+        self.update_lyrics(source, current, true, LyricReading::default(), true, true);
     }
 
-    pub unsafe fn lyrics_with_translation(
+    pub unsafe fn update_lyrics(
         &self,
         source: &[LyricLine],
         current: Option<usize>,
         translation: bool,
+        reading: LyricReading,
+        other_reading: bool,
         replace_source: bool,
     ) {
         VISUAL.with_borrow_mut(|state| {
             if replace_source {
                 state.lyrics = source.to_vec();
             }
+            if replace_source
+                || state.lyric_translation != translation
+                || state.lyric_reading != reading
+                || state.other_lyric_reading != other_reading
+            {
+                state.lyric_layout.get_mut().clear();
+            }
             state.lyric_active = current;
             state.lyric_translation = translation;
+            state.lyric_reading = reading;
+            state.other_lyric_reading = other_reading;
         });
         if self.show_lyrics {
             self.invalidate_lyrics_column();
@@ -1296,6 +1460,9 @@ impl Native {
     pub unsafe fn toggle_lyrics(&mut self) {
         self.show_lyrics = !self.show_lyrics;
         if !self.show_lyrics {
+            if self.lyrics_fullscreen() {
+                self.toggle_lyrics_fullscreen();
+            }
             KillTimer(self.window, LYRICS_FOLLOW_TIMER);
         }
         caption(
@@ -1307,6 +1474,7 @@ impl Native {
             },
         );
         self.follow_lyrics();
+        self.update_caption_theme();
         self.layout();
         SetFocus(self.button(LYRICS));
     }
@@ -1333,7 +1501,6 @@ impl Native {
                 DeleteObject(slot.replace(CreateSolidBrush(themed(CONTROL))));
             });
         }
-        let dark = i32::from(!light);
         SetWindowTheme(
             self.list,
             if light {
@@ -1343,12 +1510,7 @@ impl Native {
             },
             null(),
         );
-        DwmSetWindowAttribute(
-            self.window,
-            20,
-            (&dark as *const i32).cast(),
-            size_of::<i32>() as u32,
-        );
+        self.update_caption_theme();
         SendMessageW(self.list, LVM_SETBKCOLOR, 0, themed(BG) as isize);
         SendMessageW(self.list, LVM_SETTEXTBKCOLOR, 0, themed(BG) as isize);
         SendMessageW(self.list, LVM_SETTEXTCOLOR, 0, themed(TEXT) as isize);
@@ -1358,6 +1520,33 @@ impl Native {
             null_mut(),
             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
         );
+    }
+
+    unsafe fn update_caption_theme(&self) {
+        let light = PALETTE.with(|palette| palette.get().0);
+        let (background, foreground) = if self.show_lyrics {
+            (
+                VISUAL.with_borrow(|state| state.lyrics_surface),
+                rgb(235, 230, 238),
+            )
+        } else {
+            (themed(BG), themed(MUTED))
+        };
+        for (attribute, value) in [
+            (
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                u32::from(!light || self.show_lyrics),
+            ),
+            (DWMWA_CAPTION_COLOR, background),
+            (DWMWA_TEXT_COLOR, foreground),
+        ] {
+            DwmSetWindowAttribute(
+                self.window,
+                attribute as u32,
+                (&value as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
     }
 
     pub unsafe fn prompt(&self, title: &str, initial: &str) -> Option<String> {
@@ -1480,7 +1669,29 @@ impl Native {
                 ("断开 Last.fm", LastFmDisconnect, false),
             ],
         );
+        submenu(
+            "日语歌词读音",
+            [
+                ("假名", LyricReading::Kana),
+                ("罗马字", LyricReading::Romaji),
+                ("关闭", LyricReading::Off),
+            ]
+            .into_iter()
+            .map(|(title, reading)| {
+                (
+                    title,
+                    Reading(reading),
+                    preferences.lyric_reading == reading,
+                )
+            })
+            .collect(),
+        );
         for (text, action, checked) in [
+            (
+                "显示其他语言的歌词读音",
+                OtherReading,
+                preferences.show_other_lyric_reading(),
+            ),
             ("显示歌词翻译", Translation, preferences.translation),
             ("启用全局快捷键", Global, preferences.global_shortcuts),
             ("恢复默认快捷键", ResetShortcuts, false),
@@ -1497,7 +1708,10 @@ impl Native {
             );
         }
         let mut trigger: RECT = zeroed();
-        GetWindowRect(self.button(PROFILE), &mut trigger);
+        GetWindowRect(
+            self.button(if self.show_lyrics { SETTINGS } else { PROFILE }),
+            &mut trigger,
+        );
         let selected = TrackPopupMenu(
             root,
             TPM_RETURNCMD | TPM_NONOTIFY,
@@ -1635,15 +1849,7 @@ impl Native {
         command
     }
 
-    pub unsafe fn online_menu(&self, current: SearchType) -> Option<OnlineCommand> {
-        use OnlineCommand::{Feed as Show, Search};
-        let searches = [
-            SearchType::Song,
-            SearchType::Playlist,
-            SearchType::Album,
-            SearchType::Artist,
-            SearchType::Video,
-        ];
+    pub unsafe fn online_menu(&self) -> Option<OnlineCommand> {
         let feeds = [
             Feed::Recommended,
             Feed::Charts,
@@ -1657,12 +1863,6 @@ impl Native {
             Feed::LikedVideos,
         ];
         let menu = CreatePopupMenu();
-        for (index, item) in searches.into_iter().enumerate() {
-            let label = wide(&format!("搜索{}", item.label()));
-            let checked = if current == item { MF_CHECKED } else { 0 };
-            AppendMenuW(menu, MF_STRING | checked, index + 1, label.as_ptr());
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         for (index, item) in feeds.into_iter().enumerate() {
             if index == 2 {
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -1684,8 +1884,7 @@ impl Native {
         );
         DestroyMenu(menu);
         match selected {
-            1..=5 => Some(Search(searches[(selected - 1) as usize])),
-            10..=19 => Some(Show(feeds[(selected - 10) as usize])),
+            10..=19 => Some(OnlineCommand::Feed(feeds[(selected - 10) as usize])),
             20 => Some(OnlineCommand::CreatePlaylist),
             _ => None,
         }
@@ -1802,6 +2001,22 @@ unsafe fn system_uses_light() -> bool {
     value != 0
 }
 
+pub(super) unsafe fn keyboard_focus(window: HWND, visible: bool) {
+    if KEYBOARD_FOCUS.replace(visible) != visible {
+        let focused = GetFocus();
+        if !focused.is_null() {
+            InvalidateRect(focused, null(), 0);
+        }
+    }
+    let action = if visible { UIS_CLEAR } else { UIS_SET };
+    SendMessageW(
+        window,
+        WM_CHANGEUISTATE,
+        (action | (UISF_HIDEFOCUS << 16)) as usize,
+        0,
+    );
+}
+
 fn themed(color: u32) -> u32 {
     PALETTE.with(|slot| {
         let (light, accent) = slot.get();
@@ -1914,32 +2129,8 @@ pub unsafe fn slider_paint(lp: LPARAM) -> LRESULT {
     let p = |units| units * dpi / 96;
     let center = (client.bottom + client.top) / 2;
     let position = (thumb.left + thumb.right) / 2;
-    let seek = draw.hdr.idFrom == SEEK as usize;
     buffer_paint(hdc, client, |hdc| {
         fill(hdc, &client, if lyrics { surface } else { PANEL });
-        if seek && !lyrics {
-            let rail = RECT {
-                left: 0,
-                right: client.right,
-                top: center - p(1),
-                bottom: center + p(1),
-            };
-            fill(hdc, &rail, BORDER);
-            if IsWindowEnabled(slider) != 0 {
-                fill(
-                    hdc,
-                    &RECT {
-                        right: position,
-                        ..rail
-                    },
-                    ACCENT,
-                );
-                if GetFocus() == slider {
-                    circle(hdc, position - p(4), center - p(4), p(8), ACCENT);
-                }
-            }
-            return;
-        }
         let rail = RECT {
             left: channel.left,
             right: channel.right,
@@ -1968,17 +2159,16 @@ pub unsafe fn slider_paint(lp: LPARAM) -> LRESULT {
                     if lyrics { rgb(218, 214, 222) } else { MUTED },
                 );
             }
-            if GetFocus() == slider {
-                circle(hdc, position - p(4), center - p(4), p(8), TEXT);
-            }
-            if GetFocus() == slider {
-                let mut focus = client;
-                InflateRect(&mut focus, -1, -1);
-                DrawFocusRect(hdc, &focus);
+            if GetFocus() == slider && KEYBOARD_FOCUS.get() {
+                circle(hdc, position - p(5), center - p(5), p(10), ACCENT);
             }
         }
     });
     CDRF_SKIPDEFAULT as LRESULT
+}
+
+pub fn query_composing() -> bool {
+    QUERY_COMPOSING.with(Cell::get)
 }
 
 unsafe extern "system" fn query_proc(
@@ -1989,35 +2179,43 @@ unsafe extern "system" fn query_proc(
     id: usize,
     _: usize,
 ) -> LRESULT {
-    if message == WM_NCDESTROY {
-        RemoveWindowSubclass(hwnd, Some(query_proc), id);
-    }
-    let result = DefSubclassProc(hwnd, message, wp, lp);
     match message {
-        WM_SETFOCUS | WM_KILLFOCUS => {
-            InvalidateRect(hwnd, null(), 1);
-        }
-        WM_PAINT | WM_PRINTCLIENT if GetFocus() != hwnd && GetWindowTextLengthW(hwnd) == 0 => {
-            let hdc = if message == WM_PRINTCLIENT {
-                wp as HDC
-            } else {
-                GetDC(hwnd)
-            };
-            if hdc.is_null() {
-                return result;
-            }
-            let mut rect: RECT = zeroed();
-            GetClientRect(hwnd, &mut rect);
-            VISUAL.with_borrow(|state| {
-                rect.left += 10 * state.dpi / 96;
-                let hint = "搜索";
-                text(hdc, hint, rect, state.font, MUTED, 0);
-            });
-            if message != WM_PRINTCLIENT {
-                ReleaseDC(hwnd, hdc);
-            }
+        WM_IME_STARTCOMPOSITION => QUERY_COMPOSING.with(|flag| flag.set(true)),
+        WM_IME_ENDCOMPOSITION | WM_KILLFOCUS => QUERY_COMPOSING.with(|flag| flag.set(false)),
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(query_proc), id);
         }
         _ => {}
+    }
+    if matches!(message, WM_PAINT | WM_PRINTCLIENT)
+        && GetFocus() != hwnd
+        && GetWindowTextLengthW(hwnd) == 0
+    {
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client);
+        let draw = |hdc| {
+            fill(hdc, &client, CONTROL);
+            VISUAL.with_borrow(|state| {
+                let hint = RECT {
+                    left: client.left + 10 * state.dpi / 96,
+                    ..client
+                };
+                text(hdc, "搜索", hint, state.cjk[0], MUTED, 0);
+            });
+        };
+        if message == WM_PRINTCLIENT {
+            draw(wp as HDC);
+        } else {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            buffer_paint(hdc, ps.rcPaint, draw);
+            EndPaint(hwnd, &ps);
+        }
+        return 0;
+    }
+    let result = DefSubclassProc(hwnd, message, wp, lp);
+    if matches!(message, WM_SETFOCUS | WM_KILLFOCUS) {
+        InvalidateRect(hwnd, null(), 1);
     }
     result
 }
@@ -2053,6 +2251,39 @@ unsafe fn rounded(hdc: HDC, rect: RECT, radius: i32, color: u32) {
     SelectObject(hdc, brush);
 }
 
+fn centered_disc(rect: RECT, diameter: i32) -> (i32, i32, i32) {
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    let extent = width.min(height);
+    let size = diameter.min(extent);
+    // Matching the control's pixel parity gives every concentric disc the same center.
+    let size = size + (extent - size) % 2;
+    (
+        rect.left + (width - size) / 2,
+        rect.top + (height - size) / 2,
+        size,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn locate_discs_share_the_control_center_at_scaled_dpi() {
+    for dpi in [96, 120, 144, 168, 192] {
+        let extent = 42 * dpi / 96;
+        let rect = RECT {
+            left: 21,
+            top: 39,
+            right: 21 + extent,
+            bottom: 39 + extent,
+        };
+        for diameter in [32, 15, 13, 5] {
+            let (x, y, size) = centered_disc(rect, diameter * dpi / 96);
+            assert_eq!(2 * x + size, rect.left + rect.right);
+            assert_eq!(2 * y + size, rect.top + rect.bottom);
+        }
+    }
+}
+
 unsafe fn circle(hdc: HDC, x: i32, y: i32, diameter: i32, color: u32) {
     let brush = SelectObject(hdc, GetStockObject(DC_BRUSH));
     let pen = SelectObject(hdc, GetStockObject(NULL_PEN));
@@ -2062,11 +2293,8 @@ unsafe fn circle(hdc: HDC, x: i32, y: i32, diameter: i32, color: u32) {
     SelectObject(hdc, brush);
 }
 
-unsafe fn text(hdc: HDC, value: &str, mut r: RECT, font: HFONT, color: u32, extra: u32) {
-    if value.is_empty() || r.right <= r.left || r.bottom <= r.top {
-        return;
-    }
-    let font = if value
+fn text_font(value: &str, font: HFONT) -> HFONT {
+    if value
         .chars()
         .any(|c| matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'))
     {
@@ -2078,7 +2306,117 @@ unsafe fn text(hdc: HDC, value: &str, mut r: RECT, font: HFONT, color: u32, extr
         })
     } else {
         font
-    };
+    }
+}
+
+unsafe fn measure(hdc: HDC, value: &str, font: HFONT) -> i32 {
+    let wide = wide(value);
+    let mut size = SIZE::default();
+    let old = SelectObject(hdc, text_font(value, font));
+    GetTextExtentPoint32W(hdc, wide.as_ptr(), (wide.len() - 1) as i32, &mut size);
+    SelectObject(hdc, old);
+    size.cx
+}
+
+unsafe fn artist_cells(
+    hdc: HDC,
+    track: &Track,
+    rect: RECT,
+    font: HFONT,
+    mut add: impl FnMut(&str, Option<u64>, RECT),
+) {
+    let mut left = rect.left;
+    let separator = measure(hdc, " / ", font);
+    for (index, artist) in track.artists.iter().enumerate() {
+        let width = measure(hdc, &artist.name, font);
+        let right = (left + width).min(rect.right);
+        if right <= left {
+            break;
+        }
+        add(
+            &artist.name,
+            artist.id,
+            RECT {
+                left,
+                right,
+                ..rect
+            },
+        );
+        left = right;
+        if index + 1 < track.artists.len() && left + separator < rect.right {
+            add(
+                " / ",
+                None,
+                RECT {
+                    left,
+                    right: left + separator,
+                    ..rect
+                },
+            );
+            left += separator;
+        }
+    }
+}
+
+unsafe fn draw_artist_credits(hdc: HDC, track: &Track, rect: RECT, font: HFONT, hovered: bool) {
+    if track.artists.is_empty() {
+        text(hdc, &track.artist, rect, font, MUTED, 0);
+    } else {
+        artist_cells(hdc, track, rect, font, |name, id, rect| {
+            text(
+                hdc,
+                name,
+                rect,
+                font,
+                if hovered && id.is_some() { PINK } else { MUTED },
+                0,
+            );
+        });
+    }
+}
+
+unsafe fn track_metadata_link(
+    hwnd: HWND,
+    point: (i32, i32),
+    track: &Track,
+    artists: RECT,
+    album: RECT,
+    state: &Visual,
+) -> Option<(Origin, String)> {
+    let p = |value| value * state.dpi / 96;
+    let (x, y) = (p(point.0), p(point.1));
+    let contains =
+        |rect: RECT| (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y);
+    if !contains(artists) && !contains(album) {
+        return None;
+    }
+    let hdc = GetDC(hwnd);
+    if hdc.is_null() {
+        return None;
+    }
+    let mut hit = None;
+    if contains(artists) {
+        artist_cells(hdc, track, artists, state.small, |name, id, rect| {
+            if contains(rect)
+                && let Some(id) = id
+            {
+                hit = Some((Origin::Artist(id), name.to_owned()));
+            }
+        });
+    } else if let Some(id) = track.album_id
+        && x < album.left + measure(hdc, &track.album, state.font)
+    {
+        hit = Some((Origin::Album(id), track.album.clone()));
+    }
+    ReleaseDC(hwnd, hdc);
+    hit
+}
+
+unsafe fn text(hdc: HDC, value: &str, mut r: RECT, font: HFONT, color: u32, extra: u32) {
+    if value.is_empty() || r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    let font = text_font(value, font);
     let old = SelectObject(hdc, font);
     SetBkMode(hdc, TRANSPARENT as i32);
     let foreground = if color == INK {
@@ -2100,6 +2438,34 @@ unsafe fn text(hdc: HDC, value: &str, mut r: RECT, font: HFONT, color: u32, extr
     SelectObject(hdc, old);
 }
 
+unsafe fn button_focus(hdc: HDC, draw: &DRAWITEMSTRUCT, dpi: i32) {
+    if draw.itemState & (ODS_FOCUS | ODS_DISABLED) != ODS_FOCUS || !KEYBOARD_FOCUS.get() {
+        return;
+    }
+    let mut rect = draw.rcItem;
+    InflateRect(&mut rect, -(3 * dpi / 96), -(3 * dpi / 96));
+    let brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    let pen = CreatePen(PS_SOLID, (2 * dpi / 96).max(1), themed(ACCENT));
+    let previous = SelectObject(hdc, pen);
+    let radius = if matches!(GetDlgCtrlID(draw.hwndItem), PROFILE | LOCATE_TRACK) {
+        rect.right - rect.left
+    } else {
+        9 * dpi / 96
+    };
+    RoundRect(
+        hdc,
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        radius,
+        radius,
+    );
+    SelectObject(hdc, previous);
+    SelectObject(hdc, brush);
+    DeleteObject(pen);
+}
+
 pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
     let id = draw.CtlID as i32;
     if draw.CtlType != ODT_BUTTON {
@@ -2113,6 +2479,12 @@ pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
         let mut rect = draw.rcItem;
         let nav = (LOCAL..=SETTINGS).contains(&id) || id == LYRICS;
         let selected = state.view.id() == id
+            || (id == LIB_LOCAL && state.view == View::Local)
+            || (state.view == View::Online
+                && matches!(
+                    (state.library_feed, id),
+                    (Some(Feed::Cloud), LIB_CLOUD) | (Some(Feed::Recent), LIB_RECENT)
+                ))
             || (id == LYRICS && state.layout.lyrics)
             || matches!(
                 (state.auth_method, id),
@@ -2193,11 +2565,7 @@ pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
             foreground,
             if nav { 0 } else { DT_CENTER },
         );
-        if draw.itemState & ODS_FOCUS != 0 {
-            inset = rect;
-            InflateRect(&mut inset, -3, -3);
-            DrawFocusRect(hdc, &inset);
-        }
+        button_focus(hdc, draw, state.dpi);
     });
 }
 
@@ -2230,12 +2598,70 @@ unsafe fn draw_mark(hdc: HDC, x: i32, y: i32, size: i32, dpi: i32, mark: &str, c
 }
 
 unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: i32) -> bool {
+    if id == LOCATE_TRACK {
+        let rect = draw.rcItem;
+        let p = |n: i32| (n * state.dpi / 96).max(1);
+        let hovered = POINTER.with(|pointer| pointer.get() == draw.hwndItem);
+        let pressed = draw.itemState & ODS_SELECTED != 0;
+        fill(hdc, &rect, BG);
+        let surface = if pressed {
+            SELECTED
+        } else if hovered {
+            HOVER
+        } else {
+            CONTROL
+        };
+        let mark = if pressed {
+            PINK
+        } else if hovered {
+            TEXT
+        } else {
+            MUTED
+        };
+        for (diameter, color) in [(32, surface), (15, mark), (13, surface), (5, mark)] {
+            let (x, y, size) = centered_disc(rect, p(diameter));
+            circle(hdc, x, y, size, color);
+        }
+        button_focus(hdc, draw, state.dpi);
+        return true;
+    }
+    if let Some(index) = SEARCH_TABS.iter().position(|&tab| tab == id) {
+        let rect = draw.rcItem;
+        let hovered = POINTER.with(|pointer| pointer.get() == draw.hwndItem);
+        let kind = index.checked_sub(1).map(|i| crate::ui::search::KINDS[i]);
+        let current = search_native::active_tab(state) == kind;
+        fill(hdc, &rect, CONTROL);
+        if current || hovered {
+            let color = if current {
+                if PALETTE.with(|palette| palette.get().0) {
+                    rgb(209, 212, 219)
+                } else {
+                    rgb(84, 84, 89)
+                }
+            } else {
+                HOVER
+            };
+            rounded(hdc, rect, 23 * state.dpi / 96, color);
+        }
+        let label = value(draw.hwndItem);
+        text(
+            hdc,
+            &label,
+            rect,
+            if current { state.bold } else { state.font },
+            if current { TEXT } else { MUTED },
+            DT_CENTER,
+        );
+        button_focus(hdc, draw, state.dpi);
+        return true;
+    }
     let nav = matches!(id, HOME | EXPLORE | LOCAL);
     let icons = matches!(
         id,
         NAV_BACK
             | NAV_FORWARD
             | FIND
+            | SEARCH_CLEAR
             | PROFILE
             | PREVIOUS
             | TOGGLE
@@ -2247,6 +2673,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
             | LYRICS
             | LYRICS_ADD
             | LYRICS_EXPAND
+            | SETTINGS
             | DETAIL_PLAY
             | DETAIL_MENU
     );
@@ -2262,7 +2689,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
         state.lyrics_surface
     } else if footer {
         PANEL
-    } else if id == FIND {
+    } else if matches!(id, FIND | SEARCH_CLEAR) {
         CONTROL
     } else {
         BG
@@ -2291,9 +2718,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
         let mut label = rect;
         label.left += 16 * state.dpi / 96;
         text(hdc, "播放", label, state.bold, PINK, DT_CENTER);
-        if draw.itemState & ODS_FOCUS != 0 {
-            DrawFocusRect(hdc, &rect);
-        }
+        button_focus(hdc, draw, state.dpi);
         return true;
     }
     if id == DETAIL_MENU {
@@ -2320,7 +2745,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
         let selected = match id {
             HOME => state.view == View::Home,
             EXPLORE => state.view == View::Explore,
-            LOCAL => matches!(state.view, View::Library | View::Local | View::Favorites),
+            LOCAL => pages::library_navigation(state),
             _ => false,
         };
         text(
@@ -2339,6 +2764,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
             NAV_BACK => ("\u{e76b}", 18),
             NAV_FORWARD => ("\u{e76c}", 18),
             FIND => ("\u{e721}", 14),
+            SEARCH_CLEAR => ("\u{e711}", 13),
             PREVIOUS => ("\u{e892}", 19),
             TOGGLE if state.playing => ("\u{e769}", 24),
             TOGGLE if label == "取消" => ("\u{e71a}", 20),
@@ -2348,6 +2774,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
             FAVORITE_NOW => ("\u{eb51}", 15),
             LYRICS_ADD => ("\u{e710}", 15),
             LYRICS_EXPAND => ("\u{e740}", 16),
+            SETTINGS => ("\u{e713}", 16),
             DETAIL_MENU => ("\u{e712}", 16),
             QUEUE => ("\u{e90b}", 17),
             MODE if label == "单曲循环" => ("\u{e8ed}", 17),
@@ -2376,7 +2803,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
                     size,
                 );
             } else {
-                circle(hdc, left, top, size, CONTROL);
+                circle(hdc, left, top, size, if hovered { HOVER } else { CONTROL });
             }
         }
         let color = if draw.itemState & ODS_DISABLED != 0 {
@@ -2386,7 +2813,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
             || (id == FAVORITE_NOW && state.liked_now)
         {
             PINK
-        } else if id == FIND {
+        } else if matches!(id, FIND | SEARCH_CLEAR) {
             MUTED
         } else if state.layout.lyrics {
             rgb(255, 254, 253)
@@ -2397,11 +2824,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
             draw_mark(hdc, x, y, size, state.dpi, mark, color);
         }
     }
-    if draw.itemState & ODS_FOCUS != 0 && draw.itemState & ODS_NOFOCUSRECT == 0 {
-        let mut focus = rect;
-        InflateRect(&mut focus, -3, -3);
-        DrawFocusRect(hdc, &focus);
-    }
+    button_focus(hdc, draw, state.dpi);
     true
 }
 
@@ -2439,7 +2862,11 @@ unsafe extern "system" fn button_proc(
             });
             InvalidateRect(hwnd, null(), 0);
         }
+        WM_UPDATEUISTATE => {
+            InvalidateRect(hwnd, null(), 0);
+        }
         WM_LBUTTONDOWN => {
+            keyboard_focus(GetParent(hwnd), false);
             PRESSED.with(|slot| slot.set(hwnd));
             RELEASE.with(|slot| {
                 if let Some((old, _)) = slot.take() {
@@ -2644,14 +3071,18 @@ fn find_tile(state: &Visual, lp: LPARAM) -> Option<(&covers::Tile, bool)> {
 
 unsafe fn cover_image(hdc: HDC, cover: &Cover, rect: RECT, radius: i32) {
     let saved = SaveDC(hdc);
-    let region = CreateRoundRectRgn(
-        rect.left,
-        rect.top,
-        rect.right + 1,
-        rect.bottom + 1,
-        radius,
-        radius,
-    );
+    let region = if radius >= (rect.right - rect.left).max(rect.bottom - rect.top) {
+        CreateEllipticRgn(rect.left, rect.top, rect.right, rect.bottom)
+    } else {
+        CreateRoundRectRgn(
+            rect.left,
+            rect.top,
+            rect.right + 1,
+            rect.bottom + 1,
+            radius,
+            radius,
+        )
+    };
     if !region.is_null() {
         // GDI regions use device coordinates, including on a partial back buffer.
         let mut origin = POINT::default();
@@ -2730,8 +3161,12 @@ pub unsafe fn paint(hwnd: HWND) {
                 return;
             }
             fill(hdc, &ps.rcPaint, BG);
-            rounded(hdc, rect(g.right - 240, 13, 201, 32), p(12), CONTROL);
-            if pages::detail_visible(state) {
+            if state.view != View::Search {
+                rounded(hdc, rect(g.right - 240, 13, 201, 32), p(12), CONTROL);
+            }
+            if state.view == View::Search {
+                search_native::paint_search(hdc, state);
+            } else if pages::detail_visible(state) {
                 pages::paint_detail(hdc, state);
             } else if state.view.gallery() {
                 if state.view == View::Library {
@@ -2770,24 +3205,11 @@ pub unsafe fn paint(hwnd: HWND) {
                         } else {
                             p(22)
                         };
-                        let cover = state.covers.get(&tile.tile.id);
+                        let cover = state.covers.get(&tile.tile.id).and_then(|(url, image)| {
+                            (tile.tile.art.as_deref() == Some(url.as_str())).then_some(image)
+                        });
                         if let Some(cover) = cover {
-                            if state.view == View::Library && band.columns == 2 {
-                                rounded(hdc, r, corner, CONTROL);
-                                cover_image(
-                                    hdc,
-                                    cover,
-                                    rect(
-                                        tile.x + tile.width - tile.height,
-                                        tile.y,
-                                        tile.height,
-                                        tile.height,
-                                    ),
-                                    corner,
-                                );
-                            } else {
-                                cover_image(hdc, cover, r, corner);
-                            }
+                            cover_image(hdc, cover, r, corner);
                         } else {
                             rounded(
                                 hdc,

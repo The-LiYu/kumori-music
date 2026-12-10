@@ -1,5 +1,6 @@
 mod media_keys;
 mod native;
+mod search;
 mod video;
 
 use crate::covers::{self, Cover, Section, TileTarget};
@@ -7,14 +8,16 @@ use crate::netease::{self, Feed, HomeFeed, Login, QrCheck, SearchType, Session};
 use crate::{
     lastfm,
     music::{
-        self, Accent, Appearance, Library, LyricLine, Origin, Player, Quality, Shortcut, Track,
+        self, Accent, Appearance, Library, LyricLine, LyricReading, Origin, Player, Quality,
+        Shortcut, Track,
     },
 };
 use native::*;
 use rand::Rng;
+use search::{Batch, SearchState};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::File,
     mem::{size_of, zeroed},
     path::PathBuf,
@@ -25,20 +28,29 @@ use std::{
         mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
+    Graphics::{
+        Dwm::{
+            DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DwmSetWindowAttribute,
+        },
+        Gdi::*,
+    },
     System::{Com::*, LibraryLoader::GetModuleHandleW, SystemServices::*},
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
 const WORK: u32 = WM_APP + 1;
+const SEEK_CANCEL: u32 = 0xfffe;
 const TRAY: u32 = WM_APP + 2;
 const MEDIA: u32 = WM_APP + 3;
 const TIMER: usize = 1;
 const QR_TIMER: usize = 2;
 const LYRICS_FOLLOW_TIMER: usize = 4;
+const GALLERY_RETRY_TIMER: usize = 5;
 
 const LOCAL: i32 = 110;
 const NETEASE: i32 = 111;
@@ -54,6 +66,8 @@ const LIST: i32 = 124;
 const PLAY_ROW: i32 = 125;
 const SAVE_ROW: i32 = 126;
 const ONLINE_MENU: i32 = 127;
+const SEARCH_CLEAR: i32 = 182;
+const SEARCH_TABS: [i32; 5] = [183, 184, 185, 186, 187];
 const BACK: i32 = 128;
 const PREVIOUS: i32 = 130;
 const TOGGLE: i32 = 131;
@@ -79,10 +93,10 @@ const LIB_SIGN_IN: i32 = 176;
 const AUDIO_SIGN_IN: i32 = 177;
 const DETAIL_PLAY: i32 = 178;
 const DETAIL_MENU: i32 = 179;
+const DETAIL_ALBUMS: i32 = 189;
+const LOCATE_TRACK: i32 = 190;
 const LYRICS_ADD: i32 = 180;
 const LYRICS_EXPAND: i32 = 181;
-const FAVORITES_COVER: u64 = u64::MAX;
-const LOCAL_COVER: u64 = u64::MAX - 1;
 const DISCOVER_ARTISTS: i32 = 173;
 const DISCOVER_ALBUMS: i32 = 174;
 const CLOUD_UPLOAD: i32 = 175;
@@ -104,6 +118,7 @@ enum View {
     Explore,
     Local,
     Online,
+    Search,
     Favorites,
     Queue,
     Account,
@@ -115,7 +130,7 @@ impl View {
         match self {
             Self::Local => LIB_LOCAL,
             Self::Library => LOCAL,
-            Self::Online => NETEASE,
+            Self::Online | Self::Search => NETEASE,
             Self::Favorites => FAVORITES,
             Self::Queue => QUEUE,
             Self::Account => ACCOUNT,
@@ -139,7 +154,6 @@ enum LoginMethod {
 
 #[derive(Clone, Copy)]
 enum OnlineCommand {
-    Search(SearchType),
     Feed(Feed),
     CreatePlaylist,
 }
@@ -166,6 +180,8 @@ enum Setting {
     Accent(Accent),
     Quality(Quality),
     Translation,
+    Reading(LyricReading),
+    OtherReading,
     Global,
     Shortcut(usize, bool),
     ResetShortcuts,
@@ -220,16 +236,22 @@ impl Mode {
 enum Work {
     Imported(Vec<Track>, bool),
     Search(u64, music::Result<(String, Vec<Track>)>),
+    SearchResults(u64, SearchType, music::Result<Vec<Track>>),
+    SearchArt(u64, Vec<(String, Option<Cover>)>),
     Collection(u64, Origin, music::Result<music::Collection>),
     DetailCover(u64, Option<Cover>),
-    DetailThumbnails(u64, Vec<(u64, Option<Cover>)>),
+    DetailThumbnail(u64, (String, u32), Option<Cover>),
+    ArtistAlbums(u64, Vec<covers::Tile>, ArtistAlbumState),
+    CollectionBatch(u64, music::Result<Vec<Track>>),
+    CollectionComplete(u64),
+    CloudLikes(u64, music::Result<HashSet<u64>>),
     Audio(u64, std::result::Result<File, music::AudioError>),
     Lyrics(u64, Vec<LyricLine>),
     Qr(u64, music::Result<(String, qrcode::QrCode)>),
     QrState(u64, music::Result<QrCheck>),
     Login(u64, music::Result<Session>),
     Sms(u64, music::Result<()>),
-    Liked(Track, bool, music::Result<()>),
+    Liked(u64, u64, bool, music::Result<()>),
     Video(u64, String, music::Result<String>),
     Radio(music::Result<(String, Vec<Track>)>),
     Edited(music::Result<()>, bool),
@@ -238,11 +260,10 @@ enum Work {
     LastFmStart(u64, music::Result<(lastfm::Pending, url::Url)>),
     LastFmFinish(u64, music::Result<lastfm::Account>),
     HomeSection(u64, HomeFeed, music::Result<Section>),
-    Cover(u64, u64, Cover),
+    GalleryCover(u64, String, Option<Cover>),
     TrackCover(u64, Cover),
     ProfileAvatar(u64, Cover),
     LibraryPlaylists(u64, music::Result<Section>),
-    LibraryCover(u64, u64, Option<Cover>),
 }
 
 struct Queue {
@@ -250,6 +271,8 @@ struct Queue {
     index: Option<usize>,
     radio: bool,
     pub source_id: u64,
+    collection: Option<(Origin, String)>,
+    collection_epoch: Option<u64>,
 }
 
 impl Queue {
@@ -274,6 +297,13 @@ impl Queue {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ArtistAlbumState {
+    Loading,
+    Ready,
+    Failed,
+}
+
 struct App {
     ui: Native,
     state_file: PathBuf,
@@ -282,13 +312,20 @@ struct App {
     filter: String,
     online: Vec<Track>,
     online_title: String,
-    search_type: SearchType,
+    search: SearchState,
+    search_art_pending: bool,
     feed: Option<Feed>,
-    back: Option<(String, Vec<Track>)>,
+    back: Option<(String, Vec<Track>, Option<Feed>)>,
     playlist: Option<u64>,
     collection: Option<Origin>,
     detail_cover_url: Option<String>,
-    detail_thumbnails_pending: bool,
+    detail_thumbnails_pending: HashSet<(String, u32)>,
+    collection_cancel: Option<Arc<AtomicBool>>,
+    linked_back: Vec<(Origin, String, i32)>,
+    saved_detail_scroll: Option<i32>,
+    cloud_likes: Option<HashSet<u64>>,
+    likes_loading: bool,
+    likes_pending: HashSet<u64>,
     session: Option<Session>,
     avatar_generation: u64,
     auth_method: LoginMethod,
@@ -324,13 +361,16 @@ struct App {
     my_playlists: Option<Section>,
     library_generation: u64,
     library_loading: bool,
-    library_pending: HashSet<u64>,
+    gallery_pending: HashSet<(u64, String)>,
+    gallery_retry: HashMap<(u64, String), (u8, Instant)>,
     explore_feed: HomeFeed,
     home_generation: u64,
     past: Vec<View>,
     forward: Vec<View>,
     shuffle: bool,
     play_on_arrival: bool,
+    collection_loading: bool,
+    locate_pending: Option<Origin>,
     restore_at: u64,
     login_return: Option<View>,
     retry_after_login: bool,
@@ -367,13 +407,20 @@ impl App {
             filter: String::new(),
             online: Vec::new(),
             online_title: "搜索网易云".into(),
-            search_type: SearchType::Song,
+            search: SearchState::default(),
+            search_art_pending: false,
             feed: None,
             back: None,
             playlist: None,
             collection: None,
             detail_cover_url: None,
-            detail_thumbnails_pending: false,
+            detail_thumbnails_pending: HashSet::new(),
+            collection_cancel: None,
+            linked_back: Vec::new(),
+            saved_detail_scroll: None,
+            cloud_likes: None,
+            likes_loading: false,
+            likes_pending: HashSet::new(),
             session,
             avatar_generation: 0,
             auth_method: LoginMethod::Qr,
@@ -387,6 +434,8 @@ impl App {
                 index: None,
                 radio: false,
                 source_id: 0,
+                collection: None,
+                collection_epoch: None,
             },
             mode: Mode::default(),
             player: None,
@@ -422,12 +471,15 @@ impl App {
             my_playlists: None,
             library_generation: 0,
             library_loading: false,
-            library_pending: HashSet::new(),
+            gallery_pending: HashSet::new(),
+            gallery_retry: HashMap::new(),
             home_generation: 0,
             past: Vec::new(),
             forward: Vec::new(),
             shuffle: false,
             play_on_arrival: false,
+            collection_loading: false,
+            locate_pending: None,
             restore_at: 0,
             login_return: None,
             retry_after_login: false,
@@ -437,6 +489,10 @@ impl App {
             app.queue.tracks = playback.tracks;
             app.queue.index = Some(playback.index);
             app.queue.source_id = playback.source_id;
+            app.queue.collection = playback.collection.or_else(|| {
+                (playback.source_id > 0)
+                    .then(|| (Origin::Playlist(playback.source_id), "歌单".to_owned()))
+            });
             app.mode = match playback.mode {
                 1 => Mode::Loop,
                 2 => Mode::Repeat,
@@ -454,6 +510,7 @@ impl App {
                 .map(|session| session.nickname.as_str()),
         );
         app.load_avatar();
+        app.load_cloud_likes();
         app.ui.theme(
             app.library.preferences.appearance,
             app.library.preferences.accent,
@@ -474,7 +531,7 @@ impl App {
 
     fn source(&self) -> &[Track] {
         match self.screen {
-            View::Home | View::Explore | View::Library => &[],
+            View::Home | View::Explore | View::Library | View::Search => &[],
             View::Local => &self.library.local,
             View::Online => &self.online,
             View::Favorites => &self.library.favorites,
@@ -517,6 +574,7 @@ impl App {
             View::Library => "音乐库",
             View::Local => "本地曲库",
             View::Online => &self.online_title,
+            View::Search => "搜索",
             View::Favorites => "收藏",
             View::Queue => "播放队列",
             View::Account => "网易云账号",
@@ -535,7 +593,20 @@ impl App {
             _ => "没有找到歌曲。",
         };
         self.ui
+            .cloud_tools(self.screen == View::Online && self.feed == Some(Feed::Cloud));
+        self.ui.song_list(
+            self.screen,
+            title,
+            empty,
+            selected,
+            self.feed,
+            self.visible_tracks
+                .iter()
+                .map(|&index| &self.source()[index]),
+        );
+        self.ui
             .rows(track_rows, selected, title, empty, self.screen);
+        self.request_detail_thumbnails();
         self.ui.back_available(self.back.is_some());
         self.refresh_detail_likes();
         if self.screen.gallery() {
@@ -566,11 +637,20 @@ impl App {
             self.login_return = None;
             self.retry_after_login = false;
         }
+        if self.screen == View::Online {
+            self.linked_back.clear();
+        }
         self.screen = screen;
+        self.locate_pending = None;
+        self.gallery_retry.clear();
+        KillTimer(self.ui.window, GALLERY_RETRY_TIMER);
         self.ui
             .navigation(!self.past.is_empty(), !self.forward.is_empty());
         self.filter.clear();
-        self.ui.clear_query(screen);
+        self.ui.clear_query();
+        if screen == View::Search {
+            self.ui.set_query(&self.search.term);
+        }
         self.ui.account(
             self.auth_method,
             self.session
@@ -582,14 +662,22 @@ impl App {
         } else {
             None
         });
-        if screen == View::Library {
+        if screen == View::Search {
+            self.render_search();
+        } else if screen == View::Library {
             self.open_library();
-        } else if screen == View::Online && self.collection.is_some() {
-            self.request_detail_thumbnails();
         }
     }
 
     unsafe fn step_navigation(&mut self, forward: bool) {
+        if !forward
+            && self.screen == View::Online
+            && let Some((origin, name, scroll)) = self.linked_back.pop()
+        {
+            self.open_collection(origin, name);
+            self.saved_detail_scroll = Some(scroll);
+            return;
+        }
         if !forward && self.screen == View::Online && self.back.is_some() {
             self.command(BACK);
             return;
@@ -609,9 +697,6 @@ impl App {
         self.home_generation += 1;
         let epoch = self.home_generation;
         self.render_sections();
-        for section in self.sections.iter().flatten() {
-            self.request_covers(section);
-        }
         for feed in [
             HomeFeed::Recommended,
             HomeFeed::Artists,
@@ -629,63 +714,52 @@ impl App {
         }
     }
 
-    fn request_covers(&self, section: &Section) {
-        if self.hidden {
+    unsafe fn request_gallery_covers(&mut self) {
+        KillTimer(self.ui.window, GALLERY_RETRY_TIMER);
+        if self.hidden || !self.screen.gallery() || self.ui.lyrics_open() {
             return;
         }
-        let tiles: Vec<_> = section
-            .tiles
-            .iter()
-            .filter_map(|tile| Some((tile.id, tile.art.clone()?)))
-            .filter(|(id, _)| !self.ui.has_cover(*id))
-            .collect();
-        if tiles.is_empty() {
-            return;
-        }
-        let epoch = self.home_generation;
-        self.send_work(move |tx, hwnd| {
-            thread::scope(|scope| {
-                for lane in 0..3 {
-                    let tx = tx.clone();
-                    let jobs = &tiles;
-                    scope.spawn(move || {
-                        for (id, url) in jobs.iter().skip(lane).step_by(3) {
-                            if let Some(cover) = covers::fetch(url, 320) {
-                                complete(tx.clone(), hwnd, Work::Cover(epoch, *id, cover));
-                            }
-                        }
-                    });
+        let mut next_retry: Option<Instant> = None;
+        let now = Instant::now();
+        for tile in self.ui.visible_gallery_tiles() {
+            if self.gallery_pending.len() >= 8 {
+                break;
+            }
+            let Some(art) = tile.art else {
+                continue;
+            };
+            let key = (tile.id, art);
+            if self.ui.has_cover(key.0, &key.1) || self.gallery_pending.contains(&key) {
+                continue;
+            }
+            if let Some(&(count, retry_at)) = self.gallery_retry.get(&key) {
+                if count >= 3 {
+                    continue;
                 }
+                if retry_at > now {
+                    next_retry = Some(next_retry.map_or(retry_at, |time| time.min(retry_at)));
+                    continue;
+                }
+            }
+            let (id, url) = key.clone();
+            self.gallery_pending.insert(key);
+            self.send_work(move |tx, hwnd| {
+                let cover = covers::fetch(&url, 320);
+                complete(tx, hwnd, Work::GalleryCover(id, url, cover));
             });
-        });
+        }
+        if let Some(retry_at) = next_retry {
+            let milliseconds = retry_at
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(50, 8000) as u32;
+            SetTimer(self.ui.window, GALLERY_RETRY_TIMER, milliseconds, None);
+        }
     }
 
-    fn render_sections(&self) {
+    unsafe fn render_sections(&mut self) {
         let sections = if self.screen == View::Library {
-            let mut sections = vec![Section {
-                title: "我的音乐",
-                columns: 2,
-                tiles: vec![
-                    covers::Tile {
-                        id: FAVORITES_COVER,
-                        title: "收藏".into(),
-                        caption: format!("{} 首本机收藏", self.library.favorites.len()),
-                        art: None,
-                        target: TileTarget::Favorites,
-                    },
-                    covers::Tile {
-                        id: LOCAL_COVER,
-                        title: "本地音乐".into(),
-                        caption: format!("{} 首", self.library.local.len()),
-                        art: None,
-                        target: TileTarget::Local,
-                    },
-                ],
-            }];
-            if let Some(playlists) = &self.my_playlists {
-                sections.push(playlists.clone());
-            }
-            sections
+            self.my_playlists.iter().cloned().collect()
         } else if self.screen == View::Explore {
             let index = self.explore_feed.section();
             self.sections
@@ -697,9 +771,8 @@ impl App {
         } else {
             self.sections.iter().flatten().cloned().collect()
         };
-        unsafe {
-            self.ui.sections(sections, self.explore_feed);
-        }
+        self.ui.sections(sections, self.explore_feed);
+        self.request_gallery_covers();
     }
 
     unsafe fn open_library(&mut self) {
@@ -717,56 +790,13 @@ impl App {
                 )
             });
         }
-        self.request_library_covers();
-    }
-
-    fn request_library_covers(&mut self) {
-        if self.hidden || self.screen != View::Library {
-            return;
-        }
-        let generation = self.library_generation;
-        for tile in self.ui.visible_gallery_tiles() {
-            if self.ui.has_cover(tile.id) || self.library_pending.contains(&tile.id) {
-                continue;
-            }
-            let track = match tile.target {
-                TileTarget::Local => self.library.local.last(),
-                TileTarget::Favorites => self.library.favorites.last(),
-                _ => None,
-            }
-            .cloned();
-            if track.is_none() && tile.art.is_none() {
-                continue;
-            }
-            self.library_pending.insert(tile.id);
-            self.send_work(move |tx, hwnd| {
-                let cover = if let Some(track) = track {
-                    covers::track_image(&track)
-                } else {
-                    tile.art.as_deref().and_then(|art| covers::fetch(art, 256))
-                };
-                complete(tx, hwnd, Work::LibraryCover(generation, tile.id, cover));
-            });
-        }
+        self.request_gallery_covers();
     }
 
     unsafe fn tile_action(&mut self, target: TileTarget, title: String, play: bool) {
-        match target {
-            TileTarget::Favorites => {
-                self.view(View::Favorites);
-                return;
-            }
-            TileTarget::Local => {
-                self.view(View::Local);
-                return;
-            }
-            _ => {}
-        }
         if let Some(origin) = target.origin() {
-            self.view(View::Online);
-            self.feed = None;
             self.back = None;
-            self.open_collection(origin, title, true);
+            self.open_collection(origin, title);
             self.play_on_arrival = play;
         } else {
             self.view(View::Online);
@@ -798,12 +828,7 @@ impl App {
                     Origin::Local(_) | Origin::NetEase(_) | Origin::Video(_)
                 )
             }),
-            item.is_some_and(|track| {
-                self.library
-                    .favorites
-                    .iter()
-                    .any(|favorite| favorite.origin == track.origin)
-            }),
+            item.is_some_and(|track| self.is_liked(&track.origin)),
         );
     }
 
@@ -817,6 +842,7 @@ impl App {
             tracks: self.queue.tracks.clone(),
             index,
             source_id: self.queue.source_id,
+            collection: self.queue.collection.clone(),
             position_ms: self.player.as_ref().map_or(self.restore_at, |player| {
                 player.position().as_millis() as u64
             }),
@@ -843,71 +869,106 @@ impl App {
         });
     }
 
-    unsafe fn search(&mut self) {
-        let query = self.ui.query();
-        let query = query.trim().to_owned();
-        if self.screen != View::Online {
-            self.filter = query;
-            self.rebuild(None);
-            return;
-        }
-        if query.is_empty() {
-            self.set_status("请输入搜索内容。");
-            return;
-        }
-        self.feed = None;
-        self.back = None;
-        if self.search_type == SearchType::Song
-            && let Some(id) = query.parse().ok().or_else(|| music::playlist_id(&query))
+    fn reset_collection_request(&mut self) {
+        if let Some(cancel) = self.collection_cancel.take()
+            && self.queue.collection_epoch != Some(self.search_generation)
         {
-            self.open_collection(Origin::Playlist(id), "歌单".into(), true);
-            return;
+            cancel.store(true, Ordering::Relaxed);
         }
-        self.playlist = None;
-        let kind = self.search_type;
-        let session = self.session.clone();
-        self.online_request(move || netease::search(&query, kind, session.as_ref()));
-    }
-
-    unsafe fn search_global(&mut self) {
-        let query = self.ui.query();
-        if query.trim().is_empty() {
-            return;
-        }
-        if self.screen != View::Online {
-            self.view(View::Online);
-            self.ui.set_query(&query);
-        }
-        self.search();
+        self.collection = None;
+        self.detail_cover_url = None;
+        self.detail_thumbnails_pending.clear();
+        self.saved_detail_scroll = None;
+        self.collection_loading = false;
+        self.locate_pending = None;
     }
 
     unsafe fn clear_collection(&mut self) {
-        self.collection = None;
-        self.detail_cover_url = None;
-        self.detail_thumbnails_pending = false;
+        self.reset_collection_request();
         self.ui.close_detail();
     }
 
-    unsafe fn open_collection(&mut self, origin: Origin, title: String, replace_list: bool) {
-        self.clear_collection();
+    unsafe fn open_track_link(&mut self, origin: Origin, name: String) {
+        if self.collection.as_ref() == Some(&origin) && self.screen == View::Online {
+            return;
+        }
+        if let Some(current) = self
+            .collection
+            .clone()
+            .filter(|_| self.screen == View::Online)
+        {
+            if self.linked_back.len() == 12 {
+                self.linked_back.remove(0);
+            }
+            self.linked_back
+                .push((current, self.online_title.clone(), self.ui.detail_scroll()));
+        } else if self.screen == View::Online {
+            self.back = Some((self.online_title.clone(), self.online.clone(), self.feed));
+        } else {
+            self.back = None;
+        }
+        self.open_collection(origin, name);
+    }
+
+    unsafe fn open_collection(&mut self, origin: Origin, title: String) {
+        self.reset_collection_request();
         self.feed = None;
         self.playlist = match origin {
             Origin::Playlist(id) => Some(id),
             _ => None,
         };
-        if replace_list {
-            self.online.clear();
-            self.online_title.clone_from(&title);
-            self.rebuild(None);
-        }
+        let art_id = match origin {
+            Origin::Playlist(id) | Origin::Album(id) | Origin::Artist(id) => id,
+            _ => 0,
+        };
+        self.online.clear();
+        self.online_title.clone_from(&title);
         self.play_on_arrival = false;
-        self.set_status("正在加载歌单或专辑…");
+        self.ui.begin_detail(&title, art_id);
+        if self.screen == View::Online {
+            self.rebuild(None);
+        } else {
+            self.view(View::Online);
+        }
+        self.set_status("");
         self.search_generation += 1;
         let generation = self.search_generation;
         let session = self.session.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.collection_cancel = Some(cancel.clone());
+        self.collection_loading = true;
         self.send_work(move |tx, hwnd| {
-            let result = netease::open_collection(&origin, &title, session.as_ref());
-            complete(tx, hwnd, Work::Collection(generation, origin, result));
+            let mut result = netease::open_collection(&origin, &title, session.as_ref());
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let ids = result
+                .as_mut()
+                .ok()
+                .map(|page| std::mem::take(&mut page.remaining_ids))
+                .unwrap_or_default();
+            complete(
+                tx.clone(),
+                hwnd,
+                Work::Collection(generation, origin, result),
+            );
+            for batch in ids.chunks(netease::PLAYLIST_BATCH) {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let tracks = netease::collection_tracks(batch, session.as_ref()).or_else(|error| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(error);
+                    }
+                    netease::collection_tracks(batch, session.as_ref())
+                });
+                let failed = tracks.is_err();
+                complete(tx.clone(), hwnd, Work::CollectionBatch(generation, tracks));
+                if failed {
+                    break;
+                }
+            }
+            complete(tx, hwnd, Work::CollectionComplete(generation));
         });
     }
 
@@ -925,28 +986,124 @@ impl App {
     }
 
     fn request_detail_thumbnails(&mut self) {
-        if self.hidden || self.screen != View::Online || self.detail_thumbnails_pending {
+        if self.hidden {
             return;
         }
-        let jobs = self.ui.detail_image_jobs();
-        if jobs.is_empty() {
-            return;
-        }
-        self.detail_thumbnails_pending = true;
         let generation = self.search_generation;
+        let available = 6_usize.saturating_sub(self.detail_thumbnails_pending.len());
+        let jobs = self
+            .ui
+            .detail_image_jobs()
+            .into_iter()
+            .filter(|key| !self.detail_thumbnails_pending.contains(key))
+            .take(available)
+            .collect::<Vec<_>>();
+        for key in jobs {
+            self.detail_thumbnails_pending.insert(key.clone());
+            self.send_work(move |tx, hwnd| {
+                let cover = covers::fetch(&key.0, key.1);
+                complete(tx, hwnd, Work::DetailThumbnail(generation, key, cover));
+            });
+        }
+    }
+
+    fn request_artist_albums(&self, id: u64, generation: u64) {
+        let session = self.session.clone();
+        let Some(cancel) = self.collection_cancel.clone() else {
+            return;
+        };
         self.send_work(move |tx, hwnd| {
-            let images = jobs
-                .into_iter()
-                .map(|(id, art)| (id, covers::fetch(&art, 64)))
-                .collect();
-            complete(tx, hwnd, Work::DetailThumbnails(generation, images));
+            let mut offset = 0;
+            let mut seen = HashSet::new();
+            while !cancel.load(Ordering::Relaxed) {
+                let page = netease::artist_album_page(id, offset, session.as_ref());
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut page) = page else {
+                    complete(
+                        tx,
+                        hwnd,
+                        Work::ArtistAlbums(generation, Vec::new(), ArtistAlbumState::Failed),
+                    );
+                    break;
+                };
+                page.cards.retain(|card| seen.insert(card.id));
+                let next = page.next_offset.filter(|_| !page.cards.is_empty());
+                let status = if next.is_some() {
+                    ArtistAlbumState::Loading
+                } else {
+                    ArtistAlbumState::Ready
+                };
+                complete(
+                    tx.clone(),
+                    hwnd,
+                    Work::ArtistAlbums(generation, page.cards, status),
+                );
+                let Some(next) = next else {
+                    break;
+                };
+                offset = next;
+            }
         });
     }
 
-    unsafe fn refresh_detail_likes(&self) {
-        if self.collection.is_some() {
-            self.ui.detail_likes(&self.library.favorites);
+    fn heart_origins(&self) -> HashSet<Origin> {
+        let mut liked = self
+            .library
+            .favorites
+            .iter()
+            .filter(|track| matches!(track.origin, Origin::Local(_)))
+            .map(|track| track.origin.clone())
+            .collect::<HashSet<_>>();
+        if let Some(ids) = &self.cloud_likes {
+            liked.extend(ids.iter().copied().map(Origin::NetEase));
         }
+        liked
+    }
+
+    unsafe fn refresh_detail_likes(&self) {
+        if self.ui.detail_open() || self.ui.lyrics_open() {
+            self.ui.detail_likes(self.heart_origins());
+        }
+    }
+
+    fn is_liked(&self, origin: &Origin) -> bool {
+        if let Origin::NetEase(id) = origin {
+            return self
+                .cloud_likes
+                .as_ref()
+                .is_some_and(|ids| ids.contains(id));
+        }
+        self.library
+            .favorites
+            .iter()
+            .any(|track| &track.origin == origin)
+    }
+
+    fn load_cloud_likes(&mut self) {
+        let Some(session) = self.session.clone().filter(|_| !self.likes_loading) else {
+            return;
+        };
+        self.likes_loading = true;
+        let generation = self.avatar_generation;
+        self.send_work(move |tx, hwnd| {
+            complete(
+                tx,
+                hwnd,
+                Work::CloudLikes(generation, netease::liked_ids(&session)),
+            );
+        });
+    }
+
+    unsafe fn reset_cloud_likes(&mut self) {
+        self.cloud_likes = None;
+        self.likes_loading = false;
+        self.likes_pending.clear();
+        self.load_cloud_likes();
+        self.refresh_detail_likes();
+        self.render_search();
+        self.refresh_player();
     }
 
     unsafe fn detail_menu(&mut self) {
@@ -979,6 +1136,7 @@ impl App {
         request: impl FnOnce() -> music::Result<(String, Vec<Track>)> + Send + 'static,
     ) {
         self.clear_collection();
+        self.ui.cloud_tools(self.feed == Some(Feed::Cloud));
         self.play_on_arrival = false;
         self.set_status("正在请求网易云…");
         self.search_generation += 1;
@@ -988,15 +1146,6 @@ impl App {
 
     unsafe fn online_command(&mut self, command: OnlineCommand) {
         match command {
-            OnlineCommand::Search(kind) => {
-                self.search_type = kind;
-                self.ui.search_type(kind);
-                if !self.ui.query().trim().is_empty() {
-                    self.search();
-                } else {
-                    SetFocus(self.ui.query);
-                }
-            }
             OnlineCommand::Feed(feed) => {
                 if self.session.is_none() && !matches!(feed, Feed::Recommended | Feed::Charts) {
                     self.view(View::Account);
@@ -1007,7 +1156,14 @@ impl App {
                 self.back = None;
                 self.playlist = None;
                 self.feed = Some(feed);
+                self.online.clear();
+                self.online_title = feed.title().to_owned();
                 self.online_request(move || netease::feed(feed, session.as_ref()));
+                if self.screen == View::Online {
+                    self.rebuild(None);
+                } else {
+                    self.view(View::Online);
+                }
             }
             OnlineCommand::CreatePlaylist => {
                 if self.session.is_none() {
@@ -1019,6 +1175,7 @@ impl App {
                     .prompt("新建网易云歌单", "")
                     .filter(|name| !name.trim().is_empty())
                 {
+                    self.view(View::Online);
                     self.edit_playlist(netease::Edit::Create(name.trim().to_owned()), true);
                 }
             }
@@ -1037,23 +1194,13 @@ impl App {
         match item.origin {
             Origin::Playlist(_) | Origin::Album(_) | Origin::Artist(_) => {
                 if self.screen == View::Online {
-                    self.back = Some((self.online_title.clone(), self.online.clone()));
+                    self.back = Some((self.online_title.clone(), self.online.clone(), self.feed));
                 }
-                self.open_collection(item.origin, item.name, false);
+                self.open_collection(item.origin, item.name);
                 return;
             }
             Origin::Video(id) => {
-                let session = self.session.clone();
-                self.video_generation += 1;
-                let generation = self.video_generation;
-                self.set_status("正在获取 MV…");
-                self.send_work(move |tx, hwnd| {
-                    complete(
-                        tx,
-                        hwnd,
-                        Work::Video(generation, item.name, netease::mv_url(id, session.as_ref())),
-                    )
-                });
+                self.play_video(id, item.name);
                 return;
             }
             _ => {}
@@ -1062,11 +1209,19 @@ impl App {
             self.start(index);
         } else if let Some(row) = self.visible_tracks.iter().position(|&i| i == index) {
             self.queue.radio = self.screen == View::Online && self.feed == Some(Feed::Radio);
+            self.queue.collection_epoch = (self.screen == View::Online
+                && self.collection.is_some())
+            .then_some(self.search_generation);
             self.queue.source_id = if self.screen == View::Online {
                 self.playlist.unwrap_or(0)
             } else {
                 0
             };
+            self.queue.collection = self
+                .collection
+                .clone()
+                .filter(|_| self.screen == View::Online)
+                .map(|origin| (origin, self.online_title.clone()));
             self.queue.tracks = self
                 .visible_tracks
                 .iter()
@@ -1081,29 +1236,114 @@ impl App {
         }
     }
 
+    unsafe fn locate_track(&mut self) {
+        let Some(track) = self.current().map(|track| track.origin.clone()) else {
+            return;
+        };
+        if self.screen != View::Queue && self.reveal_track(&track) {
+            return;
+        }
+        if let Some((collection, title)) = self.queue.collection.clone() {
+            let already_loading = self.screen == View::Online
+                && self.collection_loading
+                && (self.collection.as_ref() == Some(&collection)
+                    || self.locate_pending.as_ref() == Some(&track));
+            if !already_loading {
+                self.open_track_link(collection, title);
+            }
+            if self.collection_loading {
+                self.locate_pending = Some(track);
+                self.set_status("正在定位当前歌曲…");
+                return;
+            }
+        }
+        self.locate_in_queue();
+    }
+
+    unsafe fn reveal_track(&mut self, track: &Origin) -> bool {
+        if !self.ui.detail_open() {
+            return false;
+        }
+        let row = self.visible_tracks.iter().position(|&index| {
+            self.source()
+                .get(index)
+                .is_some_and(|item| &item.origin == track)
+        });
+        if let Some(row) = row {
+            self.ui.reveal_song_row(row);
+            self.request_detail_thumbnails();
+            self.refresh_commands();
+        }
+        row.is_some()
+    }
+
+    unsafe fn locate_in_queue(&mut self) {
+        self.view(View::Queue);
+        if let Some(row) = self.queue.index {
+            self.ui.reveal_song_row(row);
+            self.request_detail_thumbnails();
+            self.refresh_commands();
+        }
+    }
+
+    unsafe fn resolve_track_location(&mut self) {
+        let Some(track) = self.locate_pending.take() else {
+            return;
+        };
+        if self.reveal_track(&track) {
+            self.set_status("");
+        } else if self.collection_loading {
+            self.locate_pending = Some(track);
+        } else {
+            self.locate_in_queue();
+            self.set_status("已在播放队列定位当前歌曲。");
+        }
+    }
+
+    unsafe fn play_video(&mut self, id: u64, name: String) {
+        let session = self.session.clone();
+        self.video_generation += 1;
+        let generation = self.video_generation;
+        self.set_status("正在获取 MV…");
+        self.send_work(move |tx, hwnd| {
+            complete(
+                tx,
+                hwnd,
+                Work::Video(generation, name, netease::mv_url(id, session.as_ref())),
+            )
+        });
+    }
+
     unsafe fn favorite_row(&mut self) {
         let Some(index) = self.selection() else {
             return;
         };
         let track = self.source()[index].clone();
-        let liked = self
-            .library
-            .favorites
-            .iter()
-            .any(|item| item.origin == track.origin);
-        self.change_favorite(track, !liked);
+        self.favorite_track(track);
     }
 
-    unsafe fn change_favorite(&mut self, track: Track, enabled: bool) {
-        if let (Origin::NetEase(id), Some(session)) = (&track.origin, self.session.clone()) {
-            let id = *id;
-            self.set_status("正在同步收藏…");
+    unsafe fn favorite_track(&mut self, track: Track) {
+        let liked = self.is_liked(&track.origin);
+        if let Origin::NetEase(id) = track.origin {
+            let Some(session) = self.session.clone() else {
+                self.require_login();
+                return;
+            };
+            if self.cloud_likes.is_none() {
+                self.load_cloud_likes();
+                self.set_status("正在读取网易云喜欢列表，请稍后再试。");
+                return;
+            }
+            if !self.likes_pending.insert(id) {
+                return;
+            }
+            let generation = self.avatar_generation;
             self.send_work(move |tx, hwnd| {
-                let result = netease::like(&session, id, enabled);
-                complete(tx, hwnd, Work::Liked(track, enabled, result));
+                let result = netease::like(&session, id, !liked);
+                complete(tx, hwnd, Work::Liked(generation, id, !liked, result));
             });
-        } else if matches!(track.origin, Origin::Local(_) | Origin::NetEase(_)) {
-            self.update_favorite(track, enabled);
+        } else if matches!(track.origin, Origin::Local(_)) {
+            self.update_favorite(track, !liked);
         }
     }
 
@@ -1120,13 +1360,8 @@ impl App {
         }
         self.save();
         self.refresh_detail_likes();
+        self.render_search();
         self.refresh_player();
-        self.ui.forget_cover(FAVORITES_COVER);
-        self.library_pending.remove(&FAVORITES_COVER);
-        if self.screen == View::Library {
-            self.render_sections();
-            self.request_library_covers();
-        }
         if self.screen == View::Favorites {
             self.rebuild(index)
         } else {
@@ -1143,6 +1378,7 @@ impl App {
             return;
         };
         self.finish_listen();
+        self.locate_pending = None;
         self.auto_skip = remaining;
         self.ui.audio_sign_in(false);
         self.restore_at = 0;
@@ -1269,7 +1505,10 @@ impl App {
         let Some(index) = self.selection() else {
             return;
         };
-        let track = self.source()[index].clone();
+        self.row_context(index, self.source()[index].clone());
+    }
+
+    unsafe fn row_context(&mut self, index: usize, track: Track) {
         let audio = matches!(track.origin, Origin::Local(_) | Origin::NetEase(_));
         let mut actions = Vec::new();
         if audio {
@@ -1295,7 +1534,10 @@ impl App {
                 ("收藏 / 关注", RowAction::Follow),
                 ("取消收藏 / 关注", RowAction::Unfollow),
             ]);
-            if matches!(track.origin, Origin::Playlist(_)) && self.feed == Some(Feed::MyPlaylists) {
+            if matches!(track.origin, Origin::Playlist(_))
+                && self.screen == View::Online
+                && self.feed == Some(Feed::MyPlaylists)
+            {
                 actions.push(("删除自建歌单…", RowAction::Delete));
             }
             if matches!(track.origin, Origin::Artist(_)) {
@@ -1335,7 +1577,7 @@ impl App {
                     .map(|current| current - usize::from(index < current));
                 self.rebuild(Some(index));
             }
-            RowAction::Favorite => self.favorite_row(),
+            RowAction::Favorite => self.favorite_track(track),
             RowAction::Follow | RowAction::Unfollow => self.edit_playlist(
                 netease::Edit::Follow(track.origin, matches!(action, RowAction::Follow)),
                 false,
@@ -1376,7 +1618,13 @@ impl App {
                 if let Origin::Artist(id) = track.origin {
                     let session = self.session.clone();
                     let videos = matches!(action, RowAction::ArtistVideos);
-                    self.back = Some((self.online_title.clone(), self.online.clone()));
+                    if self.screen == View::Online {
+                        self.back =
+                            Some((self.online_title.clone(), self.online.clone(), self.feed));
+                    } else {
+                        self.view(View::Online);
+                        self.back = None;
+                    }
                     self.feed = None;
                     self.playlist = None;
                     self.online_request(move || {
@@ -1510,9 +1758,10 @@ impl App {
         self.ui.account(self.auth_method, Some(&session.nickname));
         self.session = Some(session);
         self.load_avatar();
+        self.reset_cloud_likes();
         self.library_generation += 1;
         self.library_loading = false;
-        self.library_pending.clear();
+        self.gallery_retry.clear();
         self.my_playlists = None;
         let return_to = self.login_return.take();
         let retry = std::mem::take(&mut self.retry_after_login);
@@ -1539,10 +1788,11 @@ impl App {
             thread::spawn(move || netease::logout(session));
         }
         self.load_avatar();
+        self.reset_cloud_likes();
         self.library_generation += 1;
         self.library_loading = false;
         self.my_playlists = None;
-        self.library_pending.clear();
+        self.gallery_retry.clear();
         self.search_generation += 1;
         self.online.clear();
         self.feed = None;
@@ -1648,12 +1898,8 @@ impl App {
             self.player.as_ref().is_some_and(Player::playing),
             self.pending.is_some(),
             self.mode,
-            self.current().is_some_and(|track| {
-                self.library
-                    .favorites
-                    .iter()
-                    .any(|favorite| favorite.origin == track.origin)
-            }),
+            self.current()
+                .is_some_and(|track| self.is_liked(&track.origin)),
         );
         self.ui.status(&self.status);
         if let Some(controls) = &self.media_keys {
@@ -1704,10 +1950,12 @@ impl App {
             .checked_sub(1);
         if force || index != self.lyric_index {
             self.lyric_index = index;
-            self.ui.lyrics_with_translation(
+            self.ui.update_lyrics(
                 &self.source_lyrics,
                 index,
                 self.library.preferences.translation,
+                self.library.preferences.lyric_reading,
+                self.library.preferences.show_other_lyric_reading(),
                 force,
             );
         }
@@ -1716,13 +1964,13 @@ impl App {
     unsafe fn seek(&mut self, code: u32) {
         if code == TB_THUMBTRACK {
             self.scrub = true;
-            return;
-        }
-        if code == TB_THUMBPOSITION {
+            self.refresh_timeline();
             return;
         }
         self.scrub = false;
-        if let Some(player) = &mut self.player {
+        if code != SEEK_CANCEL
+            && let Some(player) = &mut self.player
+        {
             let position = player
                 .duration
                 .mul_f64(f64::from(self.ui.seek_position()) / 10_000.0);
@@ -1772,13 +2020,11 @@ impl App {
                         format!("已添加 {added} 首歌曲。")
                     });
                     if added > 0 {
-                        self.ui.forget_cover(LOCAL_COVER);
-                        self.library_pending.remove(&LOCAL_COVER);
                         self.save();
                     }
                     if self.screen == View::Library {
                         self.render_sections();
-                        self.request_library_covers();
+                        self.request_gallery_covers();
                     }
                     if self.screen == View::Local {
                         self.rebuild(None);
@@ -1792,6 +2038,9 @@ impl App {
                             .position(|item| item.origin == track.origin)
                             .unwrap_or(0);
                         self.queue.tracks = self.library.local.clone();
+                        self.queue.collection = None;
+                        self.queue.source_id = 0;
+                        self.queue.collection_epoch = None;
                         self.queue.radio = false;
                         self.start(index);
                     }
@@ -1808,20 +2057,30 @@ impl App {
                                 Origin::Playlist(id) | Origin::Album(id) | Origin::Artist(id) => id,
                                 _ => 0,
                             };
+                            let artist = matches!(origin, Origin::Artist(_));
                             self.collection = Some(origin);
-                            self.ui.set_detail(collection, art_id, &self.online);
+                            self.ui.set_detail(collection, art_id, &self.online, artist);
+                            if artist {
+                                self.request_artist_albums(art_id, generation);
+                            }
                             self.set_status("");
                             if self.screen == View::Online {
                                 let autoplay = std::mem::take(&mut self.play_on_arrival);
                                 self.rebuild(autoplay.then_some(0));
+                                if let Some(scroll) = self.saved_detail_scroll
+                                    && self.ui.restore_detail_scroll(scroll)
+                                {
+                                    self.saved_detail_scroll = None;
+                                }
                                 self.request_detail_thumbnails();
+                                self.resolve_track_location();
                                 if autoplay {
                                     self.play_selected(true);
                                 }
                             }
                             self.request_detail_cover();
                         }
-                        Err(error) => self.set_status(error),
+                        Err(error) => self.ui.fail_detail(error),
                     }
                 }
                 Work::DetailCover(epoch, cover)
@@ -1831,11 +2090,66 @@ impl App {
                         self.ui.detail_cover(cover);
                     }
                 }
-                Work::DetailThumbnails(epoch, images) if epoch == self.search_generation => {
-                    self.detail_thumbnails_pending = false;
-                    if !self.hidden {
-                        self.ui.detail_thumbnails(images);
+                Work::ArtistAlbums(epoch, cards, status) if epoch == self.search_generation => {
+                    self.ui.append_artist_albums(cards, status);
+                    if self.screen == View::Online {
+                        if let Some(scroll) = self.saved_detail_scroll
+                            && self.ui.restore_detail_scroll(scroll)
+                        {
+                            self.saved_detail_scroll = None;
+                        }
                         self.request_detail_thumbnails();
+                    }
+                }
+                Work::DetailThumbnail(epoch, key, cover) if epoch == self.search_generation => {
+                    self.detail_thumbnails_pending.remove(&key);
+                    if !self.hidden {
+                        self.ui.detail_thumbnail(key, cover);
+                        self.request_detail_thumbnails();
+                    }
+                }
+                Work::CollectionBatch(epoch, result) => {
+                    if let Ok(tracks) = result {
+                        if self.queue.collection_epoch == Some(epoch) {
+                            self.queue.tracks.extend_from_slice(&tracks);
+                        }
+                        if epoch == self.search_generation && self.collection.is_some() {
+                            let start = self.online.len();
+                            self.online.extend_from_slice(&tracks);
+                            self.ui.append_detail(&tracks);
+                            if self.screen == View::Online {
+                                self.visible_tracks.extend(start..self.online.len());
+                                self.resolve_track_location();
+                                if let Some(scroll) = self.saved_detail_scroll
+                                    && self.ui.restore_detail_scroll(scroll)
+                                {
+                                    self.saved_detail_scroll = None;
+                                }
+                                self.request_detail_thumbnails();
+                            }
+                        }
+                    } else if epoch == self.search_generation && self.screen == View::Online {
+                        self.set_status("剩余歌曲加载失败。已加载的歌曲仍可播放。");
+                    }
+                }
+                Work::CollectionComplete(epoch) if epoch == self.search_generation => {
+                    self.collection_loading = false;
+                    self.resolve_track_location();
+                }
+                Work::SearchResults(generation, kind, result)
+                    if generation == self.search.generation =>
+                {
+                    self.search.results[search::slot(kind)] = match result {
+                        Ok(tracks) => Batch::Ready(tracks.into()),
+                        Err(_) => Batch::Failed,
+                    };
+                    self.render_search();
+                }
+                Work::SearchArt(generation, images) if generation == self.search.generation => {
+                    self.search_art_pending = false;
+                    if !self.hidden {
+                        self.ui.search_art(images);
+                        self.request_search_art();
                     }
                 }
                 Work::Search(generation, result) if generation == self.search_generation => {
@@ -1968,10 +2282,43 @@ impl App {
                         Err(error) => self.set_status(error),
                     }
                 }
-                Work::Liked(track, liked, result) => match result {
-                    Ok(()) => self.update_favorite(track, liked),
-                    Err(error) => self.set_status(error),
-                },
+                Work::CloudLikes(epoch, result) if epoch == self.avatar_generation => {
+                    self.likes_loading = false;
+                    if let Ok(ids) = result {
+                        self.cloud_likes = Some(ids);
+                        self.refresh_detail_likes();
+                        self.render_search();
+                        self.refresh_player();
+                        self.refresh_commands();
+                        if self.status == "正在读取网易云喜欢列表，请稍后再试。" {
+                            self.set_status("");
+                        }
+                    }
+                }
+                Work::Liked(epoch, id, liked, result) if epoch == self.avatar_generation => {
+                    self.likes_pending.remove(&id);
+                    match result {
+                        Ok(()) => {
+                            if let Some(ids) = &mut self.cloud_likes {
+                                if liked {
+                                    ids.insert(id);
+                                } else {
+                                    ids.remove(&id);
+                                }
+                            }
+                            self.refresh_detail_likes();
+                            self.render_search();
+                            self.refresh_commands();
+                            self.refresh_player();
+                            self.set_status(if liked {
+                                "已添加到网易云喜欢。"
+                            } else {
+                                "已从网易云喜欢移除。"
+                            });
+                        }
+                        Err(error) => self.set_status(error),
+                    }
+                }
                 Work::Video(generation, name, result) if generation == self.video_generation => {
                     match result {
                         Ok(url) => {
@@ -2011,7 +2358,7 @@ impl App {
                         if self.feed == Some(Feed::Cloud) {
                             self.online_command(OnlineCommand::Feed(Feed::Cloud));
                         } else if let Some(id) = self.playlist {
-                            self.open_collection(Origin::Playlist(id), "歌单".into(), false);
+                            self.open_collection(Origin::Playlist(id), "歌单".into());
                         } else {
                             self.online_command(OnlineCommand::Feed(Feed::MyPlaylists));
                         }
@@ -2079,14 +2426,27 @@ impl App {
                     }
                 }
                 Work::HomeSection(epoch, feed, Ok(section)) if epoch == self.home_generation => {
-                    self.request_covers(&section);
                     self.sections[feed.section()] = Some(section);
                     if matches!(self.screen, View::Home | View::Explore) {
                         self.render_sections();
                     }
                 }
-                Work::Cover(epoch, id, cover) if epoch == self.home_generation && !self.hidden => {
-                    self.ui.cover(id, cover)
+                Work::GalleryCover(id, url, cover) => {
+                    let key = (id, url);
+                    self.gallery_pending.remove(&key);
+                    if !self.hidden {
+                        if let Some(cover) = cover {
+                            self.gallery_retry.remove(&key);
+                            self.ui.cover(id, key.1, cover);
+                        } else {
+                            let failure =
+                                self.gallery_retry.entry(key).or_insert((0, Instant::now()));
+                            failure.0 += 1;
+                            failure.1 =
+                                Instant::now() + Duration::from_secs(u64::from(failure.0) * 2);
+                        }
+                        self.request_gallery_covers();
+                    }
                 }
                 Work::ProfileAvatar(epoch, cover) if epoch == self.avatar_generation => {
                     self.ui.avatar(Some(cover));
@@ -2102,19 +2462,11 @@ impl App {
                             if self.screen == View::Library {
                                 self.set_status("");
                                 self.render_sections();
-                                self.request_library_covers();
+                                self.request_gallery_covers();
                             }
                         }
                         Err(error) if self.screen == View::Library => self.set_status(error),
                         Err(_) => {}
-                    }
-                }
-                Work::LibraryCover(epoch, id, cover) if epoch == self.library_generation => {
-                    self.library_pending.remove(&id);
-                    if !self.hidden
-                        && let Some(cover) = cover
-                    {
-                        self.ui.cover(id, cover);
                     }
                 }
                 _ => {}
@@ -2143,7 +2495,7 @@ impl App {
                     self.set_status("登录网易云后，账号歌单和封面会在此显示。");
                 } else if self.my_playlists.is_some() {
                     self.ui.reveal_playlists();
-                    self.request_library_covers();
+                    self.request_gallery_covers();
                 } else {
                     self.open_library();
                 }
@@ -2161,7 +2513,6 @@ impl App {
                 self.authenticate();
             }
             LIB_CLOUD | LIB_RECENT => {
-                self.view(View::Online);
                 let feed = match id {
                     LIB_CLOUD => Feed::Cloud,
                     _ => Feed::Recent,
@@ -2169,6 +2520,7 @@ impl App {
                 self.online_command(OnlineCommand::Feed(feed));
             }
             DISCOVER_RECOMMENDED | DISCOVER_CHARTS | DISCOVER_ARTISTS | DISCOVER_ALBUMS => {
+                self.gallery_retry.clear();
                 self.explore_feed = match id {
                     DISCOVER_CHARTS => HomeFeed::Charts,
                     DISCOVER_ARTISTS => HomeFeed::Artists,
@@ -2209,18 +2561,28 @@ impl App {
                 }
                 self.drain();
             }
-            FIND => self.search_global(),
+            FIND => self.submit_search(),
+            SEARCH_CLEAR => self.clear_search(),
+            id if SEARCH_TABS.contains(&id) => {
+                let tab = SEARCH_TABS
+                    .iter()
+                    .position(|&candidate| id == candidate)
+                    .unwrap();
+                self.choose_search_tab(tab.checked_sub(1).map(|index| search::KINDS[index]));
+            }
             ONLINE_MENU => {
-                if let Some(command) = self.ui.online_menu(self.search_type) {
+                if let Some(command) = self.ui.online_menu() {
                     self.online_command(command);
                 }
                 self.drain();
             }
             BACK => {
-                if let Some((title, tracks)) = self.back.take() {
+                if let Some((title, tracks, feed)) = self.back.take() {
                     self.search_generation += 1;
                     self.clear_collection();
                     self.playlist = None;
+                    self.feed = feed;
+                    self.ui.cloud_tools(feed == Some(Feed::Cloud));
                     self.online_title = title;
                     self.online = tracks;
                     self.set_status("");
@@ -2236,6 +2598,11 @@ impl App {
                 let paths = self.ui.pick_folder().into_iter().collect();
                 self.add(paths, false);
                 self.drain();
+            }
+            DETAIL_ALBUMS => {
+                self.saved_detail_scroll = None;
+                self.ui.reveal_artist_albums();
+                self.request_detail_thumbnails();
             }
             DETAIL_PLAY => {
                 self.ui.select_index(0);
@@ -2270,10 +2637,13 @@ impl App {
                     }
                 } else {
                     self.request_detail_thumbnails();
+                    self.request_search_art();
+                    self.request_gallery_covers();
                 }
             }
             LYRICS_ADD => self.add_now_to_playlist(),
-            LYRICS_EXPAND => self.ui.toggle_lyrics_maximized(),
+            LYRICS_EXPAND => self.ui.toggle_lyrics_fullscreen(),
+            LOCATE_TRACK => self.locate_track(),
             TRAY_RESTORE => self.restore(),
             TRAY_QUIT => self.quit(),
             QR => self.auth_method(LoginMethod::Qr),
@@ -2293,6 +2663,13 @@ impl App {
             Setting::Accent(accent) => preferences.accent = accent,
             Setting::Quality(quality) => preferences.quality = quality,
             Setting::Translation => preferences.translation = !preferences.translation,
+            Setting::Reading(reading) => {
+                preferences.other_lyric_reading = Some(preferences.show_other_lyric_reading());
+                preferences.lyric_reading = reading;
+            }
+            Setting::OtherReading => {
+                preferences.other_lyric_reading = Some(!preferences.show_other_lyric_reading());
+            }
             Setting::Global => preferences.global_shortcuts = !preferences.global_shortcuts,
             Setting::ResetShortcuts => {
                 let current = music::Preferences::default();
@@ -2462,12 +2839,7 @@ impl App {
             }
             5 => {
                 if let Some(track) = self.current().cloned() {
-                    let liked = self
-                        .library
-                        .favorites
-                        .iter()
-                        .any(|item| item.origin == track.origin);
-                    self.change_favorite(track, !liked);
+                    self.favorite_track(track);
                 }
             }
             6 if self.hidden => self.restore(),
@@ -2485,6 +2857,7 @@ impl App {
         self.hidden = true;
         KillTimer(self.ui.window, QR_TIMER);
         KillTimer(self.ui.window, LYRICS_FOLLOW_TIMER);
+        KillTimer(self.ui.window, GALLERY_RETRY_TIMER);
         self.ui.release_covers();
         if self.tray {
             ShowWindow(self.ui.window, SW_HIDE);
@@ -2515,20 +2888,16 @@ impl App {
         SetForegroundWindow(self.ui.window);
         self.refresh_player();
         self.update_lyrics(true);
+        self.request_search_art();
         if self.qr_key.is_some() {
             SetTimer(self.ui.window, QR_TIMER, 2300, None);
         }
         if self.screen == View::Online && self.collection.is_some() {
             self.request_detail_cover();
-            self.request_detail_thumbnails();
         }
-        if self.screen == View::Library {
-            self.request_library_covers();
-        } else if self.screen.gallery() {
-            for section in self.sections.iter().flatten() {
-                self.request_covers(section);
-            }
-        }
+        self.request_detail_thumbnails();
+        self.gallery_retry.clear();
+        self.request_gallery_covers();
         if let Some(track) = self
             .current()
             .cloned()
@@ -2657,7 +3026,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             if info.idFrom == LIST as usize && info.code == NM_CUSTOMDRAW {
                 return list_paint(lp);
             }
-            if matches!(info.idFrom as i32, SEEK | VOLUME) && info.code == NM_CUSTOMDRAW {
+            if info.idFrom == VOLUME as usize && info.code == NM_CUSTOMDRAW {
                 return slider_paint(lp);
             }
         }
@@ -2713,8 +3082,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     app.refresh_player();
                 }
                 app.ui.layout();
+                app.request_gallery_covers();
                 app.request_detail_thumbnails();
+                app.request_search_art();
             }
+            WM_EXITSIZEMOVE => app.ui.repaint_layout(true),
             WM_DPICHANGED => {
                 let rect = &*(lp as *const RECT);
                 SetWindowPos(
@@ -2724,9 +3096,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     rect.top,
                     rect.right - rect.left,
                     rect.bottom - rect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
                 );
+                if app.ui.lyrics_fullscreen() {
+                    app.ui.fit_fullscreen();
+                }
                 app.ui.scale();
+                app.ui.layout();
+                app.request_gallery_covers();
+                app.request_detail_thumbnails();
+            }
+            WM_DISPLAYCHANGE if app.ui.lyrics_fullscreen() => {
+                app.ui.fit_fullscreen();
                 app.ui.layout();
             }
             WM_DROPFILES => {
@@ -2736,19 +3117,61 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_MOUSEWHEEL if app.ui.lyrics_open() => {
                 app.ui.scroll_lyrics((wp >> 16) as u16 as i16 as i32);
             }
+            WM_MOUSEWHEEL if app.screen == View::Search => {
+                app.ui.search_scroll((wp >> 16) as u16 as i16 as i32);
+                app.request_search_art();
+            }
             WM_MOUSEWHEEL if app.ui.detail_open() => {
+                app.saved_detail_scroll = None;
                 app.ui.scroll_detail((wp >> 16) as u16 as i16 as i32);
                 app.request_detail_thumbnails();
             }
             WM_MOUSEWHEEL if app.screen.gallery() => {
                 app.ui.scroll((wp >> 16) as u16 as i16 as i32);
-                app.request_library_covers();
+                app.request_gallery_covers();
             }
             WM_MOUSEMOVE if app.ui.detail_open() || app.ui.lyrics_open() => app.ui.hover_page(lp),
             WM_MOUSELEAVE if app.ui.detail_open() || app.ui.lyrics_open() => app.ui.leave_page(),
             WM_LBUTTONUP if app.ui.lyrics_open() => {
                 if let Some(ms) = app.ui.lyric_hit(lp) {
                     app.seek_lyric(ms);
+                }
+            }
+            WM_MOUSEMOVE if app.screen == View::Search && !app.ui.lyrics_open() => {
+                app.ui.search_hover(lp)
+            }
+            WM_MOUSELEAVE if app.screen == View::Search && !app.ui.lyrics_open() => {
+                app.ui.search_unhover()
+            }
+            WM_LBUTTONUP if app.screen == View::Search => {
+                if let Some((origin, name)) = app.ui.search_link(lp) {
+                    app.open_track_link(origin, name);
+                } else if let Some(hit) = app.ui.search_hit(lp) {
+                    SetFocus(hwnd);
+                    app.open_search_hit(hit);
+                } else if app.ui.footer_cover_hit(lp) {
+                    app.command(LYRICS);
+                }
+            }
+            WM_RBUTTONUP if app.screen == View::Search && !app.ui.lyrics_open() => {
+                if let Some(hit) = app.ui.search_hit(lp) {
+                    app.search_context(hit);
+                    app.drain();
+                }
+            }
+            WM_KEYDOWN
+                if app.screen == View::Search
+                    && !app.ui.lyrics_open()
+                    && matches!(wp as u16, VK_UP | VK_DOWN | VK_RETURN) =>
+            {
+                if wp as u16 == VK_RETURN {
+                    if let Some(hit) = app.ui.focused_search_hit() {
+                        app.open_search_hit(hit);
+                    }
+                } else {
+                    app.ui
+                        .move_search_focus(if wp as u16 == VK_UP { -1 } else { 1 });
+                    app.request_search_art();
                 }
             }
             WM_KEYDOWN
@@ -2759,13 +3182,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 } else {
                     app.ui
                         .move_detail_selection(if wp as u16 == VK_UP { -1 } else { 1 });
+                    app.refresh_commands();
                     app.request_detail_thumbnails();
                 }
             }
             WM_LBUTTONUP if app.ui.detail_open() => {
-                if let Some(hit) = app.ui.detail_hit(lp) {
+                if let Some((origin, name)) = app.ui.detail_link(lp) {
+                    app.open_track_link(origin, name);
+                } else if let Some(hit) = app.ui.detail_hit(lp) {
                     SetFocus(hwnd);
                     app.ui.select_index(hit.row);
+                    app.refresh_commands();
                     if hit.favorite {
                         app.favorite_row();
                     } else if hit.cover {
@@ -2803,6 +3230,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_TIMER if wp == TIMER => app.tick(),
             WM_TIMER if wp == LYRICS_FOLLOW_TIMER => app.ui.follow_lyrics(),
             WM_TIMER if wp == QR_TIMER => app.check_qr(),
+            WM_TIMER if wp == GALLERY_RETRY_TIMER => app.request_gallery_covers(),
             WM_HOTKEY if (HOTKEY_BASE..HOTKEY_BASE + 7).contains(&(wp as i32)) => {
                 app.keyboard_action(wp - HOTKEY_BASE as usize)
             }
@@ -2884,7 +3312,7 @@ pub fn run() {
         let class = windows_sys::w!("Qingyin.MainWindow");
         let icon = LoadIconW(instance, 101usize as *const u16);
         let definition = WNDCLASSW {
-            style: CS_DBLCLKS,
+            style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hIcon: icon,
@@ -2913,13 +3341,6 @@ pub fn run() {
         if hwnd.is_null() {
             return;
         }
-        let dark: i32 = 1;
-        DwmSetWindowAttribute(
-            hwnd,
-            20,
-            &dark as *const _ as *const _,
-            size_of::<i32>() as u32,
-        );
         DragAcceptFiles(hwnd, 1);
         let mut app = App::new(hwnd);
         let paths = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -2929,18 +3350,32 @@ pub fn run() {
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
+        native::keyboard_focus(hwnd, false);
         let mut message: MSG = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) && local_shortcut(&message) {
                 continue;
             }
-            if message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as usize {
+            match message.message {
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN => native::keyboard_focus(hwnd, false),
+                WM_KEYDOWN if message.wParam == VK_TAB as usize => {
+                    native::keyboard_focus(hwnd, true)
+                }
+                _ => {}
+            }
+            if message.message == WM_KEYDOWN && matches!(message.wParam as u16, VK_ESCAPE | VK_F11)
+            {
+                let fullscreen = message.wParam as u16 == VK_F11;
                 if APP.with(|cell| {
                     cell.borrow_mut().as_mut().is_some_and(|app| {
                         if !app.ui.lyrics_open() {
                             return false;
                         }
-                        app.command(LYRICS);
+                        if fullscreen || app.ui.lyrics_fullscreen() {
+                            app.command(LYRICS_EXPAND);
+                        } else {
+                            app.command(LYRICS);
+                        }
                         true
                     })
                 }) {
@@ -2948,7 +3383,7 @@ pub fn run() {
                 }
             }
             if message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize {
-                let command = if message.hwnd == query {
+                let command = if message.hwnd == query && !query_composing() {
                     FIND
                 } else if message.hwnd == list {
                     PLAY_ROW
@@ -3033,12 +3468,16 @@ mod tests {
             album: String::new(),
             milliseconds: 0,
             art: None,
+            artists: Vec::new(),
+            album_id: None,
         };
         let queue = Queue {
             tracks: vec![track.clone(), track],
             index: Some(1),
             radio: false,
             source_id: 0,
+            collection: None,
+            collection_epoch: None,
         };
         assert_eq!(queue.step(true, true, Mode::Sequential), None);
         assert_eq!(queue.step(true, true, Mode::Loop), Some(0));

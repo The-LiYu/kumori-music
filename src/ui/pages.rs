@@ -4,14 +4,35 @@ use std::ops::Range;
 
 const TOP: i32 = 66;
 const ROW: i32 = 64;
+const ALBUM_COLUMNS: usize = 5;
+const ALBUM_GAP: i32 = 24;
+const SONG_ART_SIZE: u32 = 80;
+const ALBUM_ART_SIZE: u32 = 256;
+
+enum DetailPhase {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+struct ArtistAlbums {
+    cards: Vec<covers::Tile>,
+    status: ArtistAlbumState,
+    covers: HashMap<String, Option<Cover>>,
+    hover: Option<usize>,
+}
 
 pub(super) struct Detail {
+    phase: DetailPhase,
+    compact: Option<View>,
     info: music::Collection,
     art_id: u64,
     tracks: Vec<Track>,
     cover: Option<Cover>,
-    thumbnails: HashMap<u64, Option<Cover>>,
-    liked: HashSet<u64>,
+    thumbnails: HashMap<String, Option<Cover>>,
+    albums: Option<ArtistAlbums>,
+    liked: HashSet<Origin>,
+    empty: String,
     selected: Option<usize>,
     scroll: i32,
     hover: Option<usize>,
@@ -23,26 +44,109 @@ pub struct DetailHit {
     pub cover: bool,
 }
 
+#[derive(Clone, Copy)]
+struct AlbumGrid {
+    heading: i32,
+    cards_y: i32,
+    width: i32,
+    stride: i32,
+    count: usize,
+}
+
+impl AlbumGrid {
+    fn new(g: Geometry, heading: i32, count: usize) -> Self {
+        let width = ((g.right - g.main - ALBUM_GAP * (ALBUM_COLUMNS as i32 - 1))
+            / ALBUM_COLUMNS as i32)
+            .max(30);
+        Self {
+            heading,
+            cards_y: heading + 49,
+            width,
+            stride: width + 67,
+            count,
+        }
+    }
+
+    fn bottom(self) -> i32 {
+        if self.count == 0 {
+            self.cards_y + 38
+        } else {
+            self.cards_y + self.count.div_ceil(ALBUM_COLUMNS) as i32 * self.stride
+        }
+    }
+
+    fn visible(self, g: Geometry, preload: i32) -> Range<usize> {
+        let start = ((TOP - self.cards_y).div_euclid(self.stride) - preload).max(0);
+        let end = ((g.footer - 25 - self.cards_y).div_euclid(self.stride) + 1 + preload).max(0);
+        (start as usize * ALBUM_COLUMNS).min(self.count)
+            ..(end as usize * ALBUM_COLUMNS).min(self.count)
+    }
+
+    fn position(self, g: Geometry, index: usize) -> (i32, i32) {
+        (
+            g.main + (index % ALBUM_COLUMNS) as i32 * (self.width + ALBUM_GAP),
+            self.cards_y + (index / ALBUM_COLUMNS) as i32 * self.stride,
+        )
+    }
+
+    fn hit(self, g: Geometry, (x, y): (i32, i32)) -> Option<usize> {
+        let rel_x = x - g.main;
+        let rel_y = y - self.cards_y;
+        if x < g.main || x >= g.right || y < TOP || y >= g.footer - 25 || rel_y < 0 {
+            return None;
+        }
+        let column = rel_x / (self.width + ALBUM_GAP);
+        if column >= ALBUM_COLUMNS as i32
+            || rel_x % (self.width + ALBUM_GAP) >= self.width
+            || rel_y % self.stride >= self.width + 48
+        {
+            return None;
+        }
+        let index = rel_y as usize / self.stride as usize * ALBUM_COLUMNS + column as usize;
+        (index < self.count).then_some(index)
+    }
+}
+
 struct DetailLayout {
     cover: i32,
+    top: i32,
     info_x: i32,
     actions_y: i32,
     intro: i32,
     rows: i32,
+    albums: Option<AlbumGrid>,
     limit: i32,
 }
 
 impl DetailLayout {
-    fn new(g: Geometry, detail: &Detail) -> Self {
+    fn new(g: Geometry, detail: &Detail, library: bool) -> Self {
         let cover = ((g.right - g.main) * 3 / 10).clamp(155, 288);
         let intro = TOP + 9 - detail.scroll;
-        let rows = intro + cover + 62;
-        let limit =
-            (rows + detail.scroll + detail.tracks.len() as i32 * ROW + 18 - (g.footer - 25)).max(0);
+        let top = if detail.compact.is_some() {
+            if library { 183 } else { 145 }
+        } else {
+            TOP
+        };
+        let rows = if detail.compact.is_some() {
+            top - detail.scroll
+        } else {
+            intro + cover + 62
+        };
+        let songs_end = rows + detail.tracks.len() as i32 * ROW;
+        let albums = detail.albums.as_ref().map(|section| {
+            let heading = songs_end + if detail.tracks.is_empty() { 76 } else { 36 };
+            AlbumGrid::new(g, heading, section.cards.len())
+        });
+        let end = albums.map_or(songs_end, AlbumGrid::bottom);
+        // Keep the albums heading reachable even before the first page arrives.
+        let album_start = albums.map_or(0, |grid| grid.heading + detail.scroll - TOP);
+        let limit = (end + detail.scroll + 18 - (g.footer - 25)).max(album_start);
         Self {
             cover,
+            top,
             intro,
             rows,
+            albums,
             limit,
             info_x: g.main + cover + 55,
             actions_y: intro + cover - 70,
@@ -50,14 +154,47 @@ impl DetailLayout {
     }
 
     fn visible(&self, g: Geometry, count: usize, extra: usize) -> Range<usize> {
-        let start = ((TOP - self.rows) / ROW).max(0) as usize;
+        let start = ((self.top - self.rows) / ROW).max(0) as usize;
         let end = ((g.footer - 25 - self.rows).div_euclid(ROW) + 1).max(0) as usize;
         start.saturating_sub(extra).min(count)..(end + extra).min(count)
     }
 }
 
+pub(super) fn library_navigation(state: &Visual) -> bool {
+    matches!(state.view, View::Library | View::Local | View::Favorites)
+        || (state.view == View::Online && state.library_feed.is_some())
+}
+
+fn active_detail(state: &Visual) -> Option<&Detail> {
+    state
+        .detail
+        .as_ref()
+        .filter(|_| state.view == View::Online)
+        .or_else(|| {
+            state
+                .song_list
+                .as_ref()
+                .filter(|detail| detail.compact == Some(state.view))
+        })
+}
+
+fn active_detail_mut(state: &mut Visual) -> Option<&mut Detail> {
+    if state.view == View::Online && state.detail.is_some() {
+        state.detail.as_mut()
+    } else {
+        state
+            .song_list
+            .as_mut()
+            .filter(|detail| detail.compact == Some(state.view))
+    }
+}
+
 pub(super) fn detail_visible(state: &Visual) -> bool {
-    state.view == View::Online && state.detail.is_some() && !state.layout.lyrics
+    !state.layout.lyrics && active_detail(state).is_some()
+}
+
+pub(super) fn compact_visible(state: &Visual) -> bool {
+    !state.layout.lyrics && active_detail(state).is_some_and(|detail| detail.compact.is_some())
 }
 
 fn mouse(state: &Visual, lp: LPARAM) -> (i32, i32) {
@@ -78,21 +215,126 @@ fn page_rect(state: &Visual, x: i32, y: i32, w: i32, h: i32) -> RECT {
 }
 
 impl Native {
-    pub unsafe fn set_detail(&self, info: music::Collection, art_id: u64, tracks: &[Track]) {
+    pub unsafe fn begin_detail(&self, title: &str, art_id: u64) {
+        let info = music::Collection::from_payload(&serde_json::Value::Null, title, Vec::new());
+        self.show_detail(info, art_id, &[], DetailPhase::Loading, false);
+    }
+
+    pub unsafe fn fail_detail(&self, message: String) {
+        VISUAL.with_borrow_mut(|state| {
+            if let Some(detail) = &mut state.detail {
+                detail.phase = DetailPhase::Failed(message);
+            }
+        });
+        if self.detail_open() {
+            self.invalidate_detail();
+        }
+    }
+
+    pub unsafe fn set_detail(
+        &self,
+        info: music::Collection,
+        art_id: u64,
+        tracks: &[Track],
+        artist: bool,
+    ) {
+        self.show_detail(info, art_id, tracks, DetailPhase::Ready, artist);
+    }
+
+    unsafe fn show_detail(
+        &self,
+        info: music::Collection,
+        art_id: u64,
+        tracks: &[Track],
+        phase: DetailPhase,
+        artist: bool,
+    ) {
         VISUAL.with_borrow_mut(|state| {
             state.detail = Some(Detail {
+                phase,
+                compact: None,
                 info,
                 art_id,
                 tracks: tracks.to_vec(),
                 cover: None,
                 thumbnails: HashMap::new(),
+                albums: artist.then(|| ArtistAlbums {
+                    cards: Vec::new(),
+                    status: ArtistAlbumState::Loading,
+                    covers: HashMap::new(),
+                    hover: None,
+                }),
                 liked: HashSet::new(),
+                empty: "歌单中暂无歌曲".to_owned(),
                 selected: None,
                 scroll: 0,
                 hover: None,
             });
         });
-        self.layout();
+        if self.detail_open() {
+            self.layout();
+        }
+    }
+
+    pub unsafe fn song_list<'a>(
+        &self,
+        view: View,
+        title: &str,
+        empty: &str,
+        selected: Option<usize>,
+        feed: Option<Feed>,
+        tracks: impl Iterator<Item = &'a Track> + Clone,
+    ) {
+        VISUAL.with_borrow_mut(|state| {
+            state.library_feed = feed.filter(|feed| matches!(feed, Feed::Cloud | Feed::Recent));
+            let compact = matches!(view, View::Local | View::Favorites | View::Queue)
+                || (view == View::Online
+                    && state.detail.is_none()
+                    && (matches!(
+                        feed,
+                        Some(Feed::Cloud | Feed::Recent | Feed::Daily | Feed::Radio)
+                    ) || (tracks.clone().next().is_some()
+                        && tracks.clone().all(|track| {
+                            matches!(track.origin, Origin::Local(_) | Origin::NetEase(_))
+                        }))));
+            if !compact {
+                state.song_list = None;
+                return;
+            }
+            let detail = if let Some(detail) = state
+                .song_list
+                .as_mut()
+                .filter(|detail| detail.compact == Some(view) && detail.info.title == title)
+            {
+                detail
+            } else {
+                state.song_list.insert(Detail {
+                    phase: DetailPhase::Ready,
+                    compact: Some(view),
+                    info: music::Collection::from_payload(
+                        &serde_json::Value::Null,
+                        title,
+                        Vec::new(),
+                    ),
+                    art_id: 0,
+                    tracks: Vec::new(),
+                    cover: None,
+                    thumbnails: HashMap::new(),
+                    albums: None,
+                    liked: HashSet::new(),
+                    empty: empty.to_owned(),
+                    selected: None,
+                    scroll: 0,
+                    hover: None,
+                })
+            };
+            detail.tracks.clear();
+            detail.tracks.extend(tracks.cloned());
+            detail.empty.clear();
+            detail.empty.push_str(empty);
+            detail.selected = selected;
+            detail.hover = None;
+        });
     }
 
     pub unsafe fn close_detail(&self) {
@@ -111,19 +353,30 @@ impl Native {
                 return None;
             }
             let g = state.layout;
-            let detail = state.detail.as_mut()?;
-            detail.scroll = detail.scroll.min(DetailLayout::new(g, detail).limit);
-            let page = DetailLayout::new(g, detail);
+            let library = library_navigation(state);
+            let dpi = state.dpi;
+            let detail = active_detail_mut(state)?;
+            let page = DetailLayout::new(g, detail, library);
+            detail.scroll = detail.scroll.min(page.limit);
+            if detail.compact.is_some() || !matches!(detail.phase, DetailPhase::Ready) {
+                return None;
+            }
+            let page = DetailLayout::new(g, detail, library);
             (page.actions_y >= TOP && page.actions_y + 40 <= g.footer - 25).then_some((
                 page.info_x,
                 page.actions_y,
-                state.dpi,
+                dpi,
                 !detail.tracks.is_empty(),
+                detail.albums.is_some(),
             ))
         });
-        for (id, offset, width) in [(DETAIL_PLAY, 0, 92), (DETAIL_MENU, 108, 40)] {
+        for (id, offset, width) in [
+            (DETAIL_PLAY, 0, 92),
+            (DETAIL_MENU, 108, 40),
+            (DETAIL_ALBUMS, 163, 87),
+        ] {
             let button = self.button(id);
-            if let Some((x, y, dpi, can_play)) = pos {
+            if let Some((x, y, dpi, can_play, _)) = pos.filter(|p| id != DETAIL_ALBUMS || p.4) {
                 let px = |n| n * dpi / 96;
                 SetWindowPos(
                     button,
@@ -132,7 +385,7 @@ impl Native {
                     px(y),
                     px(width),
                     px(40),
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_SHOWWINDOW,
                 );
                 EnableWindow(button, i32::from(id != DETAIL_PLAY || can_play));
             } else {
@@ -148,10 +401,14 @@ impl Native {
     unsafe fn offset_detail(&self, delta: i32) {
         VISUAL.with_borrow_mut(|state| {
             let g = state.layout;
-            if let Some(detail) = state.detail.as_mut() {
+            let library = library_navigation(state);
+            if let Some(detail) = active_detail_mut(state) {
                 detail.scroll =
-                    (detail.scroll + delta).clamp(0, DetailLayout::new(g, detail).limit);
+                    (detail.scroll + delta).clamp(0, DetailLayout::new(g, detail, library).limit);
                 detail.hover = None;
+                if let Some(albums) = &mut detail.albums {
+                    albums.hover = None;
+                }
             }
         });
         self.layout_detail();
@@ -183,75 +440,161 @@ impl Native {
     }
 
     pub(super) fn release_detail(state: &mut Visual) {
-        if let Some(detail) = state.detail.as_mut() {
+        for detail in state.detail.iter_mut().chain(state.song_list.iter_mut()) {
             detail.cover = None;
             detail.thumbnails = HashMap::new();
+            if let Some(albums) = &mut detail.albums {
+                albums.covers = HashMap::new();
+                albums.hover = None;
+            }
         }
     }
 
-    pub fn detail_image_jobs(&self) -> Vec<(u64, String)> {
+    pub fn detail_image_jobs(&self) -> Vec<(String, u32)> {
         VISUAL.with_borrow(|state| {
-            let Some(detail) = state.detail.as_ref().filter(|_| detail_visible(state)) else {
+            let Some(detail) = active_detail(state).filter(|_| detail_visible(state)) else {
                 return Vec::new();
             };
             let g = state.layout;
+            let page = DetailLayout::new(g, detail, library_navigation(state));
+            let mut jobs = Vec::new();
             let mut seen = HashSet::new();
-            DetailLayout::new(g, detail)
-                .visible(g, detail.tracks.len(), 4)
-                .filter_map(|index| match &detail.tracks[index] {
-                    Track {
-                        origin: Origin::NetEase(id),
-                        art: Some(url),
-                        ..
-                    } if !detail.thumbnails.contains_key(id) && seen.insert(*id) => {
-                        Some((*id, url.clone()))
+            for preload in [0, 1] {
+                for index in page.visible(g, detail.tracks.len(), preload * 3) {
+                    if let Some(url) = &detail.tracks[index].art
+                        && !detail.thumbnails.contains_key(url)
+                        && seen.insert((url.as_str(), SONG_ART_SIZE))
+                    {
+                        jobs.push((url.clone(), SONG_ART_SIZE));
                     }
-                    _ => None,
-                })
-                .take(12)
-                .collect()
+                }
+                if let Some((grid, albums)) = page.albums.zip(detail.albums.as_ref()) {
+                    for index in grid.visible(g, preload as i32) {
+                        if let Some(url) = &albums.cards[index].art
+                            && !albums.covers.contains_key(url)
+                            && seen.insert((url.as_str(), ALBUM_ART_SIZE))
+                        {
+                            jobs.push((url.clone(), ALBUM_ART_SIZE));
+                        }
+                    }
+                }
+            }
+            jobs
         })
     }
 
-    pub unsafe fn detail_thumbnails(&self, images: Vec<(u64, Option<Cover>)>) {
+    pub unsafe fn detail_thumbnail(&self, (url, size): (String, u32), cover: Option<Cover>) {
         VISUAL.with_borrow_mut(|state| {
             let g = state.layout;
-            let Some(detail) = state.detail.as_mut() else {
+            let library = library_navigation(state);
+            let Some(detail) = active_detail_mut(state) else {
                 return;
             };
-            let retained = DetailLayout::new(g, detail)
-                .visible(g, detail.tracks.len(), 20)
-                .filter_map(|row| match detail.tracks[row].origin {
-                    Origin::NetEase(id) => Some(id),
-                    _ => None,
-                })
-                .collect::<HashSet<_>>();
-            detail.thumbnails.retain(|id, _| retained.contains(id));
-            detail
-                .thumbnails
-                .extend(images.into_iter().filter(|(id, _)| retained.contains(id)));
+            let page = DetailLayout::new(g, detail, library);
+            if size == ALBUM_ART_SIZE {
+                if let Some((grid, albums)) = page.albums.zip(detail.albums.as_mut()) {
+                    albums.covers.insert(url, cover);
+                    if albums.covers.len() > 42 {
+                        let retained = grid
+                            .visible(g, 2)
+                            .filter_map(|index| albums.cards[index].art.as_deref())
+                            .collect::<HashSet<_>>();
+                        albums
+                            .covers
+                            .retain(|url, _| retained.contains(url.as_str()));
+                    }
+                }
+                return;
+            }
+            detail.thumbnails.insert(url, cover);
+            if detail.thumbnails.len() > 84 {
+                let retained = page
+                    .visible(g, detail.tracks.len(), 7)
+                    .filter_map(|row| detail.tracks[row].art.as_deref())
+                    .collect::<HashSet<_>>();
+                detail
+                    .thumbnails
+                    .retain(|url, _| retained.contains(url.as_str()));
+            }
         });
         if self.detail_open() {
             self.invalidate_detail();
         }
     }
 
-    pub unsafe fn detail_likes(&self, favorites: &[Track]) {
+    pub unsafe fn append_artist_albums(&self, cards: Vec<covers::Tile>, status: ArtistAlbumState) {
+        VISUAL.with_borrow_mut(|state| {
+            if let Some(albums) = state
+                .detail
+                .as_mut()
+                .and_then(|detail| detail.albums.as_mut())
+            {
+                albums.cards.extend(cards);
+                albums.status = status;
+            }
+        });
+        if self.detail_open() {
+            self.invalidate_detail();
+        }
+    }
+
+    pub unsafe fn reveal_artist_albums(&self) {
+        let offset = VISUAL.with_borrow(|state| {
+            let detail = state.detail.as_ref()?;
+            Some(
+                DetailLayout::new(state.layout, detail, false)
+                    .albums?
+                    .heading
+                    - TOP,
+            )
+        });
+        if let Some(offset) = offset {
+            self.offset_detail(offset);
+        }
+    }
+
+    pub unsafe fn append_detail(&self, tracks: &[Track]) {
+        if tracks.is_empty() {
+            return;
+        }
+        let count = VISUAL.with_borrow_mut(|state| {
+            let detail = state.detail.as_mut()?;
+            detail.tracks.extend_from_slice(tracks);
+            if state.view != View::Online {
+                return None;
+            }
+            state.count = detail.tracks.len();
+            Some(state.count)
+        });
+        if let Some(count) = count {
+            ROWS.with_borrow_mut(|rows| rows.extend(tracks.iter().map(Row::new)));
+            SendMessageW(self.list, LVM_SETITEMCOUNT, count, 0);
+            self.layout_detail();
+            self.invalidate_detail();
+        }
+    }
+
+    pub fn detail_scroll(&self) -> i32 {
+        VISUAL.with_borrow(|state| state.detail.as_ref().map_or(0, |detail| detail.scroll))
+    }
+
+    pub unsafe fn restore_detail_scroll(&self, scroll: i32) -> bool {
+        let current = self.detail_scroll();
+        if current != scroll {
+            self.offset_detail(scroll - current);
+        }
+        self.detail_scroll() == scroll
+    }
+
+    pub unsafe fn detail_likes(&self, favorites: HashSet<Origin>) {
         let changed = VISUAL.with_borrow_mut(|state| {
-            let Some(detail) = &mut state.detail else {
+            let Some(detail) = active_detail_mut(state) else {
                 return false;
             };
-            let liked = favorites
-                .iter()
-                .filter_map(|track| match track.origin {
-                    Origin::NetEase(id) => Some(id),
-                    _ => None,
-                })
-                .collect();
-            if liked == detail.liked {
+            if favorites == detail.liked {
                 return false;
             }
-            detail.liked = liked;
+            detail.liked = favorites;
             true
         });
         if changed && self.detail_open() {
@@ -260,16 +603,40 @@ impl Native {
     }
 
     pub(super) fn detail_selected(state: &Visual) -> Option<usize> {
-        state.detail.as_ref().and_then(|d| d.selected)
+        active_detail(state).and_then(|d| d.selected)
     }
 
     pub fn detail_hit(&self, lp: LPARAM) -> Option<DetailHit> {
         VISUAL.with_borrow(|state| detail_hit(state, mouse(state, lp)))
     }
 
+    pub unsafe fn detail_link(&self, lp: LPARAM) -> Option<(Origin, String)> {
+        VISUAL.with_borrow(|state| {
+            let point = mouse(state, lp);
+            let detail = active_detail(state)?;
+            if let Some(index) = album_hit(state, point) {
+                let card = &detail.albums.as_ref()?.cards[index];
+                return Some((Origin::Album(card.id), card.title.clone()));
+            }
+            let hit = detail_hit(state, point)?;
+            let g = state.layout;
+            let y =
+                DetailLayout::new(g, detail, library_navigation(state)).rows + hit.row as i32 * ROW;
+            let (artist, album) = detail_links(state, y);
+            track_metadata_link(
+                self.window,
+                point,
+                &detail.tracks[hit.row],
+                artist,
+                album,
+                state,
+            )
+        })
+    }
+
     pub unsafe fn select_index(&self, row: usize) {
         let changed = VISUAL.with_borrow_mut(|state| {
-            if let Some(detail) = state.detail.as_mut().filter(|d| row < d.tracks.len()) {
+            if let Some(detail) = active_detail_mut(state).filter(|d| row < d.tracks.len()) {
                 return detail.selected.replace(row) != Some(row);
             }
             false
@@ -280,19 +647,43 @@ impl Native {
     }
 
     pub unsafe fn move_detail_selection(&self, delta: isize) {
-        let position = VISUAL.with_borrow(|state| {
-            let detail = state.detail.as_ref()?;
-            let g = state.layout;
+        let row = VISUAL.with_borrow(|state| {
+            let detail = active_detail(state)?;
             let end = detail.tracks.len().checked_sub(1)?;
-            let row = detail
-                .selected
-                .map_or(0, |row| row.saturating_add_signed(delta))
-                .min(end);
-            let top = DetailLayout::new(g, detail).rows + row as i32 * ROW;
-            let movement = if top < TOP {
-                top - TOP
+            Some(
+                detail
+                    .selected
+                    .map_or(0, |row| row.saturating_add_signed(delta))
+                    .min(end),
+            )
+        });
+        if let Some(row) = row {
+            self.scroll_song_row(row, false);
+        }
+    }
+
+    pub unsafe fn reveal_song_row(&self, row: usize) {
+        self.scroll_song_row(row, true);
+    }
+
+    unsafe fn scroll_song_row(&self, row: usize, center: bool) {
+        let position = VISUAL.with_borrow(|state| {
+            let detail = active_detail(state)?;
+            if row >= detail.tracks.len() {
+                return None;
+            }
+            let g = state.layout;
+            let page = DetailLayout::new(g, detail, library_navigation(state));
+            let top = page.rows + row as i32 * ROW;
+            let bottom = g.footer - 25;
+            let movement = if top >= page.top && top + ROW <= bottom {
+                0
+            } else if center {
+                top - (page.top + (bottom - page.top - ROW).max(0) / 2)
+            } else if top < page.top {
+                top - page.top
             } else {
-                (top + ROW - (g.footer - 25)).max(0)
+                top + ROW - bottom
             };
             Some((row, movement))
         });
@@ -341,16 +732,100 @@ impl Native {
         true
     }
 
-    pub unsafe fn toggle_lyrics_maximized(&self) {
-        ShowWindow(
-            self.window,
-            if IsZoomed(self.window) != 0 {
-                SW_RESTORE
-            } else {
-                SW_MAXIMIZE
-            },
+    pub fn lyrics_fullscreen(&self) -> bool {
+        self.fullscreen.is_some()
+    }
+
+    pub unsafe fn toggle_lyrics_fullscreen(&mut self) {
+        let hwnd = self.window;
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if let Some((frame, placement)) = self.fullscreen.take() {
+            SetWindowLongW(
+                hwnd,
+                GWL_STYLE,
+                ((style & !WS_OVERLAPPEDWINDOW) | frame) as i32,
+            );
+            SetWindowPlacement(hwnd, &placement);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        } else if self.lyrics_open() {
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..zeroed()
+            };
+            let mut placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..zeroed()
+            };
+            if GetMonitorInfoW(
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            ) == 0
+                || GetWindowPlacement(hwnd, &mut placement) == 0
+            {
+                return;
+            }
+            self.fullscreen = Some((style & WS_OVERLAPPEDWINDOW, placement));
+            if IsZoomed(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetWindowLongW(
+                hwnd,
+                GWL_STYLE,
+                (style & !(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) as i32,
+            );
+            let rect = monitor.rcMonitor;
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+            );
+        } else {
+            return;
+        }
+        let corners = i32::from(self.lyrics_fullscreen());
+        DwmSetWindowAttribute(
+            hwnd,
+            33,
+            (&corners as *const i32).cast(),
+            size_of::<i32>() as u32,
         );
+        self.scale();
         self.layout();
+    }
+
+    pub unsafe fn fit_fullscreen(&self) {
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..zeroed()
+        };
+        if GetMonitorInfoW(
+            MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        ) != 0
+        {
+            let rect = monitor.rcMonitor;
+            SetWindowPos(
+                self.window,
+                null_mut(),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS,
+            );
+        }
     }
 
     pub fn footer_cover_hit(&self, lp: LPARAM) -> bool {
@@ -387,11 +862,11 @@ impl Native {
         self.invalidate_lyrics_column();
     }
 
-    pub fn lyric_hit(&self, lp: LPARAM) -> Option<u64> {
+    pub unsafe fn lyric_hit(&self, lp: LPARAM) -> Option<u64> {
         VISUAL.with_borrow(|state| {
             state
                 .lyrics
-                .get(lyric_hit(state, mouse(state, lp))?)
+                .get(lyric_hit(self.window, state, mouse(state, lp))?)
                 .map(|line| line.milliseconds)
         })
     }
@@ -400,16 +875,25 @@ impl Native {
         let (changed, hit, lyric) = VISUAL.with_borrow_mut(|state| {
             let point = mouse(state, lp);
             if state.layout.lyrics {
-                let hit = lyric_hit(state, point);
+                let hit = lyric_hit(self.window, state, point);
                 let old = std::mem::replace(&mut state.lyric_hover, hit);
                 (old != hit, hit.is_some(), true)
             } else {
                 let hit = detail_hit(state, point).map(|hit| hit.row);
-                let Some(detail) = state.detail.as_mut() else {
+                let album = album_hit(state, point);
+                let Some(detail) = active_detail_mut(state) else {
                     return (false, false, false);
                 };
                 let old = std::mem::replace(&mut detail.hover, hit);
-                (old != hit, hit.is_some(), false)
+                let album_changed = detail
+                    .albums
+                    .as_mut()
+                    .is_some_and(|section| std::mem::replace(&mut section.hover, album) != album);
+                (
+                    old != hit || album_changed,
+                    hit.is_some() || album.is_some(),
+                    false,
+                )
             }
         });
         if hit {
@@ -435,10 +919,14 @@ impl Native {
         let (lyric, detail) = VISUAL.with_borrow_mut(|state| {
             (
                 state.lyric_hover.take().is_some(),
-                state
-                    .detail
-                    .as_mut()
-                    .is_some_and(|detail| detail.hover.take().is_some()),
+                active_detail_mut(state).is_some_and(|detail| {
+                    let row = detail.hover.take().is_some();
+                    let album = detail
+                        .albums
+                        .as_mut()
+                        .is_some_and(|album| album.hover.take().is_some());
+                    row || album
+                }),
             )
         });
         if lyric {
@@ -464,13 +952,20 @@ impl Native {
     }
 }
 
+fn album_hit(state: &Visual, point: (i32, i32)) -> Option<usize> {
+    let detail = state.detail.as_ref().filter(|_| detail_visible(state))?;
+    DetailLayout::new(state.layout, detail, false)
+        .albums?
+        .hit(state.layout, point)
+}
+
 fn detail_hit(state: &Visual, (x, y): (i32, i32)) -> Option<DetailHit> {
-    let detail = state.detail.as_ref()?;
+    let detail = active_detail(state)?;
     let g = state.layout;
-    let page = DetailLayout::new(g, detail);
+    let page = DetailLayout::new(g, detail, library_navigation(state));
     if !detail_visible(state)
         || !(g.main..g.right).contains(&x)
-        || !(page.rows.max(TOP)..g.footer - 25).contains(&y)
+        || !(page.rows.max(page.top)..g.footer - 25).contains(&y)
     {
         return None;
     }
@@ -482,89 +977,147 @@ fn detail_hit(state: &Visual, (x, y): (i32, i32)) -> Option<DetailHit> {
     })
 }
 
+fn detail_links(state: &Visual, y: i32) -> (RECT, RECT) {
+    let g = state.layout;
+    let name_x = g.main + 75;
+    let album_x = g.main + (g.right - g.main) * 47 / 100;
+    (
+        page_rect(state, name_x, y + 36, album_x - name_x - 18, 20),
+        page_rect(state, album_x, y + 14, g.right - 116 - album_x, 36),
+    )
+}
+
 pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
-    let Some(detail) = state.detail.as_ref() else {
+    let Some(detail) = active_detail(state) else {
         return;
     };
     let g = state.layout;
-    let page = DetailLayout::new(g, detail);
+    let page = DetailLayout::new(g, detail, library_navigation(state));
     let p = |px| px * state.dpi / 96;
     let rect = |x, y, w, h| page_rect(state, x, y, w, h);
+    if detail.compact.is_some() {
+        text(
+            hdc,
+            &state.title,
+            rect(g.main, 78, g.right - g.main - 184, 48),
+            state.large,
+            TEXT,
+            0,
+        );
+    }
     let saved = SaveDC(hdc);
     IntersectClipRect(
         hdc,
         p(g.main - 14),
-        p(TOP),
+        p(page.top),
         p(g.right + 6),
         p(g.footer - 25),
     );
-    let art = rect(g.main, page.intro, page.cover, page.cover);
-    if let Some(cover) = detail
-        .cover
-        .as_ref()
-        .or_else(|| state.covers.get(&detail.art_id))
-    {
-        cover_image(hdc, cover, art, p(22));
-    } else {
-        rounded(hdc, art, p(22), CONTROL);
-        draw_mark(
-            hdc,
-            g.main + page.cover / 2,
-            page.intro + page.cover / 2,
-            34,
-            state.dpi,
-            "\u{e8d6}",
-            MUTED,
-        );
-    }
-    let remaining = g.right - page.info_x;
-    let y = page.intro + (page.cover / 5).min(40);
-    text(
-        hdc,
-        &detail.info.title,
-        rect(page.info_x, y, remaining, 46),
-        state.large,
-        TEXT,
-        0,
-    );
-    text(
-        hdc,
-        &detail.info.creator,
-        rect(page.info_x, y + 56, remaining, 23),
-        state.bold,
-        TEXT,
-        0,
-    );
-    let count = format!("{} 首歌", detail.tracks.len());
-    let subtitle = if detail.info.updated.is_empty() {
-        count
-    } else {
-        format!("最后更新于 {} · {count}", detail.info.updated)
-    };
-    text(
-        hdc,
-        &subtitle,
-        rect(page.info_x, y + 80, remaining, 22),
-        state.font,
-        MUTED,
-        0,
-    );
-    if page.actions_y > y + 126 {
-        let description = detail.info.description.lines().next().unwrap_or("");
+    if detail.compact.is_none() {
+        let art = rect(g.main, page.intro, page.cover, page.cover);
+        if let Some(cover) = detail
+            .cover
+            .as_ref()
+            .or_else(|| state.covers.get(&detail.art_id).map(|(_, cover)| cover))
+        {
+            cover_image(hdc, cover, art, p(22));
+        } else {
+            rounded(hdc, art, p(22), CONTROL);
+            draw_mark(
+                hdc,
+                g.main + page.cover / 2,
+                page.intro + page.cover / 2,
+                34,
+                state.dpi,
+                "\u{e8d6}",
+                MUTED,
+            );
+        }
+        let remaining = g.right - page.info_x;
+        let y = page.intro + (page.cover / 5).min(40);
         text(
             hdc,
-            description,
-            rect(page.info_x, y + 105, remaining, 22),
+            &detail.info.title,
+            rect(page.info_x, y, remaining, 46),
+            state.large,
+            TEXT,
+            0,
+        );
+        let status = match &detail.phase {
+            DetailPhase::Loading => Some("正在加载歌曲…"),
+            DetailPhase::Failed(message) => Some(message.as_str()),
+            DetailPhase::Ready => None,
+        };
+        if let Some(status) = status {
+            text(
+                hdc,
+                status,
+                rect(page.info_x, y + 55, remaining, 29),
+                state.font,
+                MUTED,
+                0,
+            );
+            RestoreDC(hdc, saved);
+            return;
+        }
+        text(
+            hdc,
+            &detail.info.creator,
+            rect(page.info_x, y + 56, remaining, 23),
+            state.bold,
+            TEXT,
+            0,
+        );
+        let shown = detail.tracks.len();
+        let count = if shown < detail.info.total {
+            format!("已加载 {shown} / {} 首歌", detail.info.total)
+        } else {
+            format!("{shown} 首歌")
+        };
+        let subtitle = if detail.info.updated.is_empty() {
+            count
+        } else {
+            format!("最后更新于 {} · {count}", detail.info.updated)
+        };
+        text(
+            hdc,
+            &subtitle,
+            rect(page.info_x, y + 80, remaining, 22),
             state.font,
             MUTED,
             0,
         );
-    }
-    if detail.tracks.is_empty() {
+        if page.actions_y > y + 126 {
+            let description = detail.info.description.lines().next().unwrap_or("");
+            text(
+                hdc,
+                description,
+                rect(page.info_x, y + 105, remaining, 22),
+                state.font,
+                MUTED,
+                0,
+            );
+        }
+        if detail.tracks.is_empty() {
+            text(
+                hdc,
+                &detail.empty,
+                rect(g.main, page.rows, remaining, 32),
+                state.font,
+                MUTED,
+                0,
+            );
+        }
+    } else if detail.tracks.is_empty() {
+        let message = if state.status.starts_with("正在请求") {
+            &state.status
+        } else {
+            &detail.empty
+        };
         text(
             hdc,
-            "歌单中暂无歌曲",
-            rect(g.main, page.rows, remaining, 32),
+            message,
+            rect(g.main, page.top + 20, g.right - g.main, 34),
             state.font,
             MUTED,
             0,
@@ -579,13 +1132,10 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
             rounded(hdc, rect(g.main, y + 2, content_w, ROW - 4), p(14), CONTROL);
         }
         let thumbnail = rect(g.main + 8, y + 9, 46, 46);
-        let id = if let Origin::NetEase(id) = track.origin {
-            Some(id)
-        } else {
-            None
-        };
-        if let Some(cover) = id
-            .and_then(|id| detail.thumbnails.get(&id))
+        if let Some(cover) = track
+            .art
+            .as_ref()
+            .and_then(|url| detail.thumbnails.get(url))
             .and_then(Option::as_ref)
         {
             cover_image(hdc, cover, thumbnail, p(12));
@@ -614,23 +1164,22 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
             TEXT,
             0,
         );
-        text(
-            hdc,
-            &track.artist,
-            rect(name_x, y + 36, album_x - name_x - 18, 20),
-            state.small,
-            MUTED,
-            0,
-        );
+        let (artist_rect, album_rect) = detail_links(state, y);
+        let hovered = detail.hover == Some(index);
+        draw_artist_credits(hdc, track, artist_rect, state.small, hovered);
         text(
             hdc,
             &track.album,
-            rect(album_x, y + 14, g.right - 116 - album_x, 36),
+            album_rect,
             state.font,
-            MUTED,
+            if hovered && track.album_id.is_some() {
+                PINK
+            } else {
+                MUTED
+            },
             0,
         );
-        let liked = id.is_some_and(|id| detail.liked.contains(&id));
+        let liked = detail.liked.contains(&track.origin);
         if liked || detail.hover == Some(index) || detail.selected == Some(index) {
             draw_mark(
                 hdc,
@@ -651,15 +1200,106 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
             DT_CENTER,
         );
     }
+    if let Some((grid, albums)) = page.albums.zip(detail.albums.as_ref()) {
+        paint_artist_albums(hdc, state, grid, albums);
+    }
     if page.limit > 0 {
-        let viewport = (g.footer - TOP - 25).max(16);
+        let viewport = (g.footer - page.top - 25).max(16);
         let thumb = (i64::from(viewport).pow(2) / i64::from(viewport + page.limit)).max(16) as i32;
-        let y = TOP
+        let y = page.top
             + (i64::from(viewport - thumb) * i64::from(detail.scroll) / i64::from(page.limit))
                 as i32;
         rounded(hdc, rect(g.right + 1, y, 5, thumb), p(5), BORDER);
     }
     RestoreDC(hdc, saved);
+}
+
+unsafe fn paint_artist_albums(hdc: HDC, state: &Visual, grid: AlbumGrid, albums: &ArtistAlbums) {
+    let g = state.layout;
+    let p = |n| n * state.dpi / 96;
+    let rect = |x, y, w, h| page_rect(state, x, y, w, h);
+    if grid.heading >= g.footer - 25 || grid.bottom() <= TOP {
+        return;
+    }
+    text(
+        hdc,
+        "专辑",
+        rect(g.main, grid.heading, g.right - g.main, 35),
+        state.large,
+        TEXT,
+        0,
+    );
+    if !albums.cards.is_empty() {
+        text(
+            hdc,
+            &format!("{} 张", albums.cards.len()),
+            rect(g.main + 72, grid.heading + 3, 86, 32),
+            state.font,
+            MUTED,
+            0,
+        );
+    }
+    if albums.cards.is_empty() || albums.status == ArtistAlbumState::Failed {
+        let status = match albums.status {
+            ArtistAlbumState::Loading => "正在加载专辑…",
+            ArtistAlbumState::Ready => "暂无专辑",
+            ArtistAlbumState::Failed => "专辑加载失败",
+        };
+        let y = if albums.cards.is_empty() {
+            grid.cards_y
+        } else {
+            grid.bottom() - 21
+        };
+        text(
+            hdc,
+            status,
+            rect(g.main, y, g.right - g.main, 24),
+            state.font,
+            MUTED,
+            0,
+        );
+    }
+    for index in grid.visible(g, 0) {
+        let card = &albums.cards[index];
+        let (x, y) = grid.position(g, index);
+        let image = rect(x, y, grid.width, grid.width);
+        let clicked = albums.hover == Some(index);
+        if let Some(cover) = card
+            .art
+            .as_ref()
+            .and_then(|url| albums.covers.get(url))
+            .and_then(Option::as_ref)
+        {
+            cover_image(hdc, cover, image, p(16));
+        } else {
+            rounded(hdc, image, p(16), CONTROL);
+            draw_mark(
+                hdc,
+                x + grid.width / 2,
+                y + grid.width / 2,
+                24,
+                state.dpi,
+                "\u{e8d6}",
+                MUTED,
+            );
+        }
+        text(
+            hdc,
+            &card.title,
+            rect(x, y + grid.width + 7, grid.width, 24),
+            state.bold,
+            if clicked { PINK } else { TEXT },
+            0,
+        );
+        text(
+            hdc,
+            &card.caption,
+            rect(x, y + grid.width + 31, grid.width, 18),
+            state.small,
+            MUTED,
+            0,
+        );
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -673,10 +1313,12 @@ pub(super) struct LyricsLayout {
 
 impl LyricsLayout {
     pub fn new(g: Geometry) -> Self {
-        let artwork = ((g.width * 36 / 100).min(g.height - 215)).max(130);
-        let artwork_x = (g.width * 31 / 100 - artwork / 2).max(32);
+        let compact = g.width < 1250;
+        let artwork =
+            ((g.width * if compact { 33 } else { 36 } / 100).min(g.height - 215)).max(130);
+        let artwork_x = (g.width * if compact { 27 } else { 31 } / 100 - artwork / 2).max(32);
         let artwork_y = ((g.height - artwork - 194) / 2).max(49);
-        let lyrics_x = g.width * 56 / 100;
+        let lyrics_x = g.width * if compact { 49 } else { 56 } / 100;
         Self {
             artwork_x,
             artwork_y,
@@ -713,48 +1355,230 @@ pub(super) fn lyrics_color(cover: Option<&Cover>) -> u32 {
     rgb(tint[0], tint[1], tint[2])
 }
 
-fn lyric_rows(state: &Visual) -> Vec<(usize, i32, i32)> {
+#[derive(Default)]
+pub(super) struct LyricCache {
+    size: (i32, i32),
+    rows: HashMap<usize, LyricRow>,
+}
+
+impl LyricCache {
+    pub fn clear(&mut self) {
+        self.rows.clear();
+    }
+}
+
+struct RubyCell {
+    x: i32,
+    row: i32,
+    width: i32,
+}
+
+struct RubyLayout {
+    cells: Vec<RubyCell>,
+    text_height: i32,
+    reading_height: i32,
+    rows: i32,
+}
+
+struct LyricRow {
+    blocks: [i32; 3],
+    ruby: Option<RubyLayout>,
+    gap: i32,
+}
+
+impl LyricRow {
+    fn height(&self) -> i32 {
+        self.blocks.iter().sum::<i32>() + self.gap
+    }
+}
+
+fn lyric_reading<'a>(state: &Visual, line: &'a LyricLine) -> &'a str {
+    if !line.japanese {
+        return if state.other_lyric_reading {
+            &line.reading
+        } else {
+            ""
+        };
+    }
+    match state.lyric_reading {
+        LyricReading::Off => "",
+        LyricReading::Kana => &line.kana,
+        LyricReading::Romaji => &line.reading,
+    }
+}
+
+fn span_reading(span: &music::LyricReadingSpan, reading: LyricReading) -> &str {
+    match reading {
+        LyricReading::Kana => &span.kana,
+        LyricReading::Romaji => &span.romaji,
+        LyricReading::Off => "",
+    }
+}
+
+const WRAP_LYRIC: u32 = DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX;
+
+unsafe fn wrapped_height(hdc: HDC, value: &str, font: HFONT, width: i32) -> i32 {
+    if value.is_empty() {
+        return 0;
+    }
+    let old = SelectObject(hdc, text_font(value, font));
+    let contents = wide(value);
+    let mut rect = RECT {
+        right: width,
+        ..Default::default()
+    };
+    DrawTextW(
+        hdc,
+        contents.as_ptr(),
+        -1,
+        &mut rect,
+        WRAP_LYRIC | DT_CALCRECT,
+    );
+    SelectObject(hdc, old);
+    rect.bottom
+}
+
+unsafe fn lyric_text(hdc: HDC, value: &str, mut rect: RECT, font: HFONT, color: u32, flags: u32) {
+    if value.is_empty() || rect.bottom <= rect.top {
+        return;
+    }
+    let old = SelectObject(hdc, text_font(value, font));
+    SetBkMode(hdc, TRANSPARENT as i32);
+    SetTextColor(hdc, color);
+    let contents = wide(value);
+    DrawTextW(hdc, contents.as_ptr(), -1, &mut rect, DT_NOPREFIX | flags);
+    SelectObject(hdc, old);
+}
+
+unsafe fn ruby_layout(
+    hdc: HDC,
+    state: &Visual,
+    line: &LyricLine,
+    width: i32,
+) -> Option<RubyLayout> {
+    let mut x = 0;
+    let mut row = 0;
+    let mut cells = Vec::with_capacity(line.spans.len());
+    for span in &line.spans {
+        let annotation = span_reading(span, state.lyric_reading);
+        let w = measure(hdc, &span.text, state.large).max(measure(hdc, annotation, state.font));
+        if w > width {
+            return None;
+        }
+        if x + w > width {
+            row += 1;
+            x = 0;
+        }
+        cells.push(RubyCell { x, row, width: w });
+        x += w;
+    }
+    Some(RubyLayout {
+        cells,
+        text_height: wrapped_height(hdc, "あ", state.large, width),
+        reading_height: wrapped_height(hdc, "あ", state.font, width) + (state.dpi / 48).max(1),
+        rows: row + 1,
+    })
+}
+
+unsafe fn layout_lyric_row(hdc: HDC, state: &Visual, line: &LyricLine, width: i32) -> LyricRow {
+    let reading = lyric_reading(state, line);
+    let ruby = if !reading.is_empty() && !line.spans.is_empty() {
+        ruby_layout(hdc, state, line, width)
+    } else {
+        None
+    };
+    let gap = (17 * state.dpi / 96).max(1);
+    let translation = if state.lyric_translation {
+        wrapped_height(hdc, &line.translation, state.bold, width)
+    } else {
+        0
+    };
+    let blocks = if let Some(ruby) = &ruby {
+        [
+            0,
+            ruby.rows * (ruby.text_height + ruby.reading_height),
+            translation,
+        ]
+    } else {
+        [
+            wrapped_height(hdc, reading, state.font, width),
+            wrapped_height(hdc, &line.text, state.large, width),
+            translation,
+        ]
+    };
+    LyricRow {
+        blocks,
+        ruby,
+        gap: if line.text.is_empty() && translation == 0 {
+            gap * 2
+        } else {
+            gap
+        },
+    }
+}
+
+unsafe fn lyric_rows(hdc: HDC, state: &Visual, cache: &mut LyricCache) -> Vec<(usize, i32)> {
     if state.lyrics.is_empty() {
         return Vec::new();
+    }
+    let p = |n| n * state.dpi / 96;
+    let column = LyricsLayout::new(state.layout);
+    let width = p(column.lyrics_w - 10).max(1);
+    let size = (width, state.dpi);
+    if cache.size != size {
+        cache.clear();
+        cache.size = size;
     }
     let anchor = state
         .lyric_scroll
         .or(state.lyric_active)
         .unwrap_or(0)
         .min(state.lyrics.len() - 1);
-    let height = |index: usize| {
-        if state.lyric_translation && !state.lyrics[index].translation.is_empty() {
-            80
-        } else {
-            64
-        }
+    let mut height = |index: usize| {
+        cache
+            .rows
+            .entry(index)
+            .or_insert_with(|| layout_lyric_row(hdc, state, &state.lyrics[index], width))
+            .height()
     };
+    let bottom = p(state.layout.height);
+    let top = p(52);
     let mut start = anchor;
-    let mut y = state.layout.height * 56 / 100;
-    while start > 0 && y > 54 {
+    let mut y = (bottom * 56 / 100).min(bottom - height(anchor)).max(top);
+    while start > 0 && y > top {
         start -= 1;
         y -= height(start);
     }
     let mut rows = Vec::new();
     for index in start..state.lyrics.len() {
         let h = height(index);
-        rows.push((index, y, h));
+        rows.push((index, y));
         y += h;
-        if y >= state.layout.height {
+        if y >= bottom {
             break;
         }
     }
     rows
 }
 
-fn lyric_hit(state: &Visual, (x, y): (i32, i32)) -> Option<usize> {
-    let geometry = LyricsLayout::new(state.layout);
-    if !(geometry.lyrics_x - 10..geometry.lyrics_x + geometry.lyrics_w).contains(&x) || y < 54 {
+unsafe fn lyric_hit(hwnd: HWND, state: &Visual, (x, y): (i32, i32)) -> Option<usize> {
+    let column = LyricsLayout::new(state.layout);
+    if !(column.lyrics_x - 10..column.lyrics_x + column.lyrics_w).contains(&x) || y < 52 {
         return None;
     }
-    lyric_rows(state)
-        .into_iter()
-        .find_map(|(index, top, height)| (top..top + height).contains(&y).then_some(index))
+    let dc = GetDC(hwnd);
+    if dc.is_null() {
+        return None;
+    }
+    let mut cache = state.lyric_layout.borrow_mut();
+    let rows = lyric_rows(dc, state, &mut cache);
+    ReleaseDC(hwnd, dc);
+    let y = y * state.dpi / 96;
+    rows.into_iter().find_map(|(index, top)| {
+        (top..top + cache.rows[&index].height())
+            .contains(&y)
+            .then_some(index)
+    })
 }
 
 pub(super) unsafe fn paint_lyrics(hdc: HDC, state: &Visual, dirty: RECT) {
@@ -828,7 +1652,7 @@ pub(super) unsafe fn paint_lyrics(hdc: HDC, state: &Visual, dirty: RECT) {
     text(
         hdc,
         &state.position,
-        rect(x, seek_y, 34, 18),
+        rect(x, seek_y, 34, 20),
         state.small,
         soft,
         0,
@@ -836,7 +1660,7 @@ pub(super) unsafe fn paint_lyrics(hdc: HDC, state: &Visual, dirty: RECT) {
     text(
         hdc,
         &state.duration,
-        rect(x + size - 38, seek_y, 38, 18),
+        rect(x + size - 38, seek_y, 38, 20),
         state.small,
         soft,
         DT_RIGHT,
@@ -873,42 +1697,91 @@ pub(super) unsafe fn paint_lyrics(hdc: HDC, state: &Visual, dirty: RECT) {
             0,
         );
     }
-    for (index, y, height) in lyric_rows(state) {
+    let mut cache = state.lyric_layout.borrow_mut();
+    let rows = lyric_rows(hdc, state, &mut cache);
+    let left = p(lyrics_x + 5);
+    let width = p(lyrics_w - 10);
+    for (index, top) in rows {
         let line = &state.lyrics[index];
-        let active =
-            state.lyric_active == Some(index) || (state.lyric_active.is_none() && index == 0);
+        let row = &cache.rows[&index];
         if state.lyric_hover == Some(index) {
             rounded(
                 hdc,
-                rect(lyrics_x - 10, y + 2, lyrics_w + 10, height - 5),
+                RECT {
+                    left: p(lyrics_x - 6),
+                    top: top - p(3),
+                    right: left + width + p(6),
+                    bottom: top + row.height() - p(5),
+                },
                 p(21),
                 state.lyrics_surface + rgb(14, 14, 14),
             );
         }
+        let active =
+            state.lyric_active == Some(index) || (state.lyric_active.is_none() && index == 0);
         let color = if active {
             highlight
         } else {
             rgb(188, 182, 193)
         };
-        let translation = state.lyric_translation && !line.translation.is_empty();
-        let line_height = if translation { 43 } else { height - 3 };
-        text(
-            hdc,
-            &line.text,
-            rect(lyrics_x + 5, y, lyrics_w - 10, line_height),
-            state.large,
-            color,
-            0,
-        );
-        if translation {
-            text(
-                hdc,
-                &line.translation,
-                rect(lyrics_x + 5, y + 42, lyrics_w - 10, 23),
-                state.bold,
-                color,
-                0,
-            );
+        if let Some(ruby) = &row.ruby {
+            for (span, cell) in line.spans.iter().zip(&ruby.cells) {
+                let top = top + cell.row * (ruby.reading_height + ruby.text_height);
+                let x = left + cell.x;
+                let bounds = RECT {
+                    left: x,
+                    top,
+                    right: x + cell.width,
+                    bottom: top + ruby.reading_height,
+                };
+                lyric_text(
+                    hdc,
+                    span_reading(span, state.lyric_reading),
+                    bounds,
+                    state.font,
+                    color,
+                    DT_SINGLELINE | DT_CENTER,
+                );
+                lyric_text(
+                    hdc,
+                    &span.text,
+                    RECT {
+                        top: bounds.bottom,
+                        bottom: bounds.bottom + ruby.text_height,
+                        ..bounds
+                    },
+                    state.large,
+                    color,
+                    DT_SINGLELINE | DT_CENTER,
+                );
+            }
+        }
+        let mut y = top;
+        for (i, (value, font)) in [
+            (lyric_reading(state, line), state.font),
+            (line.text.as_str(), state.large),
+            (line.translation.as_str(), state.bold),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let h = row.blocks[i];
+            if h > 0 && (row.ruby.is_none() || i == 2) {
+                lyric_text(
+                    hdc,
+                    value,
+                    RECT {
+                        left,
+                        top: y,
+                        right: left + width,
+                        bottom: y + h,
+                    },
+                    font,
+                    color,
+                    WRAP_LYRIC,
+                );
+            }
+            y += h;
         }
     }
     RestoreDC(hdc, clip);

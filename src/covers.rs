@@ -2,6 +2,7 @@ use crate::music::{Origin, Track};
 use lofty::{file::TaggedFileExt, probe::Probe};
 use std::{
     io::{Cursor, Read},
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -27,8 +28,6 @@ pub enum TileTarget {
     Artist(u64),
     Daily,
     Radio,
-    Favorites,
-    Local,
 }
 
 impl TileTarget {
@@ -130,10 +129,13 @@ pub fn fetch(raw: &str, size: u32) -> Option<Cover> {
     }
     url.set_scheme("https").ok()?;
     url.set_query(Some(&format!("param={size}y{size}")));
-    let http = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(6))
-        .redirects(0)
-        .build();
+    static HTTP: OnceLock<ureq::Agent> = OnceLock::new();
+    let http = HTTP.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(6))
+            .redirects(0)
+            .build()
+    });
     let response = http.get(url.as_str()).call().ok()?;
     let mut bytes = Vec::new();
     response
