@@ -1,10 +1,10 @@
-# YesPlayMusic Native
+# Kumori Music
 
 面向 Windows 的 Rust 原生音乐播放器。使用 Win32 绘制界面、Rodio/WASAPI 输出音频，并通过 Windows Media Foundation 播放 MV。界面和功能参考 YesPlayMusic v0.4.11，无需安装 Electron、WebView2 或 Node.js。
 
 ## 下载与使用
 
-前往 [GitHub Releases](https://github.com/TheFlyFly/YesPlayMusic-Native/releases/latest) 下载 Windows x64 压缩包。解压后运行里面的程序。应用首次启动时为未登录状态，已有安装会继续读取同一 Windows 用户的本地设置。
+前往 [GitHub Releases](https://github.com/TheFlyFly/kumori-music/releases/latest) 下载 Windows x64 压缩包。解压后运行 Kumori Music.exe。应用首次启动时为未登录状态，已有安装会继续读取同一 Windows 用户的本地设置。
 
 - 播放网易云公开歌曲与本地音频，查看歌单和音乐库。
 - 点击播放栏右侧的上箭头或歌曲封面打开歌词页。歌词随进度高亮，点击歌词跳转，按 Esc 收起。
@@ -49,10 +49,10 @@ Rust 2024 Edition、Win32/GDI/DWM、Rodio/Symphonia/WASAPI、Windows Media Found
 在 Windows x64 上安装 Rust stable 与 Windows C++ 生成工具（包括 Windows SDK），然后运行以下命令。使用 GNU 工具链时需安装 MinGW 资源编译器。
 
 ```powershell
-git clone https://github.com/TheFlyFly/YesPlayMusic-Native.git
-cd YesPlayMusic-Native
+git clone https://github.com/TheFlyFly/kumori-music.git
+cd kumori-music
 cargo build --release --locked
 cargo test --release --locked
 ```
 
-可执行文件位于 `target/release/qingyin.exe`。
+可执行文件位于 `target/release/kumori-music.exe`。

@@ -3327,7 +3327,7 @@ pub fn run() {
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW | WS_EX_CONTROLPARENT,
             class,
-            windows_sys::w!("YesPlayMusic"),
+            windows_sys::w!("Kumori Music"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

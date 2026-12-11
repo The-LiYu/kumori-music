@@ -1,6 +1,6 @@
 # 技术栈与实现说明
 
-YesPlayMusic Native 是面向 Windows x64 的原生音乐播放器。项目采用 Rust 2024 Edition，界面与工作流参考 YesPlayMusic v0.4.11。桌面界面由 Win32 窗口和控件构成，布局、绘制、播放控制和服务接入均在原生进程内完成。
+Kumori Music 是面向 Windows x64 的原生音乐播放器。项目采用 Rust 2024 Edition，界面与工作流参考 YesPlayMusic v0.4.11。桌面界面由 Win32 窗口和控件构成，布局、绘制、播放控制和服务接入均在原生进程内完成。
 
 ## 技术选型
 
@@ -67,17 +67,19 @@ Windows 主线程处理消息循环、导航、播放状态和绘制。网络、
 准备 Git 和 Rust stable。默认 Windows MSVC 路径需要 Visual Studio C++ 生成工具和 Windows SDK。GNU 路径需要可用的 MinGW 工具链，其中包括资源编译器。本项目此前的 Windows x64 实测发布包使用 GNU 工具链生成。
 
 ~~~powershell
-git clone https://github.com/TheFlyFly/YesPlayMusic-Native.git
-Set-Location YesPlayMusic-Native
+git clone https://github.com/TheFlyFly/kumori-music.git
+Set-Location kumori-music
 cargo fmt --check
 cargo test --release --locked
 cargo build --release --locked
 ~~~
 
-输出文件为 target/release/qingyin.exe。显式启用 GNU 目标时，可使用 cargo build --release --locked --target x86_64-pc-windows-gnu，输出位于 target/x86_64-pc-windows-gnu/release/qingyin.exe。构建阶段会下载锁定的 Cargo 依赖，包含 ncm-api-rs 的固定 Git 修订。
+输出文件为 target/release/kumori-music.exe。显式启用 GNU 目标时，可使用 cargo build --release --locked --target x86_64-pc-windows-gnu，输出位于 target/x86_64-pc-windows-gnu/release/kumori-music.exe。构建阶段会下载锁定的 Cargo 依赖，包含 ncm-api-rs 的固定 Git 修订。
 
 自动测试覆盖播放队列顺序、进度条几何、不同 DPI 下的定位图标、歌词时间戳和日语读音匹配、网易云喜欢列表的响应以及歌单首批次顺序。登录、设备输出和在线音源还受 Windows 配置、网络及账号权限影响。当前验证范围见 [README 功能核对](../README.md#功能核对)。
 
 ## 上游项目与许可证
 
-原项目由 qier222 和 YesPlayMusic 贡献者开发。此移植参照上游 v0.4.11，保留原项目的 MIT 许可声明。[YesPlayMusic v0.4.11](https://github.com/qier222/YesPlayMusic/releases/tag/v0.4.11) · [项目 MIT 许可证](../LICENSE) · [原项目版权文本](../assets/YesPlayMusic-LICENSE.txt)Barlow 字体和 WanaKana 的许可随源码一并提供。[字体许可证](../assets/fonts/OFL.txt) · [WanaKana 许可证](../assets/WanaKana-LICENSE.txt)
+原项目由 qier222 和 YesPlayMusic 贡献者开发。此移植参照上游 v0.4.11，保留原项目的 MIT 许可声明。[YesPlayMusic v0.4.11](https://github.com/qier222/YesPlayMusic/releases/tag/v0.4.11) · [项目 MIT 许可证](../LICENSE) · [原项目版权文本](../assets/YesPlayMusic-LICENSE.txt)。
+
+Barlow 字体和 WanaKana 的许可随源码一并提供。[字体许可证](../assets/fonts/OFL.txt) · [WanaKana 许可证](../assets/WanaKana-LICENSE.txt)

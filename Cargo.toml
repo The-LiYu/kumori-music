@@ -1,8 +1,8 @@
 [package]
-name = "qingyin"
-version = "0.1.2"
+name = "kumori-music"
+version = "0.1.3"
 edition = "2024"
-description = "Lightweight native Windows music player"
+description = "Kumori Music, a lightweight native Windows music player"
 
 [dependencies]
 chrono = "0.4"

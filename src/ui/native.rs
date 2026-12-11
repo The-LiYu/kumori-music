@@ -1315,8 +1315,8 @@ impl Native {
         caption(
             self.window,
             &track.map_or_else(
-                || "YesPlayMusic".into(),
-                |track| format!("{} - YesPlayMusic", track.name),
+                || "Kumori Music".into(),
+                |track| format!("{} - Kumori Music", track.name),
             ),
         );
         EnableWindow(
@@ -1804,7 +1804,7 @@ impl Native {
         icon.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
         icon.uCallbackMessage = TRAY;
         icon.hIcon = GetClassLongPtrW(self.window, GCLP_HICON) as HICON;
-        let tip = wide("YesPlayMusic · 点击打开播放器");
+        let tip = wide("Kumori Music · 点击打开播放器");
         icon.szTip[..tip.len()].copy_from_slice(&tip);
         Shell_NotifyIconW(NIM_ADD, &icon) != 0
     }
@@ -1823,7 +1823,7 @@ impl Native {
         let menu = CreatePopupMenu();
         let playing = VISUAL.with_borrow(|state| state.playing);
         for (id, name) in [
-            (TRAY_RESTORE, "打开 YesPlayMusic"),
+            (TRAY_RESTORE, "打开 Kumori Music"),
             (TOGGLE, if playing { "暂停" } else { "播放 / 继续" }),
             (PREVIOUS, "上一首"),
             (NEXT, "下一首"),
@@ -1935,7 +1935,7 @@ impl Native {
         MessageBoxW(
             self.window,
             wide(question).as_ptr(),
-            windows_sys::w!("YesPlayMusic"),
+            windows_sys::w!("Kumori Music"),
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
         ) == IDYES
     }
