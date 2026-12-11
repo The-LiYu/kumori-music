@@ -3114,6 +3114,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 let paths = dropped(wp as HDROP);
                 app.add(paths, false);
             }
+            WM_MOUSEWHEEL if app.ui.over_volume(lp) => {
+                if (wp >> 16) as u16 as i16 > 0 {
+                    app.keyboard_action(3);
+                } else {
+                    app.keyboard_action(4);
+                }
+            }
             WM_MOUSEWHEEL if app.ui.lyrics_open() => {
                 app.ui.scroll_lyrics((wp >> 16) as u16 as i16 as i32);
             }
