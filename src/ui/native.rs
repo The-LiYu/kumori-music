@@ -1748,7 +1748,9 @@ impl Native {
     }
     pub unsafe fn over_volume(&self, lp: LPARAM) -> bool {
         let mut rect = RECT::default();
-        GetWindowRect(self.volume, &mut rect);
+        if IsWindowVisible(self.volume) == 0 || GetWindowRect(self.volume, &mut rect) == 0 {
+            return false;
+        }
         let x = lp as i32 as i16 as i32;
         let y = (lp as i32 >> 16) as i16 as i32;
         x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
@@ -2249,17 +2251,8 @@ unsafe extern "system" fn volume_proc(
 ) -> LRESULT {
     match message {
         WM_MOUSEWHEEL => {
-            let delta = (wp >> 16) as u16 as i16;
-            let position = SendMessageW(hwnd, TBM_GETPOS, 0, 0) as i32;
-            let volume = (position + if delta > 0 { 5 } else { -5 }).clamp(0, 100);
-            SendMessageW(hwnd, TBM_SETPOS, 1, volume as isize);
-            SendMessageW(
-                GetParent(hwnd),
-                WM_HSCROLL,
-                TB_ENDTRACK as WPARAM,
-                hwnd as LPARAM,
-            );
-            return 0;
+            // Let Windows propagate the wheel message without the trackbar's default step.
+            return DefWindowProcW(hwnd, message, wp, lp);
         }
         WM_NCDESTROY => {
             RemoveWindowSubclass(hwnd, Some(volume_proc), id);

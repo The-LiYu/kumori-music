@@ -347,9 +347,10 @@ struct App {
     rx: mpsc::Receiver<Work>,
     status: String,
     tray: bool,
-    hidden: bool,
+    suspended: bool,
     scrub: bool,
     volume_dirty: bool,
+    volume_wheel_delta: i32,
     media_keys: Option<media_keys::MediaKeys>,
     listened: std::time::Duration,
     listening_since: Option<std::time::Instant>,
@@ -449,9 +450,10 @@ impl App {
             rx,
             status,
             tray: false,
-            hidden: false,
+            suspended: false,
             scrub: false,
             volume_dirty: false,
+            volume_wheel_delta: 0,
             media_keys: None,
             listened: std::time::Duration::ZERO,
             listening_since: None,
@@ -717,7 +719,7 @@ impl App {
 
     unsafe fn request_gallery_covers(&mut self) {
         KillTimer(self.ui.window, GALLERY_RETRY_TIMER);
-        if self.hidden || !self.screen.gallery() || self.ui.lyrics_open() {
+        if self.suspended || !self.screen.gallery() || self.ui.lyrics_open() {
             return;
         }
         let mut next_retry: Option<Instant> = None;
@@ -987,7 +989,7 @@ impl App {
     }
 
     fn request_detail_thumbnails(&mut self) {
-        if self.hidden {
+        if self.suspended {
             return;
         }
         let generation = self.search_generation;
@@ -1395,7 +1397,7 @@ impl App {
         self.ui.lyrics(&[], None);
         self.generation += 1;
         let generation = self.generation;
-        if !self.hidden {
+        if !self.suspended {
             let item = track.clone();
             let size = if self.ui.lyrics_open() { 512 } else { 192 };
             self.send_work(move |tx, hwnd| {
@@ -1709,7 +1711,7 @@ impl App {
     }
 
     unsafe fn check_qr(&mut self) {
-        if self.auth_busy || self.hidden || self.screen != View::Account {
+        if self.auth_busy || self.suspended || self.screen != View::Account {
             return;
         }
         let Some(key) = self.qr_key.clone() else {
@@ -1912,7 +1914,7 @@ impl App {
             SetTimer(
                 self.ui.window,
                 TIMER,
-                if self.hidden { 600 } else { 250 },
+                if self.suspended { 600 } else { 250 },
                 None,
             );
         }
@@ -1934,7 +1936,7 @@ impl App {
         if self.player.as_ref().is_some_and(Player::finished) {
             self.move_queue(true, true);
         }
-        if !self.hidden {
+        if !self.suspended {
             self.refresh_timeline();
             self.update_lyrics(false);
         }
@@ -2085,7 +2087,7 @@ impl App {
                     }
                 }
                 Work::DetailCover(epoch, cover)
-                    if epoch == self.search_generation && !self.hidden =>
+                    if epoch == self.search_generation && !self.suspended =>
                 {
                     if let Some(cover) = cover {
                         self.ui.detail_cover(cover);
@@ -2104,7 +2106,7 @@ impl App {
                 }
                 Work::DetailThumbnail(epoch, key, cover) if epoch == self.search_generation => {
                     self.detail_thumbnails_pending.remove(&key);
-                    if !self.hidden {
+                    if !self.suspended {
                         self.ui.detail_thumbnail(key, cover);
                         self.request_detail_thumbnails();
                     }
@@ -2148,7 +2150,7 @@ impl App {
                 }
                 Work::SearchArt(generation, images) if generation == self.search.generation => {
                     self.search_art_pending = false;
-                    if !self.hidden {
+                    if !self.suspended {
                         self.ui.search_art(images);
                         self.request_search_art();
                     }
@@ -2435,7 +2437,7 @@ impl App {
                 Work::GalleryCover(id, url, cover) => {
                     let key = (id, url);
                     self.gallery_pending.remove(&key);
-                    if !self.hidden {
+                    if !self.suspended {
                         if let Some(cover) = cover {
                             self.gallery_retry.remove(&key);
                             self.ui.cover(id, key.1, cover);
@@ -2452,7 +2454,7 @@ impl App {
                 Work::ProfileAvatar(epoch, cover) if epoch == self.avatar_generation => {
                     self.ui.avatar(Some(cover));
                 }
-                Work::TrackCover(epoch, cover) if epoch == self.generation && !self.hidden => {
+                Work::TrackCover(epoch, cover) if epoch == self.generation && !self.suspended => {
                     self.ui.track_cover(Some(cover))
                 }
                 Work::LibraryPlaylists(epoch, result) if epoch == self.library_generation => {
@@ -2830,21 +2832,14 @@ impl App {
             0 => self.toggle(),
             1 => self.move_queue(true, false),
             2 => self.move_queue(false, false),
-            3 | 4 => {
-                let volume = (self.library.volume + if index == 3 { 5 } else { -5 }).clamp(0, 100);
-                self.library.volume = volume;
-                self.ui.set_volume(volume);
-                if let Some(player) = &mut self.player {
-                    player.set_volume(volume);
-                }
-                self.save();
-            }
+            3 => self.change_volume(5),
+            4 => self.change_volume(-5),
             5 => {
                 if let Some(track) = self.current().cloned() {
                     self.favorite_track(track);
                 }
             }
-            6 if self.hidden || IsIconic(self.ui.window) != 0 => self.restore(),
+            6 if self.suspended || IsIconic(self.ui.window) != 0 => self.restore(),
             6 => {
                 PostMessageW(self.ui.window, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
             }
@@ -2852,18 +2847,35 @@ impl App {
         }
     }
 
+    unsafe fn change_volume(&mut self, amount: i32) {
+        let volume = (self.library.volume + amount).clamp(0, 100);
+        self.library.volume = volume;
+        self.ui.set_volume(volume);
+        if let Some(player) = &mut self.player {
+            player.set_volume(volume);
+        }
+        self.save();
+    }
+
+    unsafe fn scroll_volume(&mut self, delta: i32) {
+        let delta = self.volume_wheel_delta + delta;
+        let step = WHEEL_DELTA as i32;
+        self.volume_wheel_delta = delta % step;
+        let notches = delta / step;
+        if notches != 0 {
+            self.change_volume(notches * 5);
+        }
+    }
+
     unsafe fn suspend_window(&mut self) {
-        if self.hidden {
+        if self.suspended {
             return;
         }
-        self.hidden = true;
+        self.suspended = true;
         KillTimer(self.ui.window, QR_TIMER);
         KillTimer(self.ui.window, LYRICS_FOLLOW_TIMER);
         KillTimer(self.ui.window, GALLERY_RETRY_TIMER);
         self.ui.release_covers();
-        if self.tray {
-            ShowWindow(self.ui.window, SW_HIDE);
-        }
         self.refresh_player();
     }
 
@@ -2879,15 +2891,19 @@ impl App {
     }
 
     unsafe fn restore(&mut self) {
-        self.hidden = false;
         let show = if IsIconic(self.ui.window) != 0 {
             SW_RESTORE
         } else {
             SW_SHOW
         };
         ShowWindow(self.ui.window, show);
-        self.ui.layout();
         SetForegroundWindow(self.ui.window);
+        self.resume_window();
+    }
+
+    unsafe fn resume_window(&mut self) {
+        self.suspended = false;
+        self.ui.layout();
         self.refresh_player();
         self.update_lyrics(true);
         self.request_search_art();
@@ -3077,12 +3093,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     app.save();
                 }
             }
-            WM_SIZE if wp as u32 == SIZE_MINIMIZED => {}
-            WM_SIZE => {
-                if !app.tray {
-                    app.hidden = false;
-                    app.refresh_player();
+            WM_SIZE if wp as u32 == SIZE_MINIMIZED => app.suspend_window(),
+            WM_SIZE if app.suspended => {
+                if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                    app.resume_window();
                 }
+            }
+            WM_SIZE => {
                 app.ui.layout();
                 app.request_gallery_covers();
                 app.request_detail_thumbnails();
@@ -3117,11 +3134,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 app.add(paths, false);
             }
             WM_MOUSEWHEEL if app.ui.over_volume(lp) => {
-                if (wp >> 16) as u16 as i16 > 0 {
-                    app.keyboard_action(3);
-                } else {
-                    app.keyboard_action(4);
-                }
+                app.scroll_volume((wp >> 16) as u16 as i16 as i32);
             }
             WM_MOUSEWHEEL if app.ui.lyrics_open() => {
                 app.ui.scroll_lyrics((wp >> 16) as u16 as i16 as i32);
@@ -3290,6 +3303,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     if app.tray {
                         app.save();
                         app.suspend_window();
+                        ShowWindow(hwnd, SW_HIDE);
                     } else {
                         app.quit();
                     }
@@ -3299,7 +3313,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_ENDSESSION if wp != 0 => app.quit(),
             msg if TASKBAR_CREATED.with(|slot| slot.get() != 0 && slot.get() == msg) => {
                 app.tray = app.ui.tray_add();
-                if !app.tray && app.hidden {
+                if !app.tray && app.suspended && IsWindowVisible(hwnd) == 0 {
                     app.restore();
                 }
             }

@@ -160,7 +160,7 @@ impl App {
     }
 
     pub(super) fn request_search_art(&mut self) {
-        if self.hidden
+        if self.suspended
             || self.screen != View::Search
             || self.search_art_pending
             || self.ui.lyrics_open()
