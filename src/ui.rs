@@ -183,6 +183,7 @@ enum Setting {
     Reading(LyricReading),
     OtherReading,
     Global,
+    CloseBehavior(bool),
     Shortcut(usize, bool),
     ResetShortcuts,
     CacheLimit,
@@ -2671,6 +2672,7 @@ impl App {
                 preferences.other_lyric_reading = Some(!preferences.show_other_lyric_reading());
             }
             Setting::Global => preferences.global_shortcuts = !preferences.global_shortcuts,
+            Setting::CloseBehavior(to_tray) => preferences.close_to_tray = to_tray,
             Setting::ResetShortcuts => {
                 let current = music::Preferences::default();
                 preferences.local_keys = current.local_keys;
@@ -2842,7 +2844,7 @@ impl App {
                     self.favorite_track(track);
                 }
             }
-            6 if self.hidden => self.restore(),
+            6 if self.hidden || IsIconic(self.ui.window) != 0 => self.restore(),
             6 => {
                 PostMessageW(self.ui.window, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
             }
@@ -3075,7 +3077,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     app.save();
                 }
             }
-            WM_SIZE if wp as u32 == SIZE_MINIMIZED => app.suspend_window(),
+            WM_SIZE if wp as u32 == SIZE_MINIMIZED => {}
             WM_SIZE => {
                 if !app.tray {
                     app.hidden = false;
@@ -3279,14 +3281,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 _ => return None,
             },
             WM_CLOSE => {
-                if !app.tray {
-                    app.tray = app.ui.tray_add();
-                }
-                if app.tray {
-                    app.save();
-                    app.suspend_window();
-                } else {
+                if !app.library.preferences.close_to_tray {
                     app.quit();
+                } else {
+                    if !app.tray {
+                        app.tray = app.ui.tray_add();
+                    }
+                    if app.tray {
+                        app.save();
+                        app.suspend_window();
+                    } else {
+                        app.quit();
+                    }
                 }
             }
             WM_QUERYENDSESSION => return Some(1),

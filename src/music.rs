@@ -201,6 +201,7 @@ pub struct Preferences {
     pub lyric_reading: LyricReading,
     pub other_lyric_reading: Option<bool>,
     pub global_shortcuts: bool,
+    pub close_to_tray: bool,
     pub local_keys: [Shortcut; 7],
     pub global_keys: [Shortcut; 7],
     pub cache_mib: u32,
@@ -217,6 +218,7 @@ impl Default for Preferences {
             lyric_reading: LyricReading::default(),
             other_lyric_reading: None,
             global_shortcuts: false,
+            close_to_tray: true,
             local_keys: SHORTCUTS,
             global_keys: SHORTCUTS.map(|key| Shortcut {
                 modifiers: key.modifiers | 1,

@@ -1647,6 +1647,17 @@ impl Native {
             .collect(),
         );
         submenu(
+            "关闭按钮行为",
+            vec![
+                (
+                    "最小化到托盘",
+                    CloseBehavior(true),
+                    preferences.close_to_tray,
+                ),
+                ("直接关闭", CloseBehavior(false), !preferences.close_to_tray),
+            ],
+        );
+        submenu(
             "窗口快捷键",
             KEY_NAMES
                 .into_iter()
