@@ -298,6 +298,7 @@ impl Native {
         let volume_bar = control(TRACKBAR_CLASSW, VOLUME, TBS_NOTICKS);
         SendMessageW(volume_bar, TBM_SETRANGEMAX, 0, 100);
         SendMessageW(volume_bar, TBM_SETPOS, 1, volume as isize);
+        SetWindowSubclass(volume_bar, Some(volume_proc), 1, 0);
         let labels = [
             (LOCAL, "音乐库"),
             (HOME, "首页"),
@@ -1734,6 +1735,13 @@ impl Native {
     pub unsafe fn volume_position(&self) -> i32 {
         SendMessageW(self.volume, TBM_GETPOS, 0, 0) as i32
     }
+    pub unsafe fn over_volume(&self, lp: LPARAM) -> bool {
+        let mut rect = RECT::default();
+        GetWindowRect(self.volume, &mut rect);
+        let x = lp as i32 as i16 as i32;
+        let y = (lp as i32 >> 16) as i16 as i32;
+        x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+    }
 
     pub unsafe fn pick_files(&self) -> Vec<PathBuf> {
         use windows_sys::Win32::UI::Controls::Dialogs::*;
@@ -2218,6 +2226,36 @@ unsafe extern "system" fn query_proc(
         InvalidateRect(hwnd, null(), 1);
     }
     result
+}
+
+unsafe extern "system" fn volume_proc(
+    hwnd: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    match message {
+        WM_MOUSEWHEEL => {
+            let delta = (wp >> 16) as u16 as i16;
+            let position = SendMessageW(hwnd, TBM_GETPOS, 0, 0) as i32;
+            let volume = (position + if delta > 0 { 5 } else { -5 }).clamp(0, 100);
+            SendMessageW(hwnd, TBM_SETPOS, 1, volume as isize);
+            SendMessageW(
+                GetParent(hwnd),
+                WM_HSCROLL,
+                TB_ENDTRACK as WPARAM,
+                hwnd as LPARAM,
+            );
+            return 0;
+        }
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(volume_proc), id);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, message, wp, lp)
 }
 
 pub unsafe fn control_color(message: u32, hdc: HDC, _child: HWND) -> LRESULT {
