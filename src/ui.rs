@@ -405,6 +405,7 @@ struct App {
 impl App {
     unsafe fn new(window: HWND) -> Self {
         let state_file = music::data_path();
+        covers::init(state_file.with_file_name("covers"));
         let (mut library, status) = match File::open(&state_file) {
             Ok(file) => match serde_json::from_reader(std::io::BufReader::new(file)) {
                 Ok(library) => (library, String::new()),
