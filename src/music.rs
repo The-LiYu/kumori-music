@@ -3,7 +3,7 @@ use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -647,7 +647,15 @@ pub fn playlist_id(value: &str) -> Option<u64> {
 }
 
 pub fn online_lyrics(id: u64) -> Vec<LyricLine> {
-    json(
+    const KEEP: usize = 256;
+    static CACHE: OnceLock<Mutex<HashMap<u64, Vec<LyricLine>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = cache.lock()
+        && let Some(lines) = cache.get(&id)
+    {
+        return lines.clone();
+    }
+    let lines = json(
         agent()
             .get(&format!("{NETEASE}/api/song/lyric"))
             .query("id", &id.to_string())
@@ -662,7 +670,16 @@ pub fn online_lyrics(id: u64) -> Vec<LyricLine> {
             opt_str(&payload["romalrc"]["lyric"]),
         )
     })
-    .unwrap_or_default()
+    .unwrap_or_default();
+    if !lines.is_empty()
+        && let Ok(mut cache) = cache.lock()
+    {
+        if cache.len() >= KEEP {
+            cache.clear();
+        }
+        cache.insert(id, lines.clone());
+    }
+    lines
 }
 
 #[derive(Debug)]
