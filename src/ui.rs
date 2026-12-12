@@ -306,6 +306,27 @@ enum ArtistAlbumState {
     Failed,
 }
 
+const SAVE_DELAY: Duration = Duration::from_millis(400);
+
+#[derive(Default)]
+struct SaveTimer {
+    due: Option<Instant>,
+}
+
+impl SaveTimer {
+    fn touch(&mut self, now: Instant) {
+        self.due = Some(now + SAVE_DELAY);
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.due.is_some_and(|due| now >= due)
+    }
+
+    fn clear(&mut self) {
+        self.due = None;
+    }
+}
+
 struct App {
     ui: Native,
     state_file: PathBuf,
@@ -352,6 +373,7 @@ struct App {
     scrub: bool,
     volume_dirty: bool,
     volume_wheel_delta: i32,
+    save_timer: SaveTimer,
     media_keys: Option<media_keys::MediaKeys>,
     listened: std::time::Duration,
     listening_since: Option<std::time::Instant>,
@@ -455,6 +477,7 @@ impl App {
             scrub: false,
             volume_dirty: false,
             volume_wheel_delta: 0,
+            save_timer: SaveTimer::default(),
             media_keys: None,
             listened: std::time::Duration::ZERO,
             listening_since: None,
@@ -863,6 +886,18 @@ impl App {
         self.volume_dirty = false;
     }
 
+    fn save_soon(&mut self) {
+        self.save_timer.touch(Instant::now());
+    }
+
+    unsafe fn flush_save(&mut self) {
+        if !self.save_timer.due(Instant::now()) {
+            return;
+        }
+        self.save_timer.clear();
+        self.save();
+    }
+
     unsafe fn add(&mut self, paths: Vec<PathBuf>, auto: bool) {
         if paths.is_empty() {
             return;
@@ -1126,7 +1161,7 @@ impl App {
             Some(0) => {
                 self.queue.tracks.extend(self.online.iter().cloned());
                 self.set_status("已添加到播放队列。");
-                self.save();
+                self.save_soon();
             }
             Some(1) => self.edit_playlist(netease::Edit::Follow(origin, true), false),
             Some(2) => self.edit_playlist(netease::Edit::Follow(origin, false), false),
@@ -1362,7 +1397,7 @@ impl App {
         } else {
             self.set_status("已取消收藏。");
         }
-        self.save();
+        self.save_soon();
         self.refresh_detail_likes();
         self.render_search();
         self.refresh_player();
@@ -1934,6 +1969,7 @@ impl App {
     }
 
     unsafe fn tick(&mut self) {
+        self.flush_save();
         if self.player.as_ref().is_some_and(Player::finished) {
             self.move_queue(true, true);
         }
@@ -2024,7 +2060,7 @@ impl App {
                         format!("已添加 {added} 首歌曲。")
                     });
                     if added > 0 {
-                        self.save();
+                        self.save_soon();
                     }
                     if self.screen == View::Library {
                         self.render_sections();
@@ -2724,7 +2760,7 @@ impl App {
                         }
                     }
                     self.refresh_player();
-                    self.save();
+                    self.save_soon();
                 }
                 return;
             }
@@ -2809,7 +2845,7 @@ impl App {
         self.ui.theme(preferences.appearance, preferences.accent);
         self.update_lyrics(true);
         self.register_shortcuts();
-        self.save();
+        self.save_soon();
     }
 
     unsafe fn register_shortcuts(&mut self) {
@@ -2855,7 +2891,7 @@ impl App {
         if let Some(player) = &mut self.player {
             player.set_volume(volume);
         }
-        self.save();
+        self.save_soon();
     }
 
     unsafe fn scroll_volume(&mut self, delta: i32) {
@@ -3520,5 +3556,25 @@ mod tests {
         assert_eq!(queue.step(true, true, Mode::Loop), Some(0));
         assert_eq!(queue.step(true, true, Mode::Repeat), Some(1));
         assert_eq!(queue.step(true, true, Mode::Shuffle), Some(0));
+    }
+
+    #[test]
+    fn save_timer_holds_writes_until_the_debounce_window_ends() {
+        let mut timer = SaveTimer::default();
+        let start = Instant::now();
+        assert!(!timer.due(start));
+
+        timer.touch(start);
+        assert!(!timer.due(start + Duration::from_millis(399)));
+        assert!(timer.due(start + SAVE_DELAY));
+        assert!(timer.due(start + Duration::from_secs(5)));
+
+        let later = start + Duration::from_millis(100);
+        timer.touch(later);
+        assert!(!timer.due(start + Duration::from_millis(450)));
+        assert!(timer.due(later + SAVE_DELAY));
+
+        timer.clear();
+        assert!(!timer.due(later + SAVE_DELAY));
     }
 }
