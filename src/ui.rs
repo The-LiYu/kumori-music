@@ -39,7 +39,7 @@ use windows_sys::Win32::{
         },
         Gdi::*,
     },
-    System::{Com::*, LibraryLoader::GetModuleHandleW, SystemServices::*},
+    System::{Com::*, LibraryLoader::GetModuleHandleW, SystemServices::*, Threading::*},
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
@@ -47,6 +47,7 @@ const WORK: u32 = WM_APP + 1;
 const SEEK_CANCEL: u32 = 0xfffe;
 const TRAY: u32 = WM_APP + 2;
 const MEDIA: u32 = WM_APP + 3;
+const ACTIVATE: u32 = WM_APP + 4;
 const TIMER: usize = 1;
 const QR_TIMER: usize = 2;
 const LYRICS_FOLLOW_TIMER: usize = 4;
@@ -3270,6 +3271,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 _ => {}
             },
             WORK => app.drain(),
+            ACTIVATE => app.restore(),
             TRAY => match lp as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => app.restore(),
                 WM_RBUTTONUP => {
@@ -3337,6 +3339,14 @@ pub fn run() {
             .with(|slot| slot.set(RegisterWindowMessageW(windows_sys::w!("TaskbarCreated"))));
         let instance = GetModuleHandleW(null());
         let class = windows_sys::w!("Qingyin.MainWindow");
+        let guard = CreateMutexW(null(), 0, windows_sys::w!("Local\\KumoriMusic.SingleInstance"));
+        if !guard.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            let running = FindWindowW(class, null());
+            if !running.is_null() {
+                PostMessageW(running, ACTIVATE, 0, 0);
+            }
+            return;
+        }
         let icon = LoadIconW(instance, 101usize as *const u16);
         let definition = WNDCLASSW {
             style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
