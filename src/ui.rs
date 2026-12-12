@@ -247,7 +247,7 @@ enum Work {
     CollectionBatch(u64, music::Result<Vec<Track>>),
     CollectionComplete(u64),
     CloudLikes(u64, music::Result<HashSet<u64>>),
-    Audio(u64, std::result::Result<File, music::AudioError>),
+    Audio(u64, std::result::Result<music::Audio, music::AudioError>),
     Lyrics(u64, Vec<LyricLine>),
     Qr(u64, music::Result<(String, qrcode::QrCode)>),
     QrState(u64, music::Result<QrCheck>),
@@ -1457,6 +1457,7 @@ impl App {
         let session = self.session.clone();
         let quality = self.library.preferences.quality;
         let cache = music::Cache::new(&self.state_file, self.library.preferences.cache_mib);
+        let stream = self.restore_at == 0;
         self.send_work(move |tx, hwnd| match &lyric_origin {
             Origin::Local(path) => {
                 complete(
@@ -1481,16 +1482,23 @@ impl App {
                     )
                 });
                 let user_id = session.as_ref().map_or(0, Session::id);
+                let keep = music::Keep {
+                    cache: cache.clone(),
+                    user: user_id,
+                    song: id,
+                    quality,
+                };
                 let audio = if let Some(file) = cache.open(user_id, id, quality) {
-                    Ok(file)
+                    Ok(music::Audio::ready(file))
                 } else {
-                    get_online_audio(&track, id, &pending, session.as_ref(), quality).map(
-                        |mut file| {
-                            if !pending.load(Ordering::Relaxed) {
-                                let _ = cache.put(&mut file, user_id, id, quality);
-                            }
-                            file
-                        },
+                    get_online_audio(
+                        &track,
+                        id,
+                        &pending,
+                        session.as_ref(),
+                        quality,
+                        stream,
+                        keep,
                     )
                 };
                 complete(tx, hwnd, Work::Audio(generation, audio));
@@ -2972,26 +2980,47 @@ impl App {
 fn get_online_audio(
     track: &Track,
     id: u64,
-    cancelled: &AtomicBool,
+    cancelled: &Arc<AtomicBool>,
     session: Option<&Session>,
     quality: Quality,
-) -> std::result::Result<File, music::AudioError> {
-    let Some(session) = session else {
-        return music::open_track(track, cancelled, None);
-    };
-    let account = match netease::stream(session, id, quality) {
-        Ok(Some(url)) => music::open_track(track, cancelled, Some(&url)),
-        Ok(None) => Err(music::AudioError::Unavailable),
-        Err(error) => Err(music::AudioError::Other(error)),
-    };
-    match account {
-        Ok(file) => Ok(file),
-        Err(account_error) => match music::open_track(track, cancelled, None) {
-            Ok(file) => Ok(file),
-            Err(music::AudioError::Unavailable) => Err(account_error),
-            Err(error) => Err(error),
-        },
+    stream: bool,
+    keep: music::Keep,
+) -> std::result::Result<music::Audio, music::AudioError> {
+    let mut account = None;
+    if let Some(session) = session {
+        match netease::stream(session, id, quality) {
+            Ok(Some(url)) => match fetch(track, cancelled, Some(&url), stream, &keep) {
+                Ok(audio) => return Ok(audio),
+                Err(error) => account = Some(error),
+            },
+            Ok(None) => account = Some(music::AudioError::Unavailable),
+            Err(error) => account = Some(music::AudioError::Other(error)),
+        }
     }
+    match fetch(track, cancelled, None, stream, &keep) {
+        Ok(audio) => Ok(audio),
+        Err(music::AudioError::Unavailable) => {
+            Err(account.unwrap_or(music::AudioError::Unavailable))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn fetch(
+    track: &Track,
+    cancelled: &Arc<AtomicBool>,
+    direct: Option<&str>,
+    stream: bool,
+    keep: &music::Keep,
+) -> std::result::Result<music::Audio, music::AudioError> {
+    if stream {
+        return music::stream_track(track, cancelled, direct, Some(keep.clone()));
+    }
+    let mut audio = music::open_track(track, cancelled, direct)?;
+    if !cancelled.load(Ordering::Relaxed) {
+        audio.remember(keep);
+    }
+    Ok(audio)
 }
 
 fn valid_phone(phone: &str) -> bool {

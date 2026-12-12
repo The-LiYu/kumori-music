@@ -6,12 +6,14 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{BufReader, Read, Seek, SeekFrom, Write},
+    os::windows::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 use url::Url;
 
@@ -694,24 +696,179 @@ impl From<&str> for AudioError {
     }
 }
 
-pub fn open_track(
-    track: &Track,
-    cancelled: &AtomicBool,
-    stream: Option<&str>,
-) -> std::result::Result<File, AudioError> {
-    let id = match &track.origin {
-        Origin::Local(path) => {
-            return File::open(path).map_err(|_| "无法打开文件，文件可能已移动。".into());
+const AUDIO_LIMIT: u64 = 96 * 1024 * 1024;
+const STREAM_HEAD: u64 = 192 * 1024;
+
+pub enum Audio {
+    Ready(File),
+    Live(Live),
+}
+
+impl Audio {
+    pub fn ready(file: File) -> Self {
+        Self::Ready(file)
+    }
+
+    fn fresh(&self) -> std::io::Result<Self> {
+        Ok(match self {
+            Self::Ready(file) => {
+                let mut handle = file.try_clone()?;
+                handle.seek(SeekFrom::Start(0))?;
+                Self::Ready(handle)
+            }
+            Self::Live(live) => Self::Live(live.fresh()),
+        })
+    }
+
+    fn buffering(&self) -> bool {
+        matches!(self, Self::Live(live) if !live.complete())
+    }
+
+    pub fn remember(&mut self, keep: &Keep) {
+        if let Self::Ready(file) = self {
+            if file.rewind().is_ok() {
+                let _ = keep.cache.put(file, keep.user, keep.song, keep.quality);
+            }
         }
+    }
+}
+
+impl Read for Audio {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Ready(file) => file.read(buffer),
+            Self::Live(live) => live.read(buffer),
+        }
+    }
+}
+
+impl Seek for Audio {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::Ready(file) => file.seek(from),
+            Self::Live(live) => live.seek(from),
+        }
+    }
+}
+
+struct LiveInner {
+    len: u64,
+    done: bool,
+    failed: bool,
+}
+
+struct LiveState {
+    inner: Mutex<LiveInner>,
+    ready: Condvar,
+}
+
+impl LiveState {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LiveInner> {
+        self.inner.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn snapshot(&self) -> (u64, bool, bool) {
+        let inner = self.lock();
+        (inner.len, inner.done, inner.failed)
+    }
+
+    fn grow(&self, len: u64) {
+        self.lock().len = len;
+        self.ready.notify_all();
+    }
+
+    fn finish(&self) {
+        self.lock().done = true;
+        self.ready.notify_all();
+    }
+
+    fn fail(&self) {
+        self.lock().failed = true;
+        self.ready.notify_all();
+    }
+}
+
+pub struct Live {
+    file: Arc<File>,
+    state: Arc<LiveState>,
+    pos: u64,
+    total: Option<u64>,
+}
+
+impl Live {
+    fn fresh(&self) -> Self {
+        Self {
+            file: Arc::clone(&self.file),
+            state: Arc::clone(&self.state),
+            pos: 0,
+            total: self.total,
+        }
+    }
+
+    fn complete(&self) -> bool {
+        let (_, done, failed) = self.state.snapshot();
+        done || failed
+    }
+
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let (len, done, failed) = self.state.snapshot();
+            if self.pos < len {
+                let want = (len - self.pos).min(buffer.len() as u64) as usize;
+                let count = self.file.seek_read(&mut buffer[..want], self.pos)?;
+                if count == 0 {
+                    return Ok(0);
+                }
+                self.pos += count as u64;
+                return Ok(count);
+            }
+            if failed {
+                return Err(std::io::Error::other("音频下载中断。"));
+            }
+            if done {
+                return Ok(0);
+            }
+            let guard = self.state.lock();
+            let _ = self
+                .state
+                .ready
+                .wait_timeout(guard, Duration::from_millis(200));
+        }
+    }
+
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        let target = match from {
+            SeekFrom::Start(offset) => offset as i64,
+            SeekFrom::Current(offset) => self.pos as i64 + offset,
+            SeekFrom::End(offset) => match self.total {
+                Some(total) => total as i64 + offset,
+                None => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "音频长度未知。",
+                    ));
+                }
+            },
+        };
+        self.pos = target.max(0) as u64;
+        Ok(self.pos)
+    }
+}
+
+fn request_audio(
+    track: &Track,
+    direct: Option<&str>,
+) -> std::result::Result<ureq::Response, AudioError> {
+    let id = match &track.origin {
         Origin::NetEase(id) => id,
         _ => return Err("请选择可播放的歌曲。".into()),
     };
-    if cancelled.load(Ordering::Relaxed) {
-        return Err("已取消播放。".into());
-    }
     let http = agent();
-    let request = if let Some(stream) = stream {
-        http.get(stream)
+    let request = if let Some(direct) = direct {
+        http.get(direct)
     } else {
         http.get(&format!("{NETEASE}/song/media/outer/url"))
             .query("id", &format!("{id}.mp3"))
@@ -730,7 +887,23 @@ pub fn open_track(
     {
         return Err(AudioError::Unavailable);
     }
-    const LIMIT: u64 = 96 * 1024 * 1024;
+    Ok(response)
+}
+
+pub fn open_track(
+    track: &Track,
+    cancelled: &AtomicBool,
+    direct: Option<&str>,
+) -> std::result::Result<Audio, AudioError> {
+    if let Origin::Local(path) = &track.origin {
+        return File::open(path)
+            .map(Audio::ready)
+            .map_err(|_| "无法打开文件，文件可能已移动。".into());
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("已取消播放。".into());
+    }
+    let response = request_audio(track, direct)?;
     let mut received = 0;
     let mut reader = response.into_reader();
     let mut file = tempfile::tempfile().map_err(|_| "无法创建临时音频文件。")?;
@@ -742,10 +915,10 @@ pub fn open_track(
                 return Err(AudioError::Unavailable);
             }
             file.rewind().map_err(|_| "无法读取临时音频。")?;
-            return Ok(file);
+            return Ok(Audio::ready(file));
         }
         received += count as u64;
-        if received > LIMIT {
+        if received > AUDIO_LIMIT {
             return Err("在线音频超过了 96 MB 的单曲缓存上限。".into());
         }
         file.write_all(&chunk[..count])
@@ -754,11 +927,125 @@ pub fn open_track(
     Err("已取消播放。".into())
 }
 
+#[derive(Clone)]
+pub struct Keep {
+    pub cache: Cache,
+    pub user: u64,
+    pub song: u64,
+    pub quality: Quality,
+}
+
+pub fn stream_track(
+    track: &Track,
+    cancelled: &Arc<AtomicBool>,
+    direct: Option<&str>,
+    keep: Option<Keep>,
+) -> std::result::Result<Audio, AudioError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("已取消播放。".into());
+    }
+    let response = request_audio(track, direct)?;
+    let total = response
+        .header("Content-Length")
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    if total.is_some_and(|len| len > AUDIO_LIMIT) {
+        return Err("在线音频超过了 96 MB 的单曲缓存上限。".into());
+    }
+    let write = tempfile::tempfile().map_err(|_| "无法创建临时音频文件。")?;
+    let read = Arc::new(write.try_clone().map_err(|_| "无法创建临时音频文件。")?);
+    let state = Arc::new(LiveState {
+        inner: Mutex::new(LiveInner {
+            len: 0,
+            done: false,
+            failed: false,
+        }),
+        ready: Condvar::new(),
+    });
+    {
+        let state = Arc::clone(&state);
+        let cancelled = Arc::clone(cancelled);
+        thread::spawn(move || {
+            let mut reader = response.into_reader();
+            let mut chunk = vec![0; 32 * 1024];
+            let mut offset = 0;
+            loop {
+                if cancelled.load(Ordering::Relaxed) {
+                    state.fail();
+                    return;
+                }
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        if offset + count as u64 > AUDIO_LIMIT
+                            || write.seek_write(&chunk[..count], offset).is_err()
+                        {
+                            state.fail();
+                            return;
+                        }
+                        offset += count as u64;
+                        state.grow(offset);
+                    }
+                    Err(_) => {
+                        state.fail();
+                        return;
+                    }
+                }
+            }
+            if offset == 0 {
+                state.fail();
+                return;
+            }
+            state.finish();
+            if let Some(keep) = keep {
+                let mut handle = write;
+                if handle.rewind().is_ok() {
+                    let _ = keep.cache.put(&mut handle, keep.user, keep.song, keep.quality);
+                }
+            }
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (len, done, failed) = state.snapshot();
+        if failed {
+            return Err("音频下载中断。".into());
+        }
+        if len >= total.unwrap_or(STREAM_HEAD).min(STREAM_HEAD) || done {
+            break;
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("已取消播放。".into());
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if state.snapshot().0 == 0 {
+        return Err(AudioError::Unavailable);
+    }
+    Ok(Audio::Live(Live {
+        file: read,
+        state,
+        pos: 0,
+        total,
+    }))
+}
+
 static CACHE_LOCK: Mutex<()> = Mutex::new(());
 
 pub struct Cache {
     folder: PathBuf,
     limit: u64,
+}
+
+impl Clone for Cache {
+    fn clone(&self) -> Self {
+        Self {
+            folder: self.folder.clone(),
+            limit: self.limit,
+        }
+    }
 }
 
 impl Cache {
@@ -848,10 +1135,11 @@ struct Active {
     sink: Sink,
     _stream: OutputStream,
     base: Duration,
+    paused: bool,
 }
 
 pub struct Player {
-    file: File,
+    audio: Audio,
     active: Option<Active>,
     pub duration: Duration,
     position: Duration,
@@ -871,14 +1159,14 @@ pub fn output_devices() -> Vec<String> {
 
 impl Player {
     pub fn open(
-        file: File,
+        audio: Audio,
         duration_hint: u64,
         volume: i32,
         position: u64,
         device: Option<String>,
     ) -> Result<Self> {
         let mut player = Self {
-            file,
+            audio,
             active: None,
             duration: Duration::from_millis(duration_hint),
             position: Duration::from_millis(position),
@@ -889,18 +1177,22 @@ impl Player {
         Ok(player)
     }
 
-    fn decoder(&mut self) -> Result<Decoder<BufReader<File>>> {
-        self.file
-            .seek(SeekFrom::Start(0))
-            .and_then(|_| self.file.try_clone())
+    fn decoder(&mut self) -> Result<Decoder<BufReader<Audio>>> {
+        self.audio
+            .fresh()
+            .map(BufReader::new)
             .map_err(|_| "无法读取音频文件。".to_owned())
-            .and_then(|file| {
-                Decoder::try_from(file).map_err(|error| format!("无法解码此文件（{error}）。"))
+            .and_then(|audio| {
+                Decoder::try_from(audio).map_err(|error| format!("无法解码此文件（{error}）。"))
             })
     }
 
     pub fn resume(&mut self) -> Result<()> {
-        if self.active.is_some() {
+        if let Some(active) = self.active.as_mut() {
+            if active.paused {
+                active.sink.play();
+                active.paused = false;
+            }
             return Ok(());
         }
         let mut decoder = self.decoder()?;
@@ -936,6 +1228,7 @@ impl Player {
             sink,
             _stream: stream,
             base: self.position,
+            paused: false,
         });
         Ok(())
     }
@@ -953,21 +1246,33 @@ impl Player {
     }
 
     pub fn pause(&mut self) {
+        if self.audio.buffering()
+            && let Some(active) = self.active.as_mut()
+        {
+            active.sink.pause();
+            active.paused = true;
+            return;
+        }
         self.position = self.position();
         self.active = None;
     }
 
     pub fn playing(&self) -> bool {
-        self.active.is_some()
+        self.active
+            .as_ref()
+            .is_some_and(|active| !active.paused)
     }
 
     pub fn finished(&self) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|active| active.sink.empty())
+            .is_some_and(|active| !active.paused && active.sink.empty())
     }
 
     pub fn seek(&mut self, position: Duration) -> Result<()> {
+        if self.audio.buffering() {
+            return Err("音频仍在缓冲，稍后再定位。".to_owned());
+        }
         if let Some(active) = &mut self.active {
             // Sink remembers the underlying source position after a seek.
             active
@@ -990,6 +1295,9 @@ impl Player {
     pub fn set_device(&mut self, device: Option<String>) -> Result<()> {
         if self.device == device {
             return Ok(());
+        }
+        if self.audio.buffering() && self.playing() {
+            return Err("音频仍在缓冲，请稍后再切换输出设备。".to_owned());
         }
         let playing = self.playing();
         if playing {
@@ -1082,5 +1390,149 @@ mod tests {
         assert_eq!(lines[1].spans[1].romaji, "wa");
         assert_eq!(lines[2].spans[0].romaji, "");
         assert_eq!(lines[2].spans.last().unwrap().kana, "ふたり");
+    }
+
+    #[test]
+    fn streams_growing_audio_and_reports_the_end() {
+        let file = tempfile::tempfile().expect("temp file");
+        let writer = file.try_clone().expect("clone");
+        let state = Arc::new(LiveState {
+            inner: Mutex::new(LiveInner {
+                len: 0,
+                done: false,
+                failed: false,
+            }),
+            ready: Condvar::new(),
+        });
+        let mut audio = Audio::Live(Live {
+            file: Arc::new(file),
+            state: Arc::clone(&state),
+            pos: 0,
+            total: Some(8),
+        });
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            writer.seek_write(b"abcd", 0).expect("write head");
+            state.grow(4);
+            thread::sleep(Duration::from_millis(50));
+            writer.seek_write(b"efgh", 4).expect("write tail");
+            state.grow(8);
+            state.finish();
+        });
+        let mut whole = Vec::new();
+        audio.read_to_end(&mut whole).expect("read stream");
+        worker.join().expect("writer");
+        assert_eq!(whole, b"abcdefgh");
+        assert_eq!(audio.seek(SeekFrom::Start(2)).expect("rewind"), 2);
+        let mut part = [0; 2];
+        audio.read_exact(&mut part).expect("read tail");
+        assert_eq!(&part, b"cd");
+        assert_eq!(audio.seek(SeekFrom::End(0)).expect("end"), 8);
+        let mut rest = [0; 4];
+        assert_eq!(audio.read(&mut rest).expect("eof"), 0);
+    }
+
+    #[test]
+    #[ignore = "touches the network"]
+    fn streams_a_real_song_over_the_network() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut started = None;
+        for id in [347230u64, 1901371647, 1330348068, 186016] {
+            let track = Track {
+                origin: Origin::NetEase(id),
+                name: String::new(),
+                artist: String::new(),
+                album: String::new(),
+                milliseconds: 240_000,
+                art: None,
+                artists: Vec::new(),
+                album_id: None,
+            };
+            let watch = Instant::now();
+            match stream_track(&track, &cancelled, None, None) {
+                Ok(audio) => {
+                    eprintln!("id {id}: first bytes after {:?}", watch.elapsed());
+                    started = Some((id, audio));
+                    break;
+                }
+                Err(error) => eprintln!("id {id}: {error:?}"),
+            }
+        }
+        let Some((id, audio)) = started else {
+            panic!("no playable track");
+        };
+        let mut decoder = Decoder::try_from(BufReader::new(audio)).expect("decoder");
+        let mut samples = 0;
+        let watch = Instant::now();
+        while samples < 44_100 * 2 * 3 {
+            match decoder.next() {
+                Some(_) => samples += 1,
+                None => break,
+            }
+        }
+        eprintln!(
+            "id {id}: {samples} samples in {:?}, duration {:?}",
+            watch.elapsed(),
+            decoder.total_duration()
+        );
+        assert!(samples > 44_100 * 2);
+    }
+
+    #[test]
+    fn decodes_wav_from_a_growing_file() {
+        const RATE: u32 = 8_000;
+        const SAMPLES: u32 = 8_000;
+        let mut wav = Vec::new();
+        let data = SAMPLES * 2;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&RATE.to_le_bytes());
+        wav.extend_from_slice(&(RATE * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data.to_le_bytes());
+        for index in 0..SAMPLES {
+            let value = (index as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin();
+            wav.extend_from_slice(&((value * 8000.0) as i16).to_le_bytes());
+        }
+        let file = tempfile::tempfile().expect("temp file");
+        let writer = file.try_clone().expect("clone");
+        let state = Arc::new(LiveState {
+            inner: Mutex::new(LiveInner {
+                len: 0,
+                done: false,
+                failed: false,
+            }),
+            ready: Condvar::new(),
+        });
+        let audio = Audio::Live(Live {
+            file: Arc::new(file),
+            state: Arc::clone(&state),
+            pos: 0,
+            total: Some(wav.len() as u64),
+        });
+        let voice = wav.clone();
+        let worker = thread::spawn(move || {
+            let mut offset = 0;
+            for chunk in voice.chunks(1024) {
+                writer
+                    .seek_write(chunk, offset as u64)
+                    .expect("write chunk");
+                offset += chunk.len();
+                state.grow(offset as u64);
+                thread::sleep(Duration::from_millis(2));
+            }
+            state.finish();
+        });
+        let decoded: usize = Decoder::try_from(BufReader::new(audio))
+            .expect("decoder")
+            .count();
+        worker.join().expect("writer");
+        assert_eq!(decoded, SAMPLES as usize);
     }
 }
