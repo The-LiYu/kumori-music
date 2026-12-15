@@ -1,18 +1,42 @@
-//! The small avatar menu is an owned Win32 popup, not a blocking OS menu.
+//! Themed non-blocking Win32 dropdowns for the avatar, library and detail pages.
 //! Its rows remain real buttons for tab focus and assistive technology.
 use super::*;
 
-const CLASS: windows_sys::core::PCWSTR = windows_sys::w!("KumoriAccountMenu");
+const CLASS: windows_sys::core::PCWSTR = windows_sys::w!("KumoriThemedMenu");
 const FRAME: usize = 1;
-const WIDTH: i32 = 206;
 const ROW: i32 = 38;
 const HEADER: i32 = 36;
 const PAD: i32 = 8;
-const ITEMS: [(i32, &str, &str); 3] = [
-    (SETTINGS, "设置", "\u{e713}"),
-    (ACCOUNT, "登录", "\u{e77b}"),
-    (AUTH_LOGOUT, "退出登录", "\u{f3b1}"),
-];
+const SEPARATOR: i32 = 8;
+
+#[derive(Clone, Copy)]
+pub(super) struct Item {
+    pub id: i32,
+    pub label: &'static str,
+    pub glyph: &'static str,
+    pub divider: bool,
+    pub checked: bool,
+    pub enabled: bool,
+}
+
+impl Item {
+    pub fn new(id: i32, label: &'static str, glyph: &'static str) -> Self {
+        Self {
+            id,
+            label,
+            glyph,
+            divider: false,
+            checked: false,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Contents {
+    title: &'static str,
+    items: Vec<Item>,
+}
 
 #[derive(Clone, Copy)]
 struct Popup {
@@ -23,7 +47,7 @@ struct Popup {
     left: i32,
     top: i32,
     direction: i32,
-    connected: bool,
+    row_height: i32,
     keyboard: bool,
     motion: bool,
     closing: bool,
@@ -36,10 +60,6 @@ struct Popup {
 impl Popup {
     fn px(self, n: i32) -> i32 {
         n * self.dpi / 96
-    }
-
-    fn len(self) -> usize {
-        if self.connected { 3 } else { 2 }
     }
 
     fn opacity(self) -> (f64, bool) {
@@ -56,13 +76,42 @@ impl Popup {
 
 thread_local! {
     static POPUP: Cell<Option<Popup>> = const { Cell::new(None) };
+    static CONTENTS: RefCell<Contents> = RefCell::new(Contents::default());
 }
 
 fn popup(hwnd: HWND) -> Option<Popup> {
     POPUP.get().filter(|menu| menu.hwnd == hwnd)
 }
 
-pub(super) unsafe fn open(owner: HWND, anchor: HWND, connected: bool) {
+pub(super) unsafe fn open_profile(owner: HWND, anchor: HWND, connected: bool) {
+    let mut items = vec![
+        Item::new(SETTINGS, "设置", "\u{e713}"),
+        Item::new(
+            ACCOUNT,
+            if connected {
+                "网易云账号"
+            } else {
+                "登录"
+            },
+            "\u{e77b}",
+        ),
+    ];
+    if connected {
+        items.push(Item::new(AUTH_LOGOUT, "退出登录", "\u{f3b1}"));
+    }
+    open(owner, anchor, "账号与设置", 206, items);
+}
+
+pub(super) unsafe fn open(
+    owner: HWND,
+    anchor: HWND,
+    title: &'static str,
+    width: i32,
+    items: Vec<Item>,
+) {
+    if items.is_empty() {
+        return;
+    }
     if let Some(menu) = POPUP.get() {
         if !menu.closing {
             close(menu, 0, true);
@@ -93,29 +142,41 @@ pub(super) unsafe fn open(owner: HWND, anchor: HWND, connected: bool) {
     }
     let dpi = GetDpiForWindow(owner).max(96) as i32;
     let p = |n: i32| n * dpi / 96;
-    let w = p(WIDTH);
-    let h = p(HEADER + ROW * if connected { 3 } else { 2 } + PAD);
+    let mut w = p(width);
+    let non_rows =
+        p(HEADER + PAD) + items.iter().filter(|item| item.divider).count() as i32 * p(SEPARATOR);
+    let rows = items.len() as i32;
+    let mut row_height = p(ROW);
     let monitor = MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST);
     let mut monitor_info: MONITORINFO = zeroed();
     monitor_info.cbSize = size_of::<MONITORINFO>() as u32;
-    let mut left = bounds.right - w;
     let mut top = bounds.bottom + p(7);
     let mut direction = 1;
     if GetMonitorInfoW(monitor, &mut monitor_info) != 0 {
         let area = monitor_info.rcWork;
+        w = w.min(area.right - area.left);
+        row_height = row_height.min(((area.bottom - area.top - non_rows - p(8)) / rows).max(12));
+    }
+    let h = row_height * rows + non_rows;
+    let mut left = bounds.right - w;
+    let area = monitor_info.rcWork;
+    if area.right > area.left {
         left = left.clamp(area.left, (area.right - w).max(area.left));
         if top + h > area.bottom && bounds.top - p(7) - h >= area.top {
             top = bounds.top - p(7) - h;
             direction = -1;
         }
-        top = top.clamp(area.top, (area.bottom - h).max(area.top));
+        top = top.clamp(
+            area.top + p(4),
+            (area.bottom - h - p(4)).max(area.top + p(4)),
+        );
     }
     let motion = client_motion_enabled();
     let start_y = if motion { top - direction * p(5) } else { top };
     let hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         CLASS,
-        windows_sys::w!("账号与设置"),
+        wide(title).as_ptr(),
         WS_POPUP | WS_CLIPCHILDREN,
         left,
         start_y,
@@ -137,7 +198,7 @@ pub(super) unsafe fn open(owner: HWND, anchor: HWND, connected: bool) {
         left,
         top,
         direction,
-        connected,
+        row_height,
         keyboard: KEYBOARD_FOCUS.get(),
         motion,
         closing: false,
@@ -152,23 +213,27 @@ pub(super) unsafe fn open(owner: HWND, anchor: HWND, connected: bool) {
         DeleteObject(shape);
     }
 
-    for (index, &(id, label, _)) in ITEMS[..menu.len()].iter().enumerate() {
-        let label = if connected && id == ACCOUNT {
-            "网易云账号"
-        } else {
-            label
-        };
+    let first = items.iter().find(|item| item.enabled).map(|item| item.id);
+    CONTENTS.with_borrow_mut(|contents| {
+        contents.title = title;
+        contents.items.clone_from(&items);
+    });
+    let mut y = p(HEADER);
+    for item in &items {
+        if item.divider {
+            y += p(SEPARATOR);
+        }
         let button = CreateWindowExW(
             0,
             windows_sys::w!("BUTTON"),
-            wide(label).as_ptr(),
+            wide(item.label).as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
             p(PAD),
-            p(HEADER + index as i32 * ROW),
+            y,
             w - 2 * p(PAD),
-            p(ROW),
+            row_height,
             hwnd,
-            id as HMENU,
+            item.id as HMENU,
             instance,
             null(),
         );
@@ -176,13 +241,17 @@ pub(super) unsafe fn open(owner: HWND, anchor: HWND, connected: bool) {
             DestroyWindow(hwnd);
             return;
         }
+        EnableWindow(button, item.enabled as i32);
         SetWindowSubclass(button, Some(button_proc), 1, 0);
+        y += row_height;
     }
 
     // Seed alpha before showing: no rectangle flashes when the popup opens.
     SetLayeredWindowAttributes(hwnd, 0, if menu.motion { 12 } else { 255 }, LWA_ALPHA);
     ShowWindow(hwnd, SW_SHOW);
-    SetFocus(GetDlgItem(hwnd, SETTINGS));
+    if let Some(id) = first {
+        SetFocus(GetDlgItem(hwnd, id));
+    }
     if menu.motion && SetTimer(hwnd, FRAME, 15, None) == 0 {
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         SetWindowPos(
@@ -229,6 +298,48 @@ unsafe fn finish(menu: Popup) {
     }
 }
 
+fn item(id: i32) -> Option<Item> {
+    CONTENTS.with_borrow(|contents| contents.items.iter().find(|item| item.id == id).copied())
+}
+
+fn enabled(id: i32) -> bool {
+    item(id).is_some_and(|item| item.enabled)
+}
+
+fn next_item(selected: i32, key: u16, shift: bool) -> Option<i32> {
+    CONTENTS.with_borrow(|contents| {
+        let items: Vec<_> = contents
+            .items
+            .iter()
+            .filter(|item| item.enabled)
+            .map(|item| item.id)
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        let current = items.iter().position(|id| *id == selected);
+        let first = match key {
+            VK_END | VK_UP => false,
+            VK_TAB => !shift,
+            _ => true,
+        };
+        let next = match (key, current) {
+            (VK_HOME, _) => 0,
+            (VK_END, _) => items.len() - 1,
+            (_, None) => {
+                if first {
+                    0
+                } else {
+                    items.len() - 1
+                }
+            }
+            (_, Some(index)) if first => (index + 1) % items.len(),
+            (_, Some(index)) => (index + items.len() - 1) % items.len(),
+        };
+        Some(items[next])
+    })
+}
+
 pub(in crate::ui) unsafe fn dispatch(message: &MSG) -> bool {
     let Some(mut menu) = POPUP.get() else {
         return false;
@@ -246,7 +357,7 @@ pub(in crate::ui) unsafe fn dispatch(message: &MSG) -> bool {
         VK_ESCAPE | VK_MENU => close(menu, 0, true),
         VK_RETURN | VK_SPACE => {
             let id = GetDlgCtrlID(GetFocus());
-            if ITEMS[..menu.len()].iter().any(|item| item.0 == id) {
+            if enabled(id) {
                 close(menu, id, true);
             }
         }
@@ -254,19 +365,11 @@ pub(in crate::ui) unsafe fn dispatch(message: &MSG) -> bool {
             menu.keyboard = true;
             POPUP.set(Some(menu));
             let id = GetDlgCtrlID(GetFocus());
-            let slot = ITEMS[..menu.len()]
-                .iter()
-                .position(|item| item.0 == id)
-                .unwrap_or(0);
-            let index = match message.wParam as u16 {
-                VK_HOME => 0,
-                VK_END => menu.len() - 1,
-                VK_UP => (slot + menu.len() - 1) % menu.len(),
-                VK_TAB if GetKeyState(VK_SHIFT as i32) < 0 => (slot + menu.len() - 1) % menu.len(),
-                _ => (slot + 1) % menu.len(),
-            };
-            SetFocus(GetDlgItem(menu.hwnd, ITEMS[index].0));
-            InvalidateRect(GetFocus(), null(), 0);
+            if let Some(id) = next_item(id, message.wParam as u16, GetKeyState(VK_SHIFT as i32) < 0)
+            {
+                SetFocus(GetDlgItem(menu.hwnd, id));
+                InvalidateRect(GetFocus(), null(), 0);
+            }
         }
         _ => return false,
     }
@@ -283,6 +386,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     if msg == WM_NCDESTROY {
         if popup(hwnd).is_some() {
             POPUP.set(None);
+            CONTENTS.with_borrow_mut(|contents| *contents = Contents::default());
         }
         KillTimer(hwnd, FRAME);
     }
@@ -310,7 +414,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 VISUAL.with_borrow(|state| {
                     text(
                         dc,
-                        "账号与设置",
+                        CONTENTS.with_borrow(|contents| contents.title),
                         RECT {
                             left: p(15),
                             top: p(4),
@@ -322,20 +426,41 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         0,
                     );
                 });
+                CONTENTS.with_borrow(|contents| {
+                    let mut y = p(HEADER);
+                    for item in &contents.items {
+                        if item.divider {
+                            let top = y + p(SEPARATOR) / 2;
+                            fill(
+                                dc,
+                                &RECT {
+                                    left: p(16),
+                                    right: client.right - p(16),
+                                    top,
+                                    bottom: top + 1,
+                                },
+                                BORDER,
+                            );
+                            y += p(SEPARATOR);
+                        }
+                        y += menu.row_height;
+                    }
+                });
             });
             EndPaint(hwnd, &ps);
             0
         }
         WM_DRAWITEM if lp != 0 => {
             let draw = &*(lp as *const DRAWITEMSTRUCT);
-            let Some((_, _, glyph)) = ITEMS.iter().find(|item| item.0 == draw.CtlID as i32) else {
+            let Some(item) = item(draw.CtlID as i32) else {
                 return 0;
             };
             let r = draw.rcItem;
             let p = |v| menu.px(v);
-            let focus = draw.itemState & ODS_FOCUS != 0 && menu.keyboard;
-            let pressed = draw.itemState & ODS_SELECTED != 0;
-            let hover = POINTER.get() == draw.hwndItem;
+            let focus = item.enabled && draw.itemState & ODS_FOCUS != 0 && menu.keyboard;
+            let pressed = item.enabled && draw.itemState & ODS_SELECTED != 0;
+            let hover = item.enabled && POINTER.get() == draw.hwndItem;
+            let mid = (r.bottom - r.top) / 2;
             VISUAL.with_borrow(|state| {
                 fill(draw.hDC, &r, PANEL);
                 if focus || hover || pressed {
@@ -346,9 +471,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         draw.hDC,
                         RECT {
                             left: p(4),
-                            top: p(12),
+                            top: mid - p(6),
                             right: p(6),
-                            bottom: p(26),
+                            bottom: mid + p(6),
                         },
                         p(2),
                         PINK,
@@ -357,22 +482,28 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 draw_mark(
                     draw.hDC,
                     21,
-                    ROW / 2,
-                    15,
+                    mid * 96 / menu.dpi,
+                    15.min((r.bottom - r.top) * 96 / menu.dpi),
                     menu.dpi,
-                    glyph,
-                    if focus || hover { PINK } else { MUTED },
+                    if item.checked { "\u{e73e}" } else { item.glyph },
+                    if !item.enabled {
+                        DISABLED
+                    } else if focus || hover || item.checked {
+                        PINK
+                    } else {
+                        MUTED
+                    },
                 );
                 text(
                     draw.hDC,
-                    &value(draw.hwndItem),
+                    item.label,
                     RECT {
                         left: p(42),
                         right: r.right - p(12),
                         ..r
                     },
                     state.font,
-                    TEXT,
+                    if item.enabled { TEXT } else { DISABLED },
                     0,
                 );
             });
@@ -410,11 +541,36 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_COMMAND if lp != 0 && (wp >> 16) == BN_CLICKED as usize => {
             let id = wp as u16 as i32;
-            if ITEMS[..menu.len()].iter().any(|item| item.0 == id) {
+            if enabled(id) {
                 close(menu, id, true);
             }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_navigation_skips_disabled_actions_and_keeps_checked_actions() {
+        let first = Item::new(410, "第一项", "");
+        let mut skipped = Item::new(411, "不可用", "");
+        skipped.enabled = false;
+        skipped.divider = true;
+        let mut last = Item::new(412, "当前项", "");
+        last.checked = true;
+        CONTENTS.with_borrow_mut(|contents| contents.items = vec![first, skipped, last]);
+
+        assert_eq!(next_item(410, VK_DOWN, false), Some(412));
+        assert_eq!(next_item(412, VK_DOWN, false), Some(410));
+        assert_eq!(next_item(410, VK_TAB, true), Some(412));
+        assert_eq!(next_item(0, VK_UP, false), Some(412));
+        assert_eq!(next_item(412, VK_HOME, false), Some(410));
+        assert_eq!(next_item(410, VK_END, false), Some(412));
+        assert!(!enabled(411));
+        assert!(enabled(412));
     }
 }

@@ -6,10 +6,11 @@ pub(in crate::ui) const TIMER: usize = 6;
 const MAX_PIXELS: i64 = 9_000_000;
 const CLASS: windows_sys::core::PCWSTR = windows_sys::w!("Kumori.PageTransition");
 
-struct Snapshot {
-    dc: HDC,
+pub(super) struct Snapshot {
+    pub(super) dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
+    pub(super) size: SIZE,
 }
 
 impl Drop for Snapshot {
@@ -64,20 +65,21 @@ pub(in crate::ui) unsafe fn cancel_on_input(owner: HWND, message: u32) {
             | WM_APPCOMMAND
     ) {
         cancel(owner);
+        lyrics_transition::cancel(owner);
     }
 }
 
-unsafe fn snapshot(owner: HWND, bounds: RECT) -> Option<Snapshot> {
+pub(super) unsafe fn snapshot(owner: HWND, bounds: RECT) -> Option<Snapshot> {
     let reference = GetDC(owner); // Only for bitmap compatibility; no screen pixels are read.
     if reference.is_null() {
         return None;
     }
     let dc = CreateCompatibleDC(reference);
-    let bitmap = CreateCompatibleBitmap(
-        reference,
-        bounds.right - bounds.left,
-        bounds.bottom - bounds.top,
-    );
+    let size = SIZE {
+        cx: bounds.right - bounds.left,
+        cy: bounds.bottom - bounds.top,
+    };
+    let bitmap = CreateCompatibleBitmap(reference, size.cx, size.cy);
     ReleaseDC(owner, reference);
     if dc.is_null() || bitmap.is_null() {
         if !dc.is_null() {
@@ -94,7 +96,12 @@ unsafe fn snapshot(owner: HWND, bounds: RECT) -> Option<Snapshot> {
         DeleteDC(dc);
         return None;
     }
-    let frame = Snapshot { dc, bitmap, old };
+    let frame = Snapshot {
+        dc,
+        bitmap,
+        old,
+        size,
+    };
     SetViewportOrgEx(dc, -bounds.left, -bounds.top, null_mut());
     IntersectClipRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
     paint_to(dc, bounds, false);
@@ -145,33 +152,37 @@ unsafe fn snapshot(owner: HWND, bounds: RECT) -> Option<Snapshot> {
     Some(frame)
 }
 
+// The compositor sees the bitmap, screen position and opacity as one
+// update. In particular, the first upload is made while the window is hidden;
+// there is never a visible window waiting on WM_PAINT for its first pixels.
+unsafe fn upload(hwnd: HWND, image: &Snapshot, origin: POINT, opacity: u8) -> bool {
+    let source = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: opacity,
+        // GDI is drawing opaque RGB into this compatible bitmap. Its per-pixel
+        // alpha channel is not defined and must not be interpreted by DWM.
+        AlphaFormat: 0,
+    };
+    UpdateLayeredWindow(
+        hwnd,
+        null_mut(),
+        &origin,
+        &image.size,
+        image.dc,
+        &source,
+        0,
+        &blend,
+        ULW_ALPHA,
+    ) != 0
+}
+
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return 1,
         WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dest = BeginPaint(hwnd, &mut ps);
-            if let Some(image) =
-                (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Snapshot).as_ref()
-            {
-                let r = ps.rcPaint;
-                BitBlt(
-                    dest,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    image.dc,
-                    r.left,
-                    r.top,
-                    SRCCOPY,
-                );
-            }
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
         WM_NCDESTROY => {
             let image = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Snapshot;
             if !image.is_null() {
@@ -181,6 +192,41 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+unsafe fn new_window(owner: HWND, origin: POINT, size: SIZE) -> HWND {
+    let instance = GetModuleHandleW(null());
+    if !REGISTERED.get() {
+        let class = WNDCLASSW {
+            hInstance: instance,
+            lpfnWndProc: Some(procedure),
+            lpszClassName: CLASS,
+            ..zeroed()
+        };
+        if RegisterClassW(&class) == 0 {
+            // A second test/UI thread may have registered the same class.
+            let mut existing = WNDCLASSW::default();
+            if GetClassInfoW(instance, CLASS, &mut existing) == 0 {
+                return null_mut();
+            }
+        }
+        REGISTERED.set(true);
+    }
+
+    CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        CLASS,
+        null(),
+        WS_POPUP,
+        origin.x,
+        origin.y,
+        size.cx,
+        size.cy,
+        owner,
+        null_mut(),
+        instance,
+        null(),
+    )
 }
 
 pub(super) unsafe fn begin(owner: HWND, whole_client: bool) {
@@ -226,56 +272,32 @@ pub(super) unsafe fn begin(owner: HWND, whole_client: bool) {
     let Some(image) = snapshot(owner, bounds) else {
         return;
     };
-    let instance = GetModuleHandleW(null());
-    if !REGISTERED.get() {
-        let class = WNDCLASSW {
-            hInstance: instance,
-            lpfnWndProc: Some(procedure),
-            lpszClassName: CLASS,
-            ..zeroed()
-        };
-        if RegisterClassW(&class) == 0 {
-            return;
-        }
-        REGISTERED.set(true);
-    }
-
     let mut origin = POINT {
         x: bounds.left,
         y: bounds.top,
     };
-    ClientToScreen(owner, &mut origin);
-    let hwnd = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-        CLASS,
-        null(),
-        WS_POPUP,
-        origin.x,
-        origin.y,
-        width,
-        height,
-        owner,
-        null_mut(),
-        instance,
-        null(),
-    );
+    if ClientToScreen(owner, &mut origin) == 0 {
+        return;
+    }
+    let hwnd = new_window(owner, origin, image.size);
     if hwnd.is_null() {
         return;
     }
-    SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(image)) as isize);
-    if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0
-        || SetTimer(owner, TIMER, 16, None) == 0
-    {
+    // Old pixels must be fully opaque and at their exact old screen position
+    // before they are allowed to cover the live page.
+    let first = visual_metrics::page_motion(Duration::ZERO, dpi);
+    if !upload(hwnd, &image, origin, first.0) || SetTimer(owner, TIMER, 16, None) == 0 {
         DestroyWindow(hwnd);
         return;
     }
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(image)) as isize);
     LAYER.set(Some(Layer {
         owner,
         window: hwnd,
         origin,
         dpi,
         started: None,
-        frame: (255, 0),
+        frame: first,
     }));
     if SetWindowPos(
         hwnd,
@@ -288,9 +310,7 @@ pub(super) unsafe fn begin(owner: HWND, whole_client: bool) {
     ) == 0
     {
         cancel(owner);
-        return;
     }
-    RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
 }
 
 pub(in crate::ui) unsafe fn tick(owner: HWND) {
@@ -307,25 +327,17 @@ pub(in crate::ui) unsafe fn tick(owner: HWND) {
         cancel(owner);
         return;
     }
-    if shift != layer.frame.1
-        && SetWindowPos(
-            layer.window,
-            null_mut(),
-            layer.origin.x,
-            layer.origin.y - shift,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_NOOWNERZORDER,
-        ) == 0
-    {
-        cancel(owner);
-        return;
-    }
-    if opacity != layer.frame.0
-        && SetLayeredWindowAttributes(layer.window, 0, opacity, LWA_ALPHA) == 0
-    {
-        cancel(owner);
-        return;
+    if (opacity, shift) != layer.frame {
+        let image = (GetWindowLongPtrW(layer.window, GWLP_USERDATA) as *const Snapshot).as_ref();
+        let destination = POINT {
+            x: layer.origin.x,
+            y: layer.origin.y - shift,
+        };
+        if !image.is_some_and(|image| upload(layer.window, image, destination, opacity)) {
+            // Fall through to the already-live destination on compositor errors.
+            cancel(owner);
+            return;
+        }
     }
     layer.frame = (opacity, shift);
     LAYER.set(Some(layer));
@@ -334,6 +346,70 @@ pub(in crate::ui) unsafe fn tick(owner: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_layer_pixels_upload_while_hidden_at_the_capture_origin() {
+        unsafe {
+            let origin = POINT {
+                x: -28720,
+                y: -28900,
+            };
+            let owner = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                windows_sys::w!("STATIC"),
+                null(),
+                WS_POPUP,
+                origin.x - 11,
+                origin.y - 24,
+                120,
+                120,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!owner.is_null());
+            let image = snapshot(
+                owner,
+                RECT {
+                    left: 11,
+                    top: 24,
+                    right: 90,
+                    bottom: 90,
+                },
+            )
+            .expect("create the outgoing client bitmap");
+            let layer = new_window(owner, origin, image.size);
+            assert!(!layer.is_null());
+            let (alpha, shift) = visual_metrics::page_motion(Duration::ZERO, 96);
+            assert_eq!((alpha, shift), (255, 0));
+            let initial = upload(layer, &image, origin, alpha);
+            let hidden = IsWindowVisible(layer) == 0;
+            let hit_test = SendMessageW(layer, WM_NCHITTEST, 0, 0);
+            let activate = SendMessageW(layer, WM_MOUSEACTIVATE, owner as WPARAM, 0);
+            let mut first = RECT::default();
+            assert_ne!(GetWindowRect(layer, &mut first), 0);
+            let moved = upload(
+                layer,
+                &image,
+                POINT {
+                    x: origin.x,
+                    y: origin.y - 6,
+                },
+                128,
+            );
+            let mut next = RECT::default();
+            assert_ne!(GetWindowRect(layer, &mut next), 0);
+            DestroyWindow(layer);
+            DestroyWindow(owner);
+            assert!(initial && hidden && moved);
+            assert_eq!(hit_test, HTTRANSPARENT as LRESULT);
+            assert_eq!(activate, MA_NOACTIVATE as LRESULT);
+            assert_eq!((first.left, first.top), (origin.x, origin.y));
+            assert_eq!((next.left, next.top), (origin.x, origin.y - 6));
+            assert_eq!((next.right - next.left, next.bottom - next.top), (79, 66));
+        }
+    }
 
     #[test]
     fn snapshot_keeps_child_inside_cropped_content_coordinates() {

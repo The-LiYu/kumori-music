@@ -695,8 +695,24 @@ impl Native {
         }
     }
 
-    pub unsafe fn detail_menu(&self, labels: &[&str]) -> Option<usize> {
-        self.cursor_menu(labels.iter().copied())
+    pub unsafe fn detail_menu(&self, labels: &[&'static str]) {
+        const ICONS: [&str; 4] = ["\u{e93c}", "\u{eb51}", "\u{e8d9}", "\u{e946}"];
+        let items = labels
+            .iter()
+            .copied()
+            .zip(ICONS)
+            .enumerate()
+            .map(|(index, (label, icon))| {
+                account_menu::Item::new(POPUP_DETAIL_FIRST + index as i32, label, icon)
+            })
+            .collect();
+        account_menu::open(
+            self.window,
+            self.button(DETAIL_MENU),
+            "歌单选项",
+            211,
+            items,
+        );
     }
 
     pub fn detail_has_description(&self) -> bool {

@@ -51,6 +51,22 @@ const TIMER: usize = 1;
 const QR_TIMER: usize = 2;
 const LYRICS_FOLLOW_TIMER: usize = 4;
 const GALLERY_RETRY_TIMER: usize = 5;
+const POPUP_ONLINE_FIRST: i32 = 400;
+const POPUP_DETAIL_FIRST: i32 = 430;
+const ONLINE_FEEDS: [Feed; 10] = [
+    Feed::Recommended,
+    Feed::Charts,
+    Feed::MyPlaylists,
+    Feed::Daily,
+    Feed::Radio,
+    Feed::Cloud,
+    Feed::Recent,
+    Feed::LikedAlbums,
+    Feed::LikedArtists,
+    Feed::LikedVideos,
+];
+const POPUP_CREATE_PLAYLIST: i32 = POPUP_ONLINE_FIRST + ONLINE_FEEDS.len() as i32;
+const POPUP_DETAIL_LAST: i32 = POPUP_DETAIL_FIRST + 3;
 
 const LOCAL: i32 = 110;
 const NETEASE: i32 = 111;
@@ -1113,26 +1129,36 @@ impl App {
     }
 
     unsafe fn detail_menu(&mut self) {
-        let Some(origin) = self.collection.clone() else {
+        if self.collection.is_none() {
             return;
-        };
+        }
         let mut labels = vec!["加入播放队列", "收藏 / 关注", "取消收藏 / 关注"];
         if self.ui.detail_has_description() {
             labels.push("查看简介");
         }
-        match self.ui.detail_menu(&labels) {
-            Some(0) if self.queue.tracks.is_empty() && !self.online.is_empty() => {
+        self.ui.detail_menu(&labels);
+    }
+
+    unsafe fn detail_menu_action(&mut self, choice: i32) {
+        let Some(origin) = self.collection.clone() else {
+            return;
+        };
+        if !self.ui.detail_open() {
+            return;
+        }
+        match choice {
+            0 if self.queue.tracks.is_empty() && !self.online.is_empty() => {
                 self.ui.select_index(0);
                 self.play_selected(true);
             }
-            Some(0) => {
+            0 => {
                 self.queue.tracks.extend(self.online.iter().cloned());
                 self.set_status("已添加到播放队列。");
                 self.save();
             }
-            Some(1) => self.edit_playlist(netease::Edit::Follow(origin, true), false),
-            Some(2) => self.edit_playlist(netease::Edit::Follow(origin, false), false),
-            Some(3) => self.ui.detail_description(),
+            1 => self.edit_playlist(netease::Edit::Follow(origin, true), false),
+            2 => self.edit_playlist(netease::Edit::Follow(origin, false), false),
+            3 => self.ui.detail_description(),
             _ => {}
         }
     }
@@ -2591,11 +2617,17 @@ impl App {
                     .unwrap();
                 self.choose_search_tab(tab.checked_sub(1).map(|index| search::KINDS[index]));
             }
-            ONLINE_MENU => {
-                if let Some(command) = self.ui.online_menu() {
-                    self.online_command(command);
-                }
-                self.drain();
+            ONLINE_MENU => self.ui.online_menu(),
+            POPUP_ONLINE_FIRST..=POPUP_CREATE_PLAYLIST if self.screen == View::Library => {
+                let command = ONLINE_FEEDS
+                    .get((id - POPUP_ONLINE_FIRST) as usize)
+                    .copied()
+                    .map(OnlineCommand::Feed)
+                    .unwrap_or(OnlineCommand::CreatePlaylist);
+                self.online_command(command);
+            }
+            POPUP_DETAIL_FIRST..=POPUP_DETAIL_LAST => {
+                self.detail_menu_action(id - POPUP_DETAIL_FIRST)
             }
             BACK => {
                 if let Some((title, tracks, feed)) = self.back.take() {
@@ -2646,8 +2678,13 @@ impl App {
             }
             FAVORITE_NOW => self.keyboard_action(5),
             LYRICS => {
+                let slide = !self.ui.lyrics_fullscreen()
+                    && lyrics_transition::begin(self.ui.window, !self.ui.lyrics_open());
                 self.ui.toggle_lyrics();
                 self.update_lyrics(true);
+                if slide {
+                    lyrics_transition::finish(self.ui.window);
+                }
                 if self.ui.lyrics_open() && !self.ui.has_large_track_cover() {
                     if let Some(track) = self.current().cloned() {
                         let epoch = self.generation;
@@ -2664,7 +2701,10 @@ impl App {
                 }
             }
             LYRICS_ADD => self.add_now_to_playlist(),
-            LYRICS_EXPAND => self.ui.toggle_lyrics_fullscreen(),
+            LYRICS_EXPAND => {
+                lyrics_transition::cancel(self.ui.window);
+                self.ui.toggle_lyrics_fullscreen();
+            }
             LOCATE_TRACK => self.locate_track(),
             TRAY_RESTORE => self.restore(),
             TRAY_QUIT => self.quit(),
@@ -3043,6 +3083,10 @@ thread_local! {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match message {
+        WM_TIMER if wp == lyrics_transition::TIMER => {
+            lyrics_transition::tick(hwnd);
+            return 0;
+        }
         WM_TIMER if wp == page_transition::TIMER => {
             page_transition::tick(hwnd);
             return 0;
@@ -3051,12 +3095,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             let flags = (*(lp as *const WINDOWPOS)).flags;
             if flags & (SWP_NOMOVE | SWP_NOSIZE) != (SWP_NOMOVE | SWP_NOSIZE) {
                 page_transition::cancel(hwnd);
+                lyrics_transition::cancel(hwnd);
             }
         }
-        WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => page_transition::cancel(hwnd),
-        WM_SHOWWINDOW if wp == 0 => page_transition::cancel(hwnd),
+        WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => {
+            page_transition::cancel(hwnd);
+            lyrics_transition::cancel(hwnd);
+        }
+        WM_SHOWWINDOW if wp == 0 => {
+            page_transition::cancel(hwnd);
+            lyrics_transition::cancel(hwnd);
+        }
         WM_SIZE | WM_DPICHANGED | WM_ENTERSIZEMOVE | WM_CLOSE | WM_NCDESTROY | WM_SETTINGCHANGE => {
             page_transition::cancel(hwnd);
+            lyrics_transition::cancel(hwnd);
         }
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
@@ -3094,11 +3146,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         let app = slot.as_mut()?;
         match message {
             WM_COMMAND if lp != 0 && (wp >> 16) == BN_CLICKED as usize => {
-                native::animate_click(lp as HWND);
-                app.command(wp as u16 as i32)
+                // A navigation command may snapshot the outgoing page. Don't
+                // let an undisplayed tap animation alter that first frame.
+                app.command(wp as u16 as i32);
+                if IsWindowVisible(lp as HWND) != 0 {
+                    native::animate_click(lp as HWND);
+                }
             }
             WM_COMMAND
-                if lp == 0 && matches!(wp as i32, ACCOUNT | SETTINGS | AUTH_LOGOUT | TRAY_QUIT) =>
+                if lp == 0
+                    && matches!(
+                        wp as i32, ACCOUNT | SETTINGS | AUTH_LOGOUT | TRAY_QUIT
+                            | POPUP_ONLINE_FIRST..=POPUP_CREATE_PLAYLIST
+                            | POPUP_DETAIL_FIRST..=POPUP_DETAIL_LAST
+                    ) =>
             {
                 app.command(wp as i32)
             }

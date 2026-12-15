@@ -2,6 +2,8 @@
 mod account_card;
 #[path = "account_menu.rs"]
 pub(super) mod account_menu;
+#[path = "lyrics_transition.rs"]
+pub(super) mod lyrics_transition;
 #[path = "page_transition.rs"]
 pub(super) mod page_transition;
 #[path = "pages.rs"]
@@ -1084,7 +1086,7 @@ impl Native {
     }
 
     pub unsafe fn profile_menu(&self, connected: bool) {
-        account_menu::open(self.window, self.button(PROFILE), connected);
+        account_menu::open_profile(self.window, self.button(PROFILE), connected);
     }
 
     pub unsafe fn credentials(&self) -> (String, String, String) {
@@ -1451,16 +1453,12 @@ impl Native {
 
     pub unsafe fn begin_page_transition(&self) {
         if !self.show_lyrics {
+            lyrics_transition::cancel(self.window);
             page_transition::begin(self.window, false);
         }
     }
 
     pub unsafe fn toggle_lyrics(&mut self) {
-        // A fullscreen exit also changes window geometry; skip blending across
-        // differently sized windows. Normal lyric open/close animates the layout.
-        if self.fullscreen.is_none() {
-            page_transition::begin(self.window, true);
-        }
         self.show_lyrics = !self.show_lyrics;
         if !self.show_lyrics {
             if self.lyrics_fullscreen() {
@@ -1722,45 +1720,32 @@ impl Native {
         command
     }
 
-    pub unsafe fn online_menu(&self) -> Option<OnlineCommand> {
-        let feeds = [
-            Feed::Recommended,
-            Feed::Charts,
-            Feed::MyPlaylists,
-            Feed::Daily,
-            Feed::Radio,
-            Feed::Cloud,
-            Feed::Recent,
-            Feed::LikedAlbums,
-            Feed::LikedArtists,
-            Feed::LikedVideos,
+    pub unsafe fn online_menu(&self) {
+        use account_menu::Item;
+        const ICONS: [&str; ONLINE_FEEDS.len()] = [
+            "\u{e8f1}", "\u{e9d9}", "\u{e93c}", "\u{e787}", "\u{ec4f}", "\u{e753}", "\u{e81c}",
+            "\u{e93c}", "\u{e77b}", "\u{e714}",
         ];
-        let menu = CreatePopupMenu();
-        for (index, item) in feeds.into_iter().enumerate() {
-            if index == 2 {
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            }
-            AppendMenuW(menu, MF_STRING, index + 10, wide(item.title()).as_ptr());
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, 20, windows_sys::w!("新建歌单…"));
-        let mut trigger: RECT = zeroed();
-        GetWindowRect(self.button(ONLINE_MENU), &mut trigger);
-        let selected = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | popup_motion(TPM_VERPOSANIMATION),
-            trigger.right,
-            trigger.bottom + 4,
-            0,
+        let mut items: Vec<_> = ONLINE_FEEDS
+            .into_iter()
+            .zip(ICONS)
+            .enumerate()
+            .map(|(index, (feed, icon))| {
+                let mut item = Item::new(POPUP_ONLINE_FIRST + index as i32, feed.title(), icon);
+                item.divider = index == 2;
+                item
+            })
+            .collect();
+        let mut create = Item::new(POPUP_CREATE_PLAYLIST, "新建歌单…", "\u{e710}");
+        create.divider = true;
+        items.push(create);
+        account_menu::open(
             self.window,
-            null(),
+            self.button(ONLINE_MENU),
+            "更多音乐功能",
+            226,
+            items,
         );
-        DestroyMenu(menu);
-        match selected {
-            10..=19 => Some(OnlineCommand::Feed(feeds[(selected - 10) as usize])),
-            20 => Some(OnlineCommand::CreatePlaylist),
-            _ => None,
-        }
     }
 
     pub unsafe fn row_menu(&self, actions: &[(&str, RowAction)]) -> Option<RowAction> {
