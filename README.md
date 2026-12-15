@@ -1,6 +1,6 @@
 # Kumori Music
 
-面向 Windows 的 Rust 原生音乐播放器。使用 Win32 绘制界面、Rodio/WASAPI 输出音频，并通过 Windows Media Foundation 播放 MV。界面和功能参考 YesPlayMusic v0.4.11，无需安装 Electron、WebView2 或 Node.js。
+面向 Windows 的 Rust 原生音乐播放器。使用 Win32 绘制界面、Rodio 输出音频（默认 WASAPI，可选 ASIO），并通过 Windows Media Foundation 播放 MV。界面和功能参考 YesPlayMusic v0.4.11，无需安装 Electron、WebView2 或 Node.js。
 
 ## 下载与使用
 
@@ -14,6 +14,11 @@
 在 v0.1.0 的 Windows 实机测试中，托盘后台播放网易云 MP3 的工作集中位数约为 **33 MiB**，样本连续采集 7 次。测试期间没有播放器子进程。
 
 ## 当前版本
+
+- 从头像菜单打开独立的「设置」窗口，可边播放边调整。输出、音质、均衡器、外观、歌词、快捷键、缓存与服务集中在六个页面。
+- 均衡器可实时调节 31 Hz 至 16 kHz 的十个频段（每段 ±12 dB），支持五种预设和旁路；关闭后会保留当前曲线。
+- 顶部菜单和分类切换加入短过渡，遵循 Windows 动画偏好。音量滑块整轨重绘，修复拖动过程中进度边界残留的竖线，保留键盘、鼠标滚轮及拖动操作。
+- 默认构建仍走 WASAPI，不需要 ASIO 驱动或 SDK。安装兼容驱动后，可按 [ASIO 说明](docs/ASIO.md) 构建支持 ASIO 的版本，再在「设置 → 播放与输出」选择设备。
 
 - 在列表右下角点击圆形定位按钮可高亮当前歌曲。来源歌单和播放队列均可用于定位。
 - 歌词会随窗口宽度换行，点击续行可定位播放进度。日语读音可选假名、罗马字或关闭，能够确认对应关系时会对齐原文词组。

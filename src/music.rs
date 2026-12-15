@@ -1,6 +1,5 @@
 use lofty::{file::TaggedFileExt, prelude::*, probe::Probe};
-use rodio::cpal::traits::{DeviceTrait, HostTrait};
-use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
+use rodio::{Decoder, OutputStream, Sink, Source};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -14,6 +13,8 @@ use std::{
     time::Duration,
 };
 use url::Url;
+
+pub mod equalizer;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -206,6 +207,7 @@ pub struct Preferences {
     pub global_keys: [Shortcut; 7],
     pub cache_mib: u32,
     pub output_device: Option<String>,
+    pub equalizer: equalizer::Equalizer,
 }
 
 impl Default for Preferences {
@@ -226,6 +228,7 @@ impl Default for Preferences {
             }),
             cache_mib: 512,
             output_device: None,
+            equalizer: Default::default(),
         }
     }
 }
@@ -837,17 +840,11 @@ pub struct Player {
     position: Duration,
     volume: i32,
     device: Option<String>,
+    equalizer: equalizer::Control,
 }
 
-pub fn output_devices() -> Vec<String> {
-    rodio::cpal::default_host()
-        .output_devices()
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|device| device.name().ok())
-        .collect()
-}
+mod output;
+pub use output::output_devices;
 
 impl Player {
     pub fn open(
@@ -856,6 +853,7 @@ impl Player {
         volume: i32,
         position: u64,
         device: Option<String>,
+        equalizer: equalizer::Equalizer,
     ) -> Result<Self> {
         let mut player = Self {
             file,
@@ -864,6 +862,7 @@ impl Player {
             position: Duration::from_millis(position),
             volume,
             device,
+            equalizer: equalizer::Control::new(equalizer),
         };
         player.resume()?;
         Ok(player)
@@ -895,23 +894,11 @@ impl Player {
             decoder = self.decoder()?;
             self.position = Duration::ZERO;
         }
-        let selected = self.device.as_ref().and_then(|name| {
-            rodio::cpal::default_host()
-                .output_devices()
-                .ok()?
-                .find(|device| device.name().ok().as_ref() == Some(name))
-        });
-        let mut stream = if let Some(device) = selected {
-            OutputStreamBuilder::from_device(device)
-                .and_then(|builder| builder.open_stream_or_fallback())
-        } else {
-            OutputStreamBuilder::open_default_stream()
-        }
-        .map_err(|_| "找不到可用的音频输出设备。".to_owned())?;
+        let mut stream = output::open(self.device.as_deref())?;
         stream.log_on_drop(false);
         let sink = Sink::connect_new(stream.mixer());
         sink.set_volume(self.volume as f32 / 100.0);
-        sink.append(decoder);
+        sink.append(equalizer::Filtered::new(decoder, self.equalizer.clone()));
         self.active = Some(Active {
             sink,
             _stream: stream,
@@ -960,6 +947,10 @@ impl Player {
         Ok(())
     }
 
+    pub fn set_equalizer(&self, eq: equalizer::Equalizer) {
+        self.equalizer.set(eq);
+    }
+
     pub fn set_volume(&mut self, volume: i32) {
         self.volume = volume;
         if let Some(active) = &self.active {
@@ -971,13 +962,22 @@ impl Player {
         if self.device == device {
             return Ok(());
         }
-        let playing = self.playing();
-        if playing {
-            self.pause();
+        if !self.playing() {
+            self.device = device;
+            return Ok(());
         }
-        self.device = device;
-        if playing {
-            self.resume()?;
+        // ASIO can hold only one driver at a time. Drop the old stream first,
+        // then restore its device and position if the new stream fails to open.
+        self.pause();
+        let previous = std::mem::replace(&mut self.device, device);
+        let position = self.position;
+        if let Err(error) = self.resume() {
+            self.device = previous;
+            self.position = position;
+            return match self.resume() {
+                Ok(()) => Err(error),
+                Err(restore) => Err(format!("{error} 原输出也无法恢复：{restore}")),
+            };
         }
         Ok(())
     }
@@ -991,6 +991,15 @@ pub fn time(milliseconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_preferences_keep_their_device_and_bypass_eq() {
+        let prefs: Preferences =
+            serde_json::from_str(r#"{"output_device":"Headphones","cache_mib":128}"#).unwrap();
+        assert_eq!(prefs.output_device.as_deref(), Some("Headphones"));
+        assert_eq!(prefs.cache_mib, 128);
+        assert_eq!(prefs.equalizer, equalizer::Equalizer::default());
+    }
 
     #[test]
     fn parses_shared_playlist_links() {

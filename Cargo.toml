@@ -4,6 +4,17 @@ version = "0.1.4"
 edition = "2024"
 description = "Kumori Music, a lightweight native Windows music player"
 
+[features]
+default = []
+# Optional: the Windows build host must have LLVM and the Steinberg ASIO SDK.
+asio = ["dep:cpal", "dep:asio-sys"]
+
+[target.'cfg(windows)'.dependencies]
+# Enable ASIO on the same CPAL instance as Rodio. List drivers without opening
+# them: ASIO permits only one active driver at a time.
+cpal = { version = "0.16", features = ["asio"], optional = true }
+asio-sys = { version = "0.2.6", optional = true }
+
 [dependencies]
 chrono = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }

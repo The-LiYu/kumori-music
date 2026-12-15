@@ -2186,8 +2186,15 @@ impl App {
                     let position = std::mem::take(&mut self.restore_at);
                     let output = self.library.preferences.output_device.clone();
                     match result.and_then(|file| {
-                        Player::open(file, duration, self.library.volume, position, output)
-                            .map_err(music::AudioError::Other)
+                        Player::open(
+                            file,
+                            duration,
+                            self.library.volume,
+                            position,
+                            output,
+                            self.library.preferences.equalizer,
+                        )
+                        .map_err(music::AudioError::Other)
                     }) {
                         Ok(player) => {
                             let duration = player.duration.as_secs();
@@ -2559,8 +2566,8 @@ impl App {
             QUEUE => self.view(View::Queue),
             ACCOUNT => self.view(View::Account),
             SETTINGS => {
-                if let Some(setting) = self.ui.settings_menu(&self.library.preferences) {
-                    self.setting(setting);
+                if !settings::open(self.ui.window, &self.library.preferences) {
+                    self.set_status("无法打开设置窗口。");
                 }
                 self.drain();
             }
@@ -2715,13 +2722,16 @@ impl App {
             }
             Setting::AudioDevice => {
                 let choices = music::output_devices();
-                if let Some(device) = self.ui.audio_device_menu(&choices) {
-                    preferences.output_device = device.clone();
-                    if let Some(player) = &mut self.player {
-                        if let Err(error) = player.set_device(device) {
-                            self.set_status(error);
-                        }
+                if let Some(device) = settings::choose_output(&choices, &preferences.output_device)
+                {
+                    if let Some(player) = &mut self.player
+                        && let Err(error) = player.set_device(device.clone())
+                    {
+                        self.set_status(error);
+                        self.refresh_player();
+                        return;
                     }
+                    preferences.output_device = device;
                     self.refresh_player();
                     self.save();
                 }
@@ -2871,6 +2881,7 @@ impl App {
         if self.suspended {
             return;
         }
+        settings::close(self);
         self.suspended = true;
         KillTimer(self.ui.window, QR_TIMER);
         KillTimer(self.ui.window, LYRICS_FOLLOW_TIMER);
@@ -3044,9 +3055,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             if info.idFrom == LIST as usize && info.code == NM_CUSTOMDRAW {
                 return list_paint(lp);
             }
-            if info.idFrom == VOLUME as usize && info.code == NM_CUSTOMDRAW {
-                return slider_paint(lp);
-            }
         }
         WM_GETMINMAXINFO if lp != 0 => {
             let info = &mut *(lp as *mut MINMAXINFO);
@@ -3062,6 +3070,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         let app = slot.as_mut()?;
         match message {
             WM_COMMAND if lp != 0 && (wp >> 16) == BN_CLICKED as usize => {
+                native::animate_click(lp as HWND);
                 app.command(wp as u16 as i32)
             }
             WM_COMMAND if wp == TRAY_QUIT as usize && lp == 0 => app.command(TRAY_QUIT),
@@ -3088,7 +3097,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 if let Some(player) = &mut app.player {
                     player.set_volume(volume);
                 }
-                app.ui.volume_label(volume);
+                // The trackbar may invalidate only the thumb. The filled rail also changed.
+                InvalidateRect(app.ui.volume, null(), 0);
                 if wp as u16 as u32 == TB_ENDTRACK {
                     app.save();
                 }
@@ -3261,6 +3271,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     app.library.preferences.appearance,
                     app.library.preferences.accent,
                 );
+                settings::theme();
             }
             MEDIA => match wp as i32 {
                 1 if !app.player.as_ref().is_some_and(Player::playing) => app.toggle(),
@@ -3380,6 +3391,9 @@ pub fn run() {
         native::keyboard_focus(hwnd, false);
         let mut message: MSG = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            if settings::dispatch(&message) {
+                continue;
+            }
             if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) && local_shortcut(&message) {
                 continue;
             }

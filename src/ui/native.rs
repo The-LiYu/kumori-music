@@ -4,6 +4,10 @@ mod pages;
 mod search_native;
 #[path = "seekbar.rs"]
 mod seekbar;
+#[path = "settings.rs"]
+pub(super) mod settings;
+#[path = "visual_metrics.rs"]
+mod visual_metrics;
 
 use super::*;
 use std::time::Instant;
@@ -100,7 +104,6 @@ struct Visual {
     status: String,
     duration: String,
     position: String,
-    volume: i32,
     lyrics: Vec<LyricLine>,
     lyric_active: Option<usize>,
     lyric_hover: Option<usize>,
@@ -155,7 +158,6 @@ impl Default for Visual {
             status: String::new(),
             duration: "0:00".into(),
             position: "0:00".into(),
-            volume: 75,
             lyrics: Vec::new(),
             lyric_active: None,
             lyric_hover: None,
@@ -197,7 +199,6 @@ thread_local! {
     static QUERY_COMPOSING: Cell<bool> = const { Cell::new(false) };
     static POINTER: Cell<HWND> = const { Cell::new(null_mut()) };
     static KEYBOARD_FOCUS: Cell<bool> = const { Cell::new(false) };
-    static PRESSED: Cell<HWND> = const { Cell::new(null_mut()) };
     static RELEASE: Cell<Option<(HWND, Instant)>> = const { Cell::new(None) };
 }
 
@@ -407,7 +408,6 @@ impl Native {
                 (&tool as *const TTTOOLINFOW) as LPARAM,
             );
         }
-        ui.volume_label(volume);
         ui.audio_sign_in(false);
         ui.clear_query();
         ui.scale();
@@ -1081,7 +1081,7 @@ impl Native {
         GetWindowRect(self.button(PROFILE), &mut rect);
         let selected = TrackPopupMenu(
             menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | popup_motion(TPM_VERPOSANIMATION),
             rect.right,
             rect.bottom + 6,
             0,
@@ -1480,14 +1480,9 @@ impl Native {
         SetFocus(self.button(LYRICS));
     }
 
-    pub unsafe fn volume_label(&self, volume: i32) {
-        VISUAL.with_borrow_mut(|state| state.volume = volume);
-        self.repaint_footer();
-    }
-
     pub unsafe fn set_volume(&self, volume: i32) {
         SendMessageW(self.volume, TBM_SETPOS, 1, volume as isize);
-        self.volume_label(volume);
+        InvalidateRect(self.volume, null(), 0);
     }
 
     pub unsafe fn theme(&self, appearance: Appearance, accent: Accent) {
@@ -1560,7 +1555,7 @@ impl Native {
         DialogBoxParamW(
             GetModuleHandleW(null()),
             201usize as *const u16,
-            self.window,
+            settings::dialog_owner(self.window),
             Some(prompt_proc),
             (&mut data as *mut Prompt<'_>) as LPARAM,
         );
@@ -1577,7 +1572,7 @@ impl Native {
         DialogBoxParamW(
             GetModuleHandleW(null()),
             201usize as *const u16,
-            self.window,
+            settings::dialog_owner(self.window),
             Some(prompt_proc),
             (&mut prompt as *mut Prompt<'_>) as LPARAM,
         );
@@ -1593,151 +1588,6 @@ impl Native {
             null(),
             SW_SHOWNORMAL,
         );
-    }
-
-    pub unsafe fn settings_menu(&self, preferences: &music::Preferences) -> Option<Setting> {
-        use Setting::*;
-        let root = CreatePopupMenu();
-        let mut actions = Vec::new();
-        let mut submenu = |name: &str, items: Vec<(&str, Setting, bool)>| {
-            let menu = CreatePopupMenu();
-            for (label, action, selected) in items {
-                actions.push(action);
-                AppendMenuW(
-                    menu,
-                    MF_STRING | if selected { MF_CHECKED } else { 0 },
-                    actions.len(),
-                    wide(label).as_ptr(),
-                );
-            }
-            AppendMenuW(root, MF_POPUP, menu as usize, wide(name).as_ptr());
-        };
-        submenu(
-            "外观",
-            [
-                ("跟随系统", music::Appearance::Auto),
-                ("浅色", music::Appearance::Light),
-                ("深色", music::Appearance::Dark),
-            ]
-            .into_iter()
-            .map(|(name, option)| (name, Appearance(option), preferences.appearance == option))
-            .collect(),
-        );
-        submenu(
-            "强调色",
-            [
-                ("薄荷", music::Accent::Mint),
-                ("日落", music::Accent::Sunset),
-                ("海洋", music::Accent::Ocean),
-                ("森林", music::Accent::Forest),
-            ]
-            .into_iter()
-            .map(|(name, option)| (name, Accent(option), preferences.accent == option))
-            .collect(),
-        );
-        submenu(
-            "在线播放音质",
-            [
-                ("标准", music::Quality::Standard),
-                ("高音质", music::Quality::High),
-                ("无损", music::Quality::Lossless),
-            ]
-            .into_iter()
-            .map(|(name, option)| (name, Quality(option), preferences.quality == option))
-            .collect(),
-        );
-        submenu(
-            "关闭按钮行为",
-            vec![
-                (
-                    "最小化到托盘",
-                    CloseBehavior(true),
-                    preferences.close_to_tray,
-                ),
-                ("直接关闭", CloseBehavior(false), !preferences.close_to_tray),
-            ],
-        );
-        submenu(
-            "窗口快捷键",
-            KEY_NAMES
-                .into_iter()
-                .enumerate()
-                .map(|(i, name)| (name, Shortcut(i, false), false))
-                .collect(),
-        );
-        submenu(
-            "全局快捷键设置",
-            KEY_NAMES
-                .into_iter()
-                .enumerate()
-                .map(|(i, name)| (name, Shortcut(i, true), false))
-                .collect(),
-        );
-        submenu(
-            "Last.fm",
-            vec![
-                ("连接 Last.fm…", LastFmAuthorize, false),
-                ("完成 Last.fm 授权", LastFmFinish, false),
-                ("断开 Last.fm", LastFmDisconnect, false),
-            ],
-        );
-        submenu(
-            "日语歌词读音",
-            [
-                ("假名", LyricReading::Kana),
-                ("罗马字", LyricReading::Romaji),
-                ("关闭", LyricReading::Off),
-            ]
-            .into_iter()
-            .map(|(title, reading)| {
-                (
-                    title,
-                    Reading(reading),
-                    preferences.lyric_reading == reading,
-                )
-            })
-            .collect(),
-        );
-        for (text, action, checked) in [
-            (
-                "显示其他语言的歌词读音",
-                OtherReading,
-                preferences.show_other_lyric_reading(),
-            ),
-            ("显示歌词翻译", Translation, preferences.translation),
-            ("启用全局快捷键", Global, preferences.global_shortcuts),
-            ("恢复默认快捷键", ResetShortcuts, false),
-            ("音频缓存上限…", CacheLimit, false),
-            ("音频输出设备…", AudioDevice, false),
-            ("清除音频缓存…", ClearCache, false),
-        ] {
-            actions.push(action);
-            AppendMenuW(
-                root,
-                MF_STRING | if checked { MF_CHECKED } else { 0 },
-                actions.len(),
-                wide(text).as_ptr(),
-            );
-        }
-        let mut trigger: RECT = zeroed();
-        GetWindowRect(
-            self.button(if self.show_lyrics { SETTINGS } else { PROFILE }),
-            &mut trigger,
-        );
-        let selected = TrackPopupMenu(
-            root,
-            TPM_RETURNCMD | TPM_NONOTIFY,
-            trigger.right + 4,
-            trigger.top,
-            0,
-            self.window,
-            null(),
-        );
-        DestroyMenu(root);
-        selected
-            .checked_sub(1)
-            .and_then(|index| actions.get(index as usize))
-            .copied()
     }
 
     pub unsafe fn seek_position(&self) -> i32 {
@@ -1858,7 +1708,7 @@ impl Native {
         SetForegroundWindow(self.window);
         let command = TrackPopupMenu(
             menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | popup_motion(TPM_VERNEGANIMATION),
             point.x,
             point.y,
             0,
@@ -1896,7 +1746,7 @@ impl Native {
         GetWindowRect(self.button(ONLINE_MENU), &mut trigger);
         let selected = TrackPopupMenu(
             menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | popup_motion(TPM_VERPOSANIMATION),
             trigger.right,
             trigger.bottom + 4,
             0,
@@ -1921,17 +1771,6 @@ impl Native {
         playlists.get(index).map(|(_, id)| *id)
     }
 
-    pub unsafe fn audio_device_menu(&self, devices: &[String]) -> Option<Option<String>> {
-        let labels = std::iter::once("系统默认输出").chain(devices.iter().map(String::as_str));
-        let index = self.cursor_menu(labels)?;
-        Some(
-            index
-                .checked_sub(1)
-                .and_then(|index| devices.get(index))
-                .cloned(),
-        )
-    }
-
     unsafe fn cursor_menu<'a>(&self, labels: impl Iterator<Item = &'a str>) -> Option<usize> {
         let menu = CreatePopupMenu();
         for (index, label) in labels.enumerate() {
@@ -1941,7 +1780,7 @@ impl Native {
         GetCursorPos(&mut point);
         let result = TrackPopupMenu(
             menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | popup_motion(TPM_VERPOSANIMATION),
             point.x,
             point.y,
             0,
@@ -1954,7 +1793,7 @@ impl Native {
 
     pub unsafe fn confirm(&self, question: &str) -> bool {
         MessageBoxW(
-            self.window,
+            settings::dialog_owner(self.window),
             wide(question).as_ptr(),
             windows_sys::w!("Kumori Music"),
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
@@ -2127,16 +1966,11 @@ pub unsafe fn list_paint(lp: LPARAM) -> LRESULT {
     }
 }
 
-pub unsafe fn slider_paint(lp: LPARAM) -> LRESULT {
-    let draw = &*(lp as *const NMCUSTOMDRAW);
-    if draw.dwDrawStage != CDDS_PREPAINT {
-        return CDRF_DODEFAULT as LRESULT;
-    }
-    let hdc = draw.hdc;
-    let slider = draw.hdr.hwndFrom;
-    let mut channel: RECT = zeroed();
-    let mut thumb: RECT = zeroed();
-    let mut client: RECT = zeroed();
+// Keep the native trackbar for hit testing, keyboard input and accessibility,
+// but don't mix comctl32's partial thumb paints with our full-width progress fill.
+unsafe fn paint_volume(slider: HWND, hdc: HDC) {
+    let mut client = RECT::default();
+    let mut channel = RECT::default();
     GetClientRect(slider, &mut client);
     SendMessageW(
         slider,
@@ -2144,48 +1978,124 @@ pub unsafe fn slider_paint(lp: LPARAM) -> LRESULT {
         0,
         &mut channel as *mut _ as LPARAM,
     );
-    SendMessageW(slider, TBM_GETTHUMBRECT, 0, &mut thumb as *mut _ as LPARAM);
+    let volume = SendMessageW(slider, TBM_GETPOS, 0, 0) as i32;
     let (dpi, lyrics, surface) =
         VISUAL.with_borrow(|state| (state.dpi, state.layout.lyrics, state.lyrics_surface));
-    let p = |units| units * dpi / 96;
     let center = (client.bottom + client.top) / 2;
-    let position = (thumb.left + thumb.right) / 2;
+    let radius = (2 * dpi / 96).max(1);
+    let rail = RECT {
+        left: channel.left,
+        right: channel.right,
+        top: center - radius,
+        bottom: center + radius,
+    };
+    let base = if lyrics {
+        surface + rgb(27, 27, 27)
+    } else {
+        BORDER
+    };
+    let primary = if lyrics { rgb(218, 214, 222) } else { MUTED };
     buffer_paint(hdc, client, |hdc| {
         fill(hdc, &client, if lyrics { surface } else { PANEL });
-        let rail = RECT {
-            left: channel.left,
-            right: channel.right,
-            top: center - p(2),
-            bottom: center + p(2),
-        };
-        rounded(
-            hdc,
-            rail,
-            p(4),
-            if lyrics {
-                surface + rgb(27, 27, 27)
-            } else {
-                BORDER
-            },
-        );
-        if IsWindowEnabled(slider) != 0 {
-            if position > rail.left {
-                rounded(
-                    hdc,
-                    RECT {
-                        right: position,
-                        ..rail
-                    },
-                    p(4),
-                    if lyrics { rgb(218, 214, 222) } else { MUTED },
-                );
-            }
-            if GetFocus() == slider && KEYBOARD_FOCUS.get() {
-                circle(hdc, position - p(5), center - p(5), p(10), ACCENT);
-            }
+        let enabled = IsWindowEnabled(slider) != 0;
+        draw_volume_rail(hdc, rail, if enabled { volume } else { 0 }, base, primary);
+        if enabled && GetFocus() == slider && KEYBOARD_FOCUS.get() {
+            let mut thumb = RECT::default();
+            SendMessageW(slider, TBM_GETTHUMBRECT, 0, &mut thumb as *mut _ as LPARAM);
+            // The progress fill covers the whole rail, but the native thumb
+            // travels a slightly shorter distance. Match its interactive position.
+            let position = (thumb.left + thumb.right) / 2;
+            let r = 5 * dpi / 96;
+            circle(hdc, position - r, center - r, 2 * r + 1, ACCENT);
         }
     });
-    CDRF_SKIPDEFAULT as LRESULT
+}
+
+unsafe fn draw_volume_rail(hdc: HDC, rail: RECT, volume: i32, base: u32, primary: u32) {
+    let edge = visual_metrics::volume_edge(rail.left, rail.right, volume);
+    let height = rail.bottom - rail.top;
+    if edge >= rail.right {
+        rounded(hdc, rail, height, primary);
+    } else {
+        rounded(hdc, rail, height, base);
+        if edge > rail.left {
+            // Clip the same capsule at a straight pixel boundary. A second,
+            // shorter rounded rect would leave a curved seam inside the rail.
+            let saved = SaveDC(hdc);
+            if saved != 0 {
+                // rounded() includes the bottom pixel row, while the clip's
+                // lower bound is exclusive.
+                IntersectClipRect(hdc, rail.left, rail.top, edge, rail.bottom + 1);
+                rounded(hdc, rail, height, primary);
+                RestoreDC(hdc, saved);
+            }
+        }
+    }
+}
+
+#[test]
+fn volume_paint_has_no_interior_seam_when_reversing_direction() {
+    // Keep the same bitmap between updates to expose stale pixels, including on
+    // the compact lyrics slider. GetPixel checks the actual GDI rasterization.
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        assert!(!dc.is_null());
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 320,
+                biHeight: 32,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..zeroed()
+            },
+            ..zeroed()
+        };
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        assert!(!bitmap.is_null());
+        let previous = SelectObject(dc, bitmap);
+        for dpi in [96, 120, 144, 168, 192, 240, 288] {
+            for width in [58, 92] {
+                let radius = 2 * dpi / 96;
+                let rail = RECT {
+                    left: 6 * dpi / 96,
+                    right: (width - 6) * dpi / 96,
+                    top: 16 - radius,
+                    bottom: 16 + radius,
+                };
+                let center_x = (rail.left + rail.right) / 2;
+                draw_volume_rail(dc, rail, 100, BORDER, MUTED);
+                let full_lower_row = GetPixel(dc, center_x, rail.bottom);
+                draw_volume_rail(dc, rail, 0, BORDER, MUTED);
+                let empty_lower_row = GetPixel(dc, center_x, rail.bottom);
+                for volume in (0..=100).chain((0..100).rev()) {
+                    draw_volume_rail(dc, rail, volume, BORDER, MUTED);
+                    let edge = visual_metrics::volume_edge(rail.left, rail.right, volume);
+                    assert_eq!(
+                        GetPixel(dc, center_x, rail.bottom),
+                        if center_x < edge {
+                            full_lower_row
+                        } else {
+                            empty_lower_row
+                        },
+                        "lower edge at {dpi} DPI, {width} width, {volume} percent"
+                    );
+                    for x in rail.left + radius..rail.right - radius {
+                        let expected = if x < edge { MUTED } else { BORDER };
+                        assert_eq!(
+                            GetPixel(dc, x, 16),
+                            themed(expected),
+                            "dpi={dpi}, width={width}, volume={volume}, x={x}"
+                        );
+                    }
+                }
+            }
+        }
+        SelectObject(dc, previous);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+    }
 }
 
 pub fn query_composing() -> bool {
@@ -2250,6 +2160,21 @@ unsafe extern "system" fn volume_proc(
     _: usize,
 ) -> LRESULT {
     match message {
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            paint_volume(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        WM_PRINTCLIENT => {
+            paint_volume(hwnd, wp as HDC);
+            return 0;
+        }
+        WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE | WM_UPDATEUISTATE => {
+            InvalidateRect(hwnd, null(), 0);
+        }
         WM_MOUSEWHEEL => {
             // Let Windows propagate the wheel message without the trackbar's default step.
             return DefWindowProcW(hwnd, message, wp, lp);
@@ -2508,13 +2433,97 @@ unsafe fn button_focus(hdc: HDC, draw: &DRAWITEMSTRUCT, dpi: i32) {
     DeleteObject(pen);
 }
 
+unsafe fn client_motion_enabled() -> bool {
+    let mut enabled = 0i32;
+    SystemParametersInfoW(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        (&mut enabled as *mut i32).cast(),
+        0,
+    ) != 0
+        && enabled != 0
+}
+
+unsafe fn popup_motion(direction: u32) -> u32 {
+    // TrackPopupMenu also honours the user's native menu fade/slide setting.
+    if client_motion_enabled() {
+        direction
+    } else {
+        TPM_NOANIMATION
+    }
+}
+
+fn menu_tab(id: i32) -> bool {
+    SEARCH_TABS.contains(&id)
+        || matches!(
+            id,
+            HOME | EXPLORE
+                | LOCAL
+                | FAVORITES
+                | LIB_PLAYLISTS
+                | LIB_CLOUD
+                | LIB_RECENT
+                | LIB_LOCAL
+                | DISCOVER_RECOMMENDED
+                | DISCOVER_CHARTS
+                | DISCOVER_ARTISTS
+                | DISCOVER_ALBUMS
+                | QR
+                | PHONE
+                | EMAIL
+        )
+}
+
+// Start on BN_CLICKED rather than mouse-up, so keyboard activation works
+// too and dragging off a button never triggers a transition.
+pub(super) unsafe fn animate_click(hwnd: HWND) {
+    let id = GetDlgCtrlID(hwnd);
+    if !menu_tab(id) && id != TOGGLE {
+        return;
+    }
+    if let Some((old, _)) = RELEASE.take() {
+        KillTimer(old, RELEASE_TIMER);
+        InvalidateRect(old, null(), 0);
+    }
+    if client_motion_enabled() && SetTimer(hwnd, RELEASE_TIMER, 16, None) != 0 {
+        RELEASE.set(Some((hwnd, Instant::now())));
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+fn press_amount(draw: &DRAWITEMSTRUCT) -> f32 {
+    if draw.itemState & ODS_SELECTED != 0 {
+        return 1.0;
+    }
+    RELEASE
+        .get()
+        .filter(|(hwnd, _)| *hwnd == draw.hwndItem)
+        .map_or(0.0, |(_, start)| visual_metrics::release(start.elapsed()))
+}
+
+unsafe fn tab_surface(draw: &DRAWITEMSTRUCT, dpi: i32) -> RECT {
+    let mut rect = draw.rcItem;
+    let amount = press_amount(draw) * dpi as f32 / 96.0;
+    InflateRect(
+        &mut rect,
+        -(amount * 4.0).round() as i32,
+        -(amount * 2.0).round() as i32,
+    );
+    rect
+}
+
 pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
     let id = draw.CtlID as i32;
     if draw.CtlType != ODT_BUTTON {
         return;
     }
+    buffer_paint(draw.hDC, draw.rcItem, |hdc| {
+        draw_button_contents(draw, id, hdc)
+    });
+}
+
+unsafe fn draw_button_contents(draw: &DRAWITEMSTRUCT, id: i32, hdc: HDC) {
     VISUAL.with_borrow(|state| {
-        let hdc = draw.hDC;
         if draw_main_button(hdc, draw, state, id) {
             return;
         }
@@ -2544,19 +2553,6 @@ pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
         let disabled = draw.itemState & ODS_DISABLED != 0;
         let pressed = draw.itemState & ODS_SELECTED != 0;
         let hovering = POINTER.with(|slot| slot.get() == draw.hwndItem);
-        let compress = if pressed && PRESSED.with(|slot| slot.get() == draw.hwndItem) {
-            1.0
-        } else {
-            RELEASE.with(|slot| {
-                slot.get()
-                    .filter(|(hwnd, _)| *hwnd == draw.hwndItem)
-                    .map_or(0.0, |(_, start)| {
-                        (1.0 - start.elapsed().as_secs_f64() / 0.14)
-                            .max(0.0)
-                            .powi(3)
-                    })
-            })
-        };
         let surface = if nav {
             SIDEBAR
         } else if id >= PREVIOUS && id <= MODE {
@@ -2565,9 +2561,13 @@ pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
             BG
         };
         fill(hdc, &rect, surface);
-        let inset_x = (f64::from(rect.right - rect.left) * 0.015 * compress).round() as i32;
-        let inset_y = (f64::from(rect.bottom - rect.top) * 0.015 * compress).round() as i32;
-        InflateRect(&mut rect, -inset_x, -inset_y);
+        if menu_tab(id) {
+            rect = tab_surface(draw, state.dpi);
+        } else if pressed {
+            let inset_x = ((rect.right - rect.left) as f32 * 0.015).round() as i32;
+            let inset_y = ((rect.bottom - rect.top) as f32 * 0.015).round() as i32;
+            InflateRect(&mut rect, -inset_x, -inset_y);
+        }
         let background = if disabled {
             surface
         } else if pressed && !accent {
@@ -2683,7 +2683,12 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
             } else {
                 HOVER
             };
-            rounded(hdc, rect, 23 * state.dpi / 96, color);
+            rounded(
+                hdc,
+                tab_surface(draw, state.dpi),
+                23 * state.dpi / 96,
+                color,
+            );
         }
         let label = value(draw.hwndItem);
         text(
@@ -2774,7 +2779,11 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
     if hovered && id != PROFILE && id != FIND && draw.itemState & ODS_DISABLED == 0 {
         rounded(
             hdc,
-            rect,
+            if nav {
+                tab_surface(draw, state.dpi)
+            } else {
+                rect
+            },
             10 * state.dpi / 96,
             if state.layout.lyrics {
                 state.lyrics_surface + rgb(16, 16, 16)
@@ -2798,6 +2807,24 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
             if selected { PINK } else { TEXT },
             DT_CENTER,
         );
+        if selected {
+            let center = (rect.left + rect.right) / 2;
+            let half =
+                ((12.0 - 10.0 * press_amount(draw)) * state.dpi as f32 / 96.0).round() as i32;
+            let bottom = rect.bottom - 4 * state.dpi / 96;
+            let height = 2 * state.dpi / 96;
+            rounded(
+                hdc,
+                RECT {
+                    left: center - half,
+                    right: center + half,
+                    top: bottom - height,
+                    bottom,
+                },
+                height,
+                PINK,
+            );
+        }
     } else {
         let x = (rect.left + rect.right) * 48 / state.dpi;
         let y = (rect.top + rect.bottom) * 48 / state.dpi;
@@ -2863,6 +2890,11 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
             TEXT
         };
         if avatar.is_none() {
+            let size = if id == TOGGLE {
+                size - (2.0 * press_amount(draw)).round() as i32
+            } else {
+                size
+            };
             draw_mark(hdc, x, y, size, state.dpi, mark, color);
         }
     }
@@ -2907,45 +2939,11 @@ unsafe extern "system" fn button_proc(
         WM_UPDATEUISTATE => {
             InvalidateRect(hwnd, null(), 0);
         }
-        WM_LBUTTONDOWN => {
-            keyboard_focus(GetParent(hwnd), false);
-            PRESSED.with(|slot| slot.set(hwnd));
-            RELEASE.with(|slot| {
-                if let Some((old, _)) = slot.take() {
-                    KillTimer(old, RELEASE_TIMER);
-                }
-            });
-        }
-        WM_LBUTTONUP => {
-            let was_pressed = PRESSED.with(|slot| slot.replace(null_mut()) == hwnd);
-            // Frequently used controls act immediately. Only the primary pointer
-            // button has a short release tween, following the system motion setting.
-            let mut enabled = 0i32;
-            if was_pressed
-                && GetDlgCtrlID(hwnd) == TOGGLE
-                && SystemParametersInfoW(
-                    SPI_GETCLIENTAREAANIMATION,
-                    0,
-                    (&mut enabled as *mut i32).cast(),
-                    0,
-                ) != 0
-                && enabled != 0
-            {
-                RELEASE.with(|slot| slot.set(Some((hwnd, Instant::now()))));
-                SetTimer(hwnd, RELEASE_TIMER, 16, None);
-            }
-        }
-        WM_CAPTURECHANGED | WM_CANCELMODE => {
-            PRESSED.with(|slot| {
-                if slot.get() == hwnd {
-                    slot.set(null_mut());
-                }
-            });
-        }
+        WM_LBUTTONDOWN => keyboard_focus(GetParent(hwnd), false),
         WM_TIMER if wp == RELEASE_TIMER => {
             let active = RELEASE.with(|slot| {
                 slot.get().is_some_and(|(target, start)| {
-                    target == hwnd && start.elapsed().as_millis() < 140
+                    target == hwnd && visual_metrics::release(start.elapsed()) > 0.0
                 })
             });
             if !active || IsWindowVisible(hwnd) == 0 {
@@ -2960,6 +2958,10 @@ unsafe extern "system" fn button_proc(
             return 0;
         }
         WM_NCDESTROY => {
+            if RELEASE.get().is_some_and(|(target, _)| target == hwnd) {
+                KillTimer(hwnd, RELEASE_TIMER);
+                RELEASE.set(None);
+            }
             RemoveWindowSubclass(hwnd, Some(button_proc), id);
         }
         _ => {}
