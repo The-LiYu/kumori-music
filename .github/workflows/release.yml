@@ -77,12 +77,17 @@ jobs:
           assert version.encode("utf-16le") in data
           assert b"Kumori Music | Windows x64 | default features" in data
           assert list(exe.parent.iterdir()) == [exe]
+          major, minor, patch = map(int, version.split("."))
+          version_ms, version_ls = major << 16 | minor, patch << 16
           assert struct.pack("<IIIIII", 0xFEEF04BD, 0x10000,
-                             (a := [int(n) for n in version.split(".")])[0] << 16 | a[1],
-                             a[2] << 16, a[0] << 16 | a[1], a[2] << 16) in data
+                             version_ms, version_ls, version_ms, version_ls) in data
           for license_path in ("assets/THIRD-PARTY-NOTICES.txt", "assets/WanaKana-LICENSE.txt",
                                "assets/YesPlayMusic-LICENSE.txt", "assets/fonts/OFL.txt"):
-              assert Path(license_path).read_bytes() in data, license_path
+              # Win32 resource compilation embeds the checkout's exact bytes.
+              # Accept Windows CRLF or repository LF, but require each whole license.
+              license_data = Path(license_path).read_bytes()
+              windows_license = license_data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+              assert license_data in data or windows_license in data, license_path
           shutil.copyfile(exe, app)
           assert Path(app).read_bytes() == data
           prefix = f"kumori-music-{version}/"
