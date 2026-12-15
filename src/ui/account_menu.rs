@@ -448,7 +448,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     right: client.right - 1,
                     bottom: client.bottom - 1,
                 };
-                rounded(dc, inner, p(19), MENU_SURFACE);
+                rounded(dc, inner, p(19), PANEL);
                 VISUAL.with_borrow(|state| {
                     text(
                         dc,
@@ -500,7 +500,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let hover = item.enabled && POINTER.get() == draw.hwndItem;
             let mid = (r.bottom - r.top) / 2;
             VISUAL.with_borrow(|state| {
-                fill(draw.hDC, &r, MENU_SURFACE);
+                fill(draw.hDC, &r, PANEL);
                 if focus || hover || pressed {
                     rounded(draw.hDC, r, p(12), if pressed { SELECTED } else { CONTROL });
                 }

@@ -131,7 +131,7 @@ pub enum Appearance {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Accent {
     #[default]
-    Rose,
+    #[serde(alias = "Rose")]
     Mint,
     Sunset,
     Ocean,
@@ -1007,6 +1007,26 @@ mod tests {
             let restored: Library = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
             assert_eq!(restored.preferences.animations, enabled);
         }
+    }
+
+    #[test]
+    fn visual_rollback_reads_the_previous_rose_palette_without_resetting_library() {
+        let library: Library = serde_json::from_str(
+            r#"{"volume":37,"preferences":{"accent":"Rose","animations":false,"cache_mib":128,"output_device":"USB DAC"}}"#,
+        )
+        .unwrap();
+        assert_eq!(library.preferences.accent, Accent::Mint);
+        assert_eq!(library.volume, 37);
+        assert!(!library.preferences.animations);
+        assert_eq!(library.preferences.cache_mib, 128);
+        assert_eq!(
+            library.preferences.output_device.as_deref(),
+            Some("USB DAC")
+        );
+        assert_eq!(
+            serde_json::to_string(&library.preferences.accent).unwrap(),
+            r#""Mint""#
+        );
     }
 
     #[test]

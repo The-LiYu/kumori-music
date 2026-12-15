@@ -2,24 +2,23 @@
 //! artist search, not the generic table for playable songs.
 use super::*;
 
-const TOP: i32 = 162;
-pub(super) const GAP: i32 = 22;
-const ROW_GAP: i32 = 23;
-const MIN_CARD: i32 = 156;
+const TOP: i32 = 143;
+const GAP: i32 = 22;
+const ROW_GAP: i32 = 19;
+pub(super) const COLUMNS: i32 = 5;
 
-pub(super) fn columns(room: i32) -> i32 {
-    ((room + GAP) / (MIN_CARD + GAP)).clamp(1, 6)
+pub(super) fn artwork_size(width: i32) -> i32 {
+    (width * 82 / 100).max(1)
 }
 
-pub(super) fn card_height(width: i32, caption: bool) -> i32 {
-    width + if caption { 51 } else { 33 }
+pub(super) fn card_height(width: i32) -> i32 {
+    artwork_size(width) + 41
 }
 
 struct Layout {
     left: i32,
     right: i32,
     bottom: i32,
-    columns: i32,
     width: i32,
     height: i32,
     step: i32,
@@ -27,15 +26,12 @@ struct Layout {
 
 impl Layout {
     fn new(g: Geometry) -> Self {
-        let room = g.right - g.main - 11;
-        let columns = columns(room);
-        let width = ((room - GAP * (columns - 1)) / columns).max(1);
-        let height = card_height(width, false);
+        let width = ((g.right - g.main - 11 - GAP * (COLUMNS - 1)) / COLUMNS).max(1);
+        let height = card_height(width);
         Self {
             left: g.main,
             right: g.right,
             bottom: g.footer - 9,
-            columns,
             width,
             height,
             step: height + ROW_GAP,
@@ -45,18 +41,18 @@ impl Layout {
     fn position(&self, index: usize, scroll: i32) -> (i32, i32) {
         let index = index as i32;
         (
-            self.left + index % self.columns * (self.width + GAP),
-            TOP + index / self.columns * self.step - scroll,
+            self.left + index % COLUMNS * (self.width + GAP),
+            TOP + index / COLUMNS * self.step - scroll,
         )
     }
 
     fn limit(&self, count: usize) -> i32 {
-        (TOP + count.div_ceil(self.columns as usize) as i32 * self.step - self.bottom).max(0)
+        (TOP + count.div_ceil(COLUMNS as usize) as i32 * self.step - self.bottom).max(0)
     }
 
     fn visible_rows(&self, count: usize, scroll: i32, margin: i32) -> std::ops::Range<usize> {
-        let first = ((scroll - margin).max(0) / self.step) * self.columns;
-        let rows = ((self.bottom - TOP + scroll + margin).max(0) / self.step + 1) * self.columns;
+        let first = ((scroll - margin).max(0) / self.step) * COLUMNS;
+        let rows = ((self.bottom - TOP + scroll + margin).max(0) / self.step + 1) * COLUMNS;
         (first as usize).min(count)..(rows as usize).min(count)
     }
 
@@ -68,8 +64,8 @@ impl Layout {
         let dy = y - TOP + scroll;
         let col = dx / (self.width + GAP);
         let row = dy / self.step;
-        let index = (row * self.columns + col) as usize;
-        (col < self.columns
+        let index = (row * COLUMNS + col) as usize;
+        (col < COLUMNS
             && index < count
             && dx % (self.width + GAP) < self.width
             && dy % self.step < self.height)
@@ -220,18 +216,12 @@ impl Native {
         });
     }
 
-    pub unsafe fn artist_move_focus(&self, key: u16) {
+    pub unsafe fn artist_move_focus(&self, step: isize) {
         VISUAL.with_borrow_mut(|state| {
             let layout = Layout::new(state.layout);
             let artists = &mut state.artists;
             let Some(last) = artists.tiles.len().checked_sub(1) else {
                 return;
-            };
-            let step = match key {
-                VK_LEFT => -1,
-                VK_RIGHT => 1,
-                VK_UP => -(layout.columns as isize),
-                _ => layout.columns as isize,
             };
             let target = artists
                 .focused
@@ -266,47 +256,42 @@ fn hit(state: &Visual, lp: LPARAM) -> Option<usize> {
     Layout::new(state.layout).hit(x, y, state.artists.tiles.len(), state.artists.scroll)
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Emphasis {
-    None,
-    Hover,
-    Focus,
-}
-
 pub(super) unsafe fn paint_card(
     hdc: HDC,
     state: &Visual,
     label: &str,
     cover: Option<&Cover>,
     [x, y, w]: [i32; 3],
-    subtitle: Option<&str>,
-    emphasis: Emphasis,
+    marked: bool,
 ) {
     let p = |v| v * state.dpi / 96;
+    let art = artwork_size(w);
+    let left = x + (w - art) / 2;
     let image = RECT {
-        left: p(x),
+        left: p(left),
         top: p(y),
-        right: p(x + w),
-        bottom: p(y + w),
+        right: p(left + art),
+        bottom: p(y + art),
     };
-    if matches!(emphasis, Emphasis::Focus) {
-        let mut ring = image;
-        InflateRect(&mut ring, p(3).max(1), p(3).max(1));
-        rounded(hdc, ring, p(26), PINK);
-    }
     if let Some(cover) = cover {
-        cover_image(hdc, cover, image, p(20));
+        cover_image(hdc, cover, image, p(24));
     } else {
-        rounded(hdc, image, p(20), CONTROL);
-        draw_mark(hdc, x + w / 2, y + w / 2, 29, state.dpi, "\u{e77b}", MUTED);
+        rounded(hdc, image, p(24), CONTROL);
+        draw_mark(
+            hdc,
+            left + art / 2,
+            y + art / 2,
+            25,
+            state.dpi,
+            "\u{e77b}",
+            MUTED,
+        );
     }
-    let marked = !matches!(emphasis, Emphasis::None);
-    let name_width = if marked { w - 26 } else { w };
     let label_rect = RECT {
         left: p(x),
-        top: p(y + w + 6),
-        right: p(x + name_width),
-        bottom: p(y + w + 29),
+        top: p(y + art + 6),
+        right: p(x + w),
+        bottom: p(y + art + 29),
     };
     text(
         hdc,
@@ -314,18 +299,8 @@ pub(super) unsafe fn paint_card(
         label_rect,
         state.bold,
         if marked { PINK } else { TEXT },
-        0,
+        DT_CENTER,
     );
-    if marked {
-        draw_mark(hdc, x + w - 8, y + w + 18, 12, state.dpi, "\u{e76c}", PINK);
-    }
-    if let Some(subtitle) = subtitle {
-        let mut r = label_rect;
-        r.top = p(y + w + 28);
-        r.bottom = p(y + w + 48);
-        r.right = image.right;
-        text(hdc, subtitle, r, state.small, MUTED, 0);
-    }
 }
 
 pub(super) unsafe fn paint(hdc: HDC, state: &Visual) {
@@ -339,8 +314,7 @@ pub(super) unsafe fn paint(hdc: HDC, state: &Visual) {
         right: p(g.right),
         bottom: p(top + height),
     };
-    text(hdc, "音乐库", text_rect(60, 22), state.small, MUTED, 0);
-    text(hdc, "关注的歌手", text_rect(82, 44), state.large, TEXT, 0);
+    text(hdc, "关注的歌手", text_rect(69, 40), state.large, TEXT, 0);
     if artists.tiles.is_empty() {
         let message = if state.status.is_empty() {
             &state.empty
@@ -353,7 +327,7 @@ pub(super) unsafe fn paint(hdc: HDC, state: &Visual) {
     text(
         hdc,
         &format!("{} 位歌手", artists.tiles.len()),
-        text_rect(129, 22),
+        text_rect(110, 24),
         state.small,
         MUTED,
         0,
@@ -382,14 +356,7 @@ pub(super) unsafe fn paint(hdc: HDC, state: &Visual) {
             &tile.title,
             cover,
             [x, y, layout.width],
-            None,
-            if artists.focused == Some(index) {
-                Emphasis::Focus
-            } else if artists.hovered == Some(index) {
-                Emphasis::Hover
-            } else {
-                Emphasis::None
-            },
+            artists.hovered == Some(index) || artists.focused == Some(index),
         );
     }
     let limit = layout.limit(artists.tiles.len());
@@ -428,7 +395,7 @@ mod tests {
             let count = 42;
             let limit = layout.limit(count);
             for index in 0..count {
-                let scroll = ((index / layout.columns as usize) as i32 * layout.step).min(limit);
+                let scroll = ((index / COLUMNS as usize) as i32 * layout.step).min(limit);
                 let (x, y) = layout.position(index, scroll);
                 assert_eq!(
                     layout.hit(x + layout.width / 2, y + layout.height / 2, count, scroll),

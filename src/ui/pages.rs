@@ -1,6 +1,4 @@
 use super::*;
-#[path = "artist_landing.rs"]
-mod artist_landing;
 #[path = "detail_compact.rs"]
 mod detail_compact;
 use std::collections::HashSet;
@@ -58,6 +56,7 @@ pub(super) fn current_cover(
 }
 
 const ROW: i32 = 64;
+const ALBUM_COLUMNS: usize = 5;
 const ALBUM_GAP: i32 = 24;
 const SONG_ART_SIZE: u32 = 80;
 const ALBUM_ART_SIZE: u32 = 256;
@@ -101,7 +100,6 @@ pub struct DetailHit {
 struct AlbumGrid {
     heading: i32,
     cards_y: i32,
-    columns: usize,
     width: i32,
     stride: i32,
     count: usize,
@@ -109,13 +107,12 @@ struct AlbumGrid {
 
 impl AlbumGrid {
     fn new(g: Geometry, heading: i32, count: usize) -> Self {
-        let room = g.right - g.main;
-        let columns = artist_cards::columns(room);
-        let width = ((room - ALBUM_GAP * (columns - 1)) / columns).max(1);
+        let width = ((g.right - g.main - ALBUM_GAP * (ALBUM_COLUMNS as i32 - 1))
+            / ALBUM_COLUMNS as i32)
+            .max(30);
         Self {
             heading,
             cards_y: heading + 49,
-            columns: columns as usize,
             width,
             stride: width + 67,
             count,
@@ -126,21 +123,21 @@ impl AlbumGrid {
         if self.count == 0 {
             self.cards_y + 38
         } else {
-            self.cards_y + self.count.div_ceil(self.columns) as i32 * self.stride
+            self.cards_y + self.count.div_ceil(ALBUM_COLUMNS) as i32 * self.stride
         }
     }
 
     fn visible(self, g: Geometry, preload: i32) -> Range<usize> {
         let start = ((TOP - self.cards_y).div_euclid(self.stride) - preload).max(0);
         let end = ((g.footer - 25 - self.cards_y).div_euclid(self.stride) + 1 + preload).max(0);
-        (start as usize * self.columns).min(self.count)
-            ..(end as usize * self.columns).min(self.count)
+        (start as usize * ALBUM_COLUMNS).min(self.count)
+            ..(end as usize * ALBUM_COLUMNS).min(self.count)
     }
 
     fn position(self, g: Geometry, index: usize) -> (i32, i32) {
         (
-            g.main + (index % self.columns) as i32 * (self.width + ALBUM_GAP),
-            self.cards_y + (index / self.columns) as i32 * self.stride,
+            g.main + (index % ALBUM_COLUMNS) as i32 * (self.width + ALBUM_GAP),
+            self.cards_y + (index / ALBUM_COLUMNS) as i32 * self.stride,
         )
     }
 
@@ -151,13 +148,13 @@ impl AlbumGrid {
             return None;
         }
         let column = rel_x / (self.width + ALBUM_GAP);
-        if column >= self.columns as i32
+        if column >= ALBUM_COLUMNS as i32
             || rel_x % (self.width + ALBUM_GAP) >= self.width
             || rel_y % self.stride >= self.width + 48
         {
             return None;
         }
-        let index = rel_y as usize / self.stride as usize * self.columns + column as usize;
+        let index = rel_y as usize / self.stride as usize * ALBUM_COLUMNS + column as usize;
         (index < self.count).then_some(index)
     }
 }
@@ -176,8 +173,12 @@ struct DetailLayout {
 impl DetailLayout {
     fn new(g: Geometry, detail: &Detail, library: bool) -> Self {
         let artist = detail.albums.is_some();
-        let hero = artist.then(|| artist_landing::Hero::new(g));
-        let cover = hero.map_or_else(|| detail_cover_size(g), |hero| hero.art_size);
+        let cover = if artist {
+            let previous = ((g.right - g.main) * 3 / 10).clamp(155, 288);
+            (previous * 88 + 50) / 100
+        } else {
+            detail_cover_size(g)
+        };
         let intro = TOP + 9 - detail.scroll;
         let top = if detail.compact.is_some() {
             if library { 183 } else { 145 }
@@ -186,8 +187,8 @@ impl DetailLayout {
         };
         let rows = if detail.compact.is_some() {
             top - detail.scroll
-        } else if let Some(hero) = hero {
-            hero.rows(intro)
+        } else if artist {
+            intro + cover + 62
         } else {
             detail_compact::compact_rows_top(intro, cover)
         };
@@ -207,8 +208,8 @@ impl DetailLayout {
             rows,
             albums,
             limit,
-            info_x: hero.map_or(g.main + cover + 38, |hero| hero.text_x),
-            actions_y: hero.map_or(intro + cover - 40, |hero| hero.actions(intro)),
+            info_x: g.main + cover + if artist { 55 } else { 38 },
+            actions_y: intro + cover - if artist { 70 } else { 40 },
         }
     }
 
@@ -274,9 +275,9 @@ fn page_rect(state: &Visual, x: i32, y: i32, w: i32, h: i32) -> RECT {
 }
 
 impl Native {
-    pub unsafe fn begin_detail(&self, title: &str, art_id: u64, artist: bool) {
+    pub unsafe fn begin_detail(&self, title: &str, art_id: u64) {
         let info = music::Collection::from_payload(&serde_json::Value::Null, title, Vec::new());
-        self.show_detail(info, art_id, &[], DetailPhase::Loading, artist);
+        self.show_detail(info, art_id, &[], DetailPhase::Loading, false);
     }
 
     pub unsafe fn fail_detail(&self, message: String) {
@@ -1092,31 +1093,7 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
         p(g.right + 6),
         p(g.footer - 25),
     );
-    if detail.albums.is_some() {
-        artist_landing::paint(hdc, state, detail, page.intro);
-        if !matches!(detail.phase, DetailPhase::Ready) {
-            RestoreDC(hdc, saved);
-            return;
-        }
-        text(
-            hdc,
-            "热门歌曲",
-            rect(g.main, page.rows - 45, g.right - g.main, 34),
-            state.large,
-            TEXT,
-            0,
-        );
-        if detail.tracks.is_empty() {
-            text(
-                hdc,
-                "暂无热门歌曲。",
-                rect(g.main, page.rows, g.right - g.main, 30),
-                state.font,
-                MUTED,
-                0,
-            );
-        }
-    } else if detail.compact.is_none() {
+    if detail.compact.is_none() {
         let art = rect(g.main, page.intro, page.cover, page.cover);
         if cover_transition::hiding(state.view, detail_artwork(state, page.intro, page.cover)) {
             // Shared artwork is still travelling to this exact slot.
@@ -1139,8 +1116,13 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
             );
         }
         let remaining = g.right - page.info_x;
-        let y = page.intro + 6;
-        let (title_h, owner_offset, count_offset, description_offset) = (36, 39, 63, 85);
+        let artist = detail.albums.is_some();
+        let y = page.intro + if artist { (page.cover / 5).min(40) } else { 6 };
+        let (title_h, owner_offset, count_offset, description_offset) = if artist {
+            (46, 56, 80, 105)
+        } else {
+            (36, 39, 63, 85)
+        };
         text(
             hdc,
             &detail.info.title,

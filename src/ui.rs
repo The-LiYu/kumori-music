@@ -1064,8 +1064,7 @@ impl App {
         self.online.clear();
         self.online_title.clone_from(&title);
         self.play_on_arrival = false;
-        self.ui
-            .begin_detail(&title, art_id, matches!(origin, Origin::Artist(_)));
+        self.ui.begin_detail(&title, art_id);
         if self.screen == View::Online {
             self.rebuild(None);
         } else {
@@ -3559,7 +3558,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         app.open_followed_artist(id);
                     }
                 } else {
-                    app.ui.artist_move_focus(wp as u16);
+                    let step = match wp as u16 {
+                        VK_LEFT => -1,
+                        VK_RIGHT => 1,
+                        VK_UP => -5,
+                        _ => 5,
+                    };
+                    app.ui.artist_move_focus(step);
                     app.request_gallery_covers();
                 }
             }

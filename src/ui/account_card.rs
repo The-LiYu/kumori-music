@@ -18,7 +18,7 @@ impl Card {
         let max_width = if connected { 504 } else { 796 };
         let w = (layout.right - layout.main).min(max_width);
         let h = if connected { 216 } else { CARD_H };
-        let x = layout.main + (layout.right - layout.main - w) / 2;
+        let x = (layout.width - w) / 2;
         let y = 66 + ((layout.footer - 66 - h) / 3).max(10);
         Self { x, y, w, h }
     }
@@ -296,11 +296,7 @@ pub(super) unsafe fn draw_button(dc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual)
     let color = if disabled {
         surface
     } else if id == AUTH_SUBMIT {
-        if pressed {
-            rgb(239, 110, 138)
-        } else {
-            ACCENT_FILL
-        }
+        if pressed { rgb(242, 94, 144) } else { PINK }
     } else if pressed || current {
         SELECTED
     } else if hover {
@@ -416,7 +412,7 @@ mod tests {
                     assert_eq!(
                         GetPixel(dc, 55, 5),
                         themed(if id == AUTH_SUBMIT {
-                            ACCENT_FILL
+                            PINK
                         } else if id == EMAIL {
                             SELECTED
                         } else {
