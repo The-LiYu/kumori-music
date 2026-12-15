@@ -16,6 +16,8 @@ use std::{
 };
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 
+pub mod intelligence;
+
 static RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, std::io::Error>> =
     OnceLock::new();
 
@@ -350,8 +352,6 @@ impl SearchType {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Feed {
-    Recommended,
-    Charts,
     MyPlaylists,
     Daily,
     Radio,
@@ -365,8 +365,6 @@ pub enum Feed {
 impl Feed {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Recommended => "推荐歌单",
-            Self::Charts => "排行榜",
             Self::MyPlaylists => "我的歌单",
             Self::Daily => "每日推荐",
             Self::Radio => "私人 FM",
@@ -461,20 +459,12 @@ pub fn search(
 }
 
 pub fn feed(which: Feed, session: Option<&Session>) -> Result<(String, Vec<Track>)> {
-    if session.is_none() && !matches!(which, Feed::Recommended | Feed::Charts) {
+    if session.is_none() {
         return Err("请先打开网易云账号并登录。".into());
     }
     let net = client(session);
     let query = Query::new().param("limit", "100");
     let (items, kind) = match which {
-        Feed::Recommended => (
-            body(execute(net.personalized(&query))?)?["result"].clone(),
-            SearchType::Playlist,
-        ),
-        Feed::Charts => (
-            body(execute(net.toplist(&query))?)?["list"].clone(),
-            SearchType::Playlist,
-        ),
         Feed::MyPlaylists => {
             let query = query.param(
                 "uid",
@@ -531,9 +521,35 @@ pub fn feed(which: Feed, session: Option<&Session>) -> Result<(String, Vec<Track
     Ok((which.title().to_string(), catalog(&items, kind)))
 }
 
-pub fn library_playlists(session: &Session) -> Result<Section> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryPlaylistKind {
+    Custom,
+    Subscribed,
+    Protected,
+}
+
+fn library_playlist_kind(item: &Value, uid: u64) -> LibraryPlaylistKind {
+    let owner = item["userId"]
+        .as_u64()
+        .or_else(|| item["creator"]["userId"].as_u64());
+    match owner {
+        Some(owner) if owner != uid => LibraryPlaylistKind::Subscribed,
+        Some(_) if item["specialType"].as_u64() == Some(0) => LibraryPlaylistKind::Custom,
+        // Keep the built-in Likes playlist and uncertain records out of the
+        // destructive path; the spelling of the playlist name is not evidence.
+        _ => LibraryPlaylistKind::Protected,
+    }
+}
+
+pub struct LibraryPlaylists {
+    pub section: Section,
+    pub kinds: HashMap<u64, LibraryPlaylistKind>,
+}
+
+pub fn library_playlists(session: &Session) -> Result<LibraryPlaylists> {
     let client = client(Some(session));
     let mut tiles = Vec::new();
+    let mut kinds = HashMap::new();
     let mut seen = std::collections::HashSet::new();
     let take = 50;
     let mut offset = 0;
@@ -555,6 +571,7 @@ pub fn library_playlists(session: &Session) -> Result<Section> {
             if let Some(count) = item["trackCount"].as_u64() {
                 tile.caption = format!("{count} 首");
             }
+            kinds.insert(tile.id, library_playlist_kind(item, session.user_id));
             Some(tile)
         }));
         if tiles.len() == previous || !payload["more"].as_bool().unwrap_or(false) {
@@ -562,10 +579,13 @@ pub fn library_playlists(session: &Session) -> Result<Section> {
         }
         offset += items.len();
     }
-    Ok(Section {
-        title: "我的歌单",
-        columns: 5,
-        tiles,
+    Ok(LibraryPlaylists {
+        section: Section {
+            title: "我的歌单",
+            columns: 5,
+            tiles,
+        },
+        kinds,
     })
 }
 
@@ -573,6 +593,29 @@ pub fn library_playlists(session: &Session) -> Result<Section> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn library_delete_only_offered_for_confirmed_custom_lists() {
+        let cases = [
+            (
+                json!({"userId":7, "specialType":0}),
+                LibraryPlaylistKind::Custom,
+            ),
+            (
+                json!({"userId":7, "specialType":5}),
+                LibraryPlaylistKind::Protected,
+            ),
+            (json!({"userId":7}), LibraryPlaylistKind::Protected),
+            (
+                json!({"creator":{"userId":9}, "specialType":0}),
+                LibraryPlaylistKind::Subscribed,
+            ),
+            (json!({"specialType":0}), LibraryPlaylistKind::Protected),
+        ];
+        for (record, expected) in cases {
+            assert_eq!(library_playlist_kind(&record, 7), expected);
+        }
+    }
 
     #[test]
     fn playlist_first_page_keeps_server_order_and_defers_missing_ids() {

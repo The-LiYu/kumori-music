@@ -7,6 +7,7 @@
 前往 [GitHub Releases](https://github.com/TheFlyFly/kumori-music/releases/latest) 下载 Windows x64 压缩包。解压后运行 Kumori Music.exe。应用首次启动时为未登录状态，已有安装会继续读取同一 Windows 用户的本地设置。
 
 - 播放网易云公开歌曲与本地音频，查看歌单和音乐库。
+- 登录网易云后，打开「音乐库 → 更多 → 心动模式」。播放器从「我喜欢的音乐」随机选择种子曲目，向网易云请求推荐，将返回的歌曲加入新的播放队列。这不是普通随机播放。收藏为空或推荐不可用时，不会替换原队列。
 - 点击播放栏右侧的上箭头或歌曲封面打开歌词页。歌词随进度高亮，点击歌词跳转，按 Esc 收起。
 - 最小化时，播放器保留在任务栏并继续播放。点击 × 默认收进系统托盘，可在「设置 → 关闭按钮行为」改为直接退出。点击任务栏按钮或托盘图标可恢复窗口，右键托盘图标可退出程序。
 - 曲库、设置和通过 Windows DPAPI 加密的登录状态保存在用户本机的 `%LOCALAPPDATA%\Qingyin` 中。
@@ -49,7 +50,8 @@ Rust 2024 Edition、Win32/GDI/DWM、Rodio/Symphonia/WASAPI、Windows Media Found
 | 网易云每日推荐、私人 FM、在线歌单编辑、云盘读写、播放记录、VIP 音源 | 已接入客户端逻辑，需实际账号验证 |
 | MV、系统媒体键、自定义快捷键、音质、主题、缓存设置 | 已接入，完整设备与媒体覆盖仍待验证 |
 | Last.fm | 已接入，需要用户自己的 API Key 和 Shared Secret 实测授权 |
-| UnblockNeteaseMusic 备用音源、Discord Rich Presence、心动模式、完整的原版分类与设置项 | 待迁移 |
+| 心动模式 | 已接入网易云心动推荐；解析测试覆盖有效歌单、空收藏和推荐顺序，实际播放需网易云账号验证 |
+| UnblockNeteaseMusic 备用音源、Discord Rich Presence、完整的原版分类与设置项 | 待迁移 |
 
 ## 拉取源码与构建
 

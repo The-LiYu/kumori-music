@@ -2,6 +2,8 @@
 mod account_card;
 #[path = "account_menu.rs"]
 pub(super) mod account_menu;
+#[path = "artist_cards.rs"]
+mod artist_cards;
 #[path = "cover_motion.rs"]
 mod cover_motion;
 #[path = "cover_transition.rs"]
@@ -109,6 +111,7 @@ struct Visual {
     layout: Geometry,
     query_height: i32,
     search: search_native::SearchVisual,
+    artists: artist_cards::Artists,
     view: View,
     title: String,
     count: usize,
@@ -165,6 +168,7 @@ impl Default for Visual {
             layout: Geometry::default(),
             query_height: 19,
             search: search_native::SearchVisual::default(),
+            artists: artist_cards::Artists::default(),
             view: View::Local,
             title: String::new(),
             count: 0,
@@ -596,6 +600,7 @@ impl Native {
         let (view, method, connected, back, count, cloud, query_height) =
             VISUAL.with_borrow_mut(|state| {
                 state.layout = geometry;
+                artist_cards::fit(state);
                 (
                     state.view,
                     state.auth_method,
@@ -631,8 +636,12 @@ impl Native {
         let detail = self.detail_open();
         let compact = VISUAL.with_borrow(pages::compact_visible);
         let searching = view == View::Search && !self.show_lyrics;
-        let list =
-            !grid && !detail && !matches!(view, View::Account | View::Search) && !self.show_lyrics;
+        let artist_grid = VISUAL.with_borrow(artist_cards::active);
+        let list = !grid
+            && !detail
+            && !artist_grid
+            && !matches!(view, View::Account | View::Search)
+            && !self.show_lyrics;
         let account = view == View::Account && !self.show_lyrics;
         for (id, x, wide) in [
             (HOME, middle - 121, 64),
@@ -960,6 +969,9 @@ impl Native {
 
     pub fn visible_gallery_tiles(&self) -> Vec<covers::Tile> {
         VISUAL.with_borrow(|state| {
+            if artist_cards::active(state) {
+                return artist_cards::visible(state);
+            }
             grid(state)
                 .0
                 .into_iter()
@@ -987,15 +999,23 @@ impl Native {
     pub unsafe fn cover(&self, id: u64, url: String, cover: Cover) {
         VISUAL.with_borrow_mut(|state| {
             if state.covers.len() >= 64 && !state.covers.contains_key(&id) {
-                let visible: std::collections::HashSet<_> = grid(state)
-                    .0
-                    .into_iter()
-                    .flat_map(|band| band.placements)
-                    .filter(|tile| {
-                        tile.y < state.layout.footer && tile.y + tile.height > gallery_top(state)
-                    })
-                    .map(|tile| tile.tile.id)
-                    .collect();
+                let visible: std::collections::HashSet<_> = if artist_cards::active(state) {
+                    artist_cards::visible(state)
+                        .into_iter()
+                        .map(|tile| tile.id)
+                        .collect()
+                } else {
+                    grid(state)
+                        .0
+                        .into_iter()
+                        .flat_map(|band| band.placements)
+                        .filter(|tile| {
+                            tile.y < state.layout.footer
+                                && tile.y + tile.height > gallery_top(state)
+                        })
+                        .map(|tile| tile.tile.id)
+                        .collect()
+                };
                 if let Some(old) = state
                     .covers
                     .keys()
@@ -1006,7 +1026,11 @@ impl Native {
                 }
             }
             state.covers.insert(id, (url, cover));
-            invalidate_tile(self.window, state, id);
+            if artist_cards::active(state) {
+                artist_cards::invalidate(self.window, state);
+            } else {
+                invalidate_tile(self.window, state, id);
+            }
         });
     }
 
@@ -1053,6 +1077,7 @@ impl Native {
             state.track_cover = None;
             Self::release_detail(state);
             Self::release_search_art(state);
+            artist_cards::release(state);
             state.tile_hover = None;
         });
     }
@@ -1138,7 +1163,7 @@ impl Native {
 
     pub unsafe fn begin_gallery_cover(&self, anchor: &cover_transition::Anchor) {
         let animation = VISUAL.with_borrow(|state| {
-            let (from, image) = gallery_cover(state, anchor)?;
+            let (from, image) = gallery_cover(state, anchor, true)?;
             let to = pages::cover_frame(state, 0)?;
             Some((from, copied_cover(image), to))
         });
@@ -1149,7 +1174,7 @@ impl Native {
 
     pub unsafe fn begin_return_cover(&self, anchor: &cover_transition::Anchor) {
         let animation = VISUAL.with_borrow(|state| {
-            let (to, _) = gallery_cover(state, anchor)?;
+            let (to, _) = gallery_cover(state, anchor, false)?;
             let (from, image) = pages::current_cover(state, anchor.id)?;
             Some((from, image, to))
         });
@@ -1161,7 +1186,7 @@ impl Native {
     pub unsafe fn restore_gallery_cover_scroll(&self, anchor: &cover_transition::Anchor) {
         let actual = VISUAL.with_borrow_mut(|state| {
             state.scroll = anchor.scroll.clamp(0, max_scroll(state));
-            let (frame, _) = gallery_cover(state, anchor)?;
+            let (frame, _) = gallery_cover(state, anchor, true)?;
             Some(frame)
         });
         if !cover_transition::destination_matches(self.window, actual) {
@@ -1328,7 +1353,12 @@ impl Native {
         }
         ShowWindow(
             self.list,
-            if count > 0 && view != View::Search && !self.show_lyrics && !self.detail_open() {
+            if count > 0
+                && view != View::Search
+                && !self.show_lyrics
+                && !self.detail_open()
+                && !VISUAL.with_borrow(artist_cards::active)
+            {
                 SW_SHOWNA
             } else {
                 SW_HIDE
@@ -1491,6 +1521,9 @@ impl Native {
                 return;
             }
             state.status = status.to_owned();
+            if artist_cards::active(state) {
+                artist_cards::invalidate(self.window, state);
+            }
             if state.layout.lyrics {
                 let page = pages::LyricsLayout::new(state.layout);
                 let p = |px| px * state.dpi / 96;
@@ -1827,23 +1860,19 @@ impl Native {
 
     pub unsafe fn online_menu(&self) {
         use account_menu::Item;
-        const ICONS: [&str; ONLINE_FEEDS.len()] = [
-            "\u{e8f1}", "\u{e9d9}", "\u{e93c}", "\u{e787}", "\u{ec4f}", "\u{e753}", "\u{e81c}",
-            "\u{e93c}", "\u{e77b}", "\u{e714}",
-        ];
+        const ICONS: [&str; ONLINE_FEEDS.len()] = ["\u{e93c}", "\u{e77b}", "\u{e714}"];
         let mut items: Vec<_> = ONLINE_FEEDS
             .into_iter()
             .zip(ICONS)
             .enumerate()
             .map(|(index, (feed, icon))| {
-                let mut item = Item::new(POPUP_ONLINE_FIRST + index as i32, feed.title(), icon);
-                item.divider = index == 2;
-                item
+                Item::new(POPUP_ONLINE_FIRST + index as i32, feed.title(), icon)
             })
             .collect();
-        let mut create = Item::new(POPUP_CREATE_PLAYLIST, "新建歌单…", "\u{e710}");
-        create.divider = true;
-        items.push(create);
+        let mut heart_mode = Item::new(POPUP_HEART_MODE, "心动模式", "\u{eb51}");
+        heart_mode.divider = true;
+        items.push(heart_mode);
+        items.push(Item::new(POPUP_CREATE_PLAYLIST, "新建歌单…", "\u{e710}"));
         account_menu::open(
             self.window,
             self.button(ONLINE_MENU),
@@ -1851,6 +1880,10 @@ impl Native {
             226,
             items,
         );
+    }
+
+    pub unsafe fn library_card_menu(&self, labels: &[&str]) -> Option<usize> {
+        self.cursor_menu(labels.iter().copied())
     }
 
     pub unsafe fn row_menu(&self, actions: &[(&str, RowAction)]) -> Option<RowAction> {
@@ -3212,8 +3245,12 @@ fn copied_cover(art: &Cover) -> Cover {
 fn gallery_cover<'a>(
     state: &'a Visual,
     anchor: &cover_transition::Anchor,
+    already_visible: bool,
 ) -> Option<(cover_motion::Frame, &'a Cover)> {
-    if state.layout.lyrics || state.explore_feed != anchor.category {
+    if state.layout.lyrics
+        || state.explore_feed != anchor.category
+        || (already_visible && state.view != anchor.view)
+    {
         return None;
     }
     let url = anchor.url.as_deref()?;
@@ -3222,7 +3259,13 @@ fn gallery_cover<'a>(
         return None;
     }
     let (bands, total) = grid_for(state, anchor.view, 0);
-    let scroll = anchor.scroll.clamp(0, (total - state.layout.footer).max(0));
+    let scroll = if already_visible {
+        // Match the actual grid pixels, even after a resize has changed the
+        // mathematical scroll limit but not yet clamped the drawn position.
+        state.scroll
+    } else {
+        anchor.scroll.clamp(0, (total - state.layout.footer).max(0))
+    };
     let band = bands.iter().find(|band| band.title == anchor.section)?;
     let matches = |p: &&Placement<'_>| {
         p.tile.id == anchor.id
@@ -3313,14 +3356,77 @@ fn library_back_anchor_matches_the_selected_playlist_not_another_copy_of_its_art
     };
     let (positions, _) = grid_for(&state, View::Library, anchor.scroll);
     let exact = &positions[0].placements[anchor.index];
-    let matched = gallery_cover(&state, &anchor)
+    let matched = gallery_cover(&state, &anchor, false)
         .expect("the clicked tile still exists")
         .0;
     assert_eq!(matched.edges[0], exact.x * state.dpi / 96);
     assert_eq!(matched.edges[1], exact.y * state.dpi / 96);
     // The URL can be identical; collection identity must match as well.
     anchor.origin = Origin::Album(7);
-    assert!(gallery_cover(&state, &anchor).is_none());
+    assert!(gallery_cover(&state, &anchor, false).is_none());
+}
+
+#[test]
+fn clicked_relax_playlist_uses_its_own_on_screen_artwork_not_the_play_badge() {
+    let url = "https://example.invalid/relax";
+    let mut state = Visual {
+        layout: Geometry {
+            width: 1104,
+            height: 702,
+            main: 62,
+            right: 1042,
+            footer: 638,
+            lyrics: false,
+        },
+        view: View::Library,
+        home_sections: vec![Section {
+            title: "我的歌单",
+            columns: 5,
+            tiles: (1..=5)
+                .map(|id| covers::Tile {
+                    id,
+                    title: if id == 4 { "休闲" } else { "歌单" }.into(),
+                    caption: String::new(),
+                    art: Some(url.into()),
+                    target: TileTarget::Playlist(id),
+                })
+                .collect(),
+        }],
+        ..Visual::default()
+    };
+    state.covers.insert(
+        4,
+        (
+            url.into(),
+            Cover {
+                width: 1,
+                height: 1,
+                bgra: vec![0, 0, 0, 255],
+            },
+        ),
+    );
+    // Screenshot arrow about (701, 265), minus the (1,31) native frame.
+    let click = (700 | (234 << 16)) as LPARAM;
+    let (tile, play, section, index) = find_tile(&state, click).expect("cover hit");
+    assert_eq!(tile.title, "休闲");
+    assert!(!play);
+    let anchor = cover_transition::Anchor {
+        view: state.view,
+        category: state.explore_feed,
+        section,
+        index,
+        id: tile.id,
+        origin: Origin::Playlist(4),
+        url: tile.art.clone(),
+        scroll: state.scroll,
+    };
+    let frame = gallery_cover(&state, &anchor, true).unwrap().0;
+    assert_eq!(frame.edges, [662, 222, 838, 398]);
+
+    // Simulate the still-drawn scroll after a geometry change reduced max_scroll.
+    state.scroll = 20;
+    let still_visible = gallery_cover(&state, &anchor, true).unwrap().0;
+    assert_eq!(still_visible.edges, [662, 202, 838, 378]);
 }
 
 struct ArtSurface {
@@ -3562,6 +3668,8 @@ unsafe fn paint_to(hdc: HDC, dirty: RECT, buffered: bool) {
             }
             if state.view == View::Search {
                 search_native::paint_search(hdc, state);
+            } else if artist_cards::active(state) {
+                artist_cards::paint(hdc, state);
             } else if pages::detail_visible(state) {
                 pages::paint_detail(hdc, state);
             } else if state.view.gallery() {

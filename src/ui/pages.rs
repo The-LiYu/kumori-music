@@ -7,8 +7,7 @@ use std::ops::Range;
 const TOP: i32 = 66;
 
 fn detail_cover_size(g: Geometry) -> i32 {
-    let previous = ((g.right - g.main) * 3 / 10).clamp(155, 288);
-    (previous * 88 + 50) / 100
+    detail_reveal::compact_cover_size(g.right - g.main)
 }
 
 fn detail_artwork(state: &Visual, intro: i32, size: i32) -> cover_motion::Frame {
@@ -46,7 +45,13 @@ const SONG_ART_SIZE: u32 = 80;
 const ALBUM_ART_SIZE: u32 = 256;
 
 thread_local! {
-    static REVEAL_START: Cell<Option<Instant>> = const { Cell::new(None) };
+    static REVEAL: Cell<Option<RowReveal>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+enum RowReveal {
+    WaitingForArtwork,
+    Running(Instant),
 }
 
 enum DetailPhase {
@@ -160,7 +165,13 @@ struct DetailLayout {
 
 impl DetailLayout {
     fn new(g: Geometry, detail: &Detail, library: bool) -> Self {
-        let cover = detail_cover_size(g);
+        let artist = detail.albums.is_some();
+        let cover = if artist {
+            let previous = ((g.right - g.main) * 3 / 10).clamp(155, 288);
+            (previous * 88 + 50) / 100
+        } else {
+            detail_cover_size(g)
+        };
         let intro = TOP + 9 - detail.scroll;
         let top = if detail.compact.is_some() {
             if library { 183 } else { 145 }
@@ -169,8 +180,10 @@ impl DetailLayout {
         };
         let rows = if detail.compact.is_some() {
             top - detail.scroll
-        } else {
+        } else if artist {
             intro + cover + 62
+        } else {
+            detail_reveal::compact_rows_top(intro, cover)
         };
         let songs_end = rows + detail.tracks.len() as i32 * ROW;
         let albums = detail.albums.as_ref().map(|section| {
@@ -188,8 +201,8 @@ impl DetailLayout {
             rows,
             albums,
             limit,
-            info_x: g.main + cover + 55,
-            actions_y: intro + cover - 70,
+            info_x: g.main + cover + if artist { 55 } else { 38 },
+            actions_y: intro + cover - if artist { 70 } else { 40 },
         }
     }
 
@@ -286,26 +299,37 @@ impl Native {
             && client_motion_enabled()
             && SetTimer(self.window, DETAIL_REVEAL_TIMER, 13, None) != 0
         {
-            REVEAL_START.set(Some(Instant::now()));
+            REVEAL.set(Some(if cover_transition::running(self.window) {
+                RowReveal::WaitingForArtwork
+            } else {
+                RowReveal::Running(Instant::now())
+            }));
             self.invalidate_revealing_rows();
         }
     }
 
     pub unsafe fn stop_detail_reveal(&self) {
-        if REVEAL_START.take().is_some() {
+        if REVEAL.take().is_some() {
             KillTimer(self.window, DETAIL_REVEAL_TIMER);
             self.invalidate_revealing_rows();
         }
     }
 
     pub unsafe fn tick_detail_reveal(&self) {
-        let active = REVEAL_START
-            .get()
-            .is_some_and(|start| start.elapsed() < detail_reveal::TOTAL);
-        if !active || !self.detail_open() || !client_motion_enabled() {
+        if !self.detail_open() || !client_motion_enabled() {
             self.stop_detail_reveal();
-        } else {
-            self.invalidate_revealing_rows();
+            return;
+        }
+        match REVEAL.get() {
+            Some(RowReveal::WaitingForArtwork) if !cover_transition::running(self.window) => {
+                REVEAL.set(Some(RowReveal::Running(Instant::now())));
+                self.invalidate_revealing_rows();
+            }
+            Some(RowReveal::Running(start)) if start.elapsed() < detail_reveal::TOTAL => {
+                self.invalidate_revealing_rows();
+            }
+            Some(RowReveal::Running(_)) => self.stop_detail_reveal(),
+            _ => {}
         }
     }
 
@@ -1140,11 +1164,17 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
             );
         }
         let remaining = g.right - page.info_x;
-        let y = page.intro + (page.cover / 5).min(40);
+        let artist = detail.albums.is_some();
+        let y = page.intro + if artist { (page.cover / 5).min(40) } else { 6 };
+        let (title_h, owner_offset, count_offset, description_offset) = if artist {
+            (46, 56, 80, 105)
+        } else {
+            (36, 39, 63, 85)
+        };
         text(
             hdc,
             &detail.info.title,
-            rect(page.info_x, y, remaining, 46),
+            rect(page.info_x, y, remaining, title_h),
             state.large,
             TEXT,
             0,
@@ -1158,7 +1188,7 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
             text(
                 hdc,
                 status,
-                rect(page.info_x, y + 55, remaining, 29),
+                rect(page.info_x, y + owner_offset, remaining, 29),
                 state.font,
                 MUTED,
                 0,
@@ -1169,7 +1199,7 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
         text(
             hdc,
             &detail.info.creator,
-            rect(page.info_x, y + 56, remaining, 23),
+            rect(page.info_x, y + owner_offset, remaining, 23),
             state.bold,
             TEXT,
             0,
@@ -1188,17 +1218,17 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
         text(
             hdc,
             &subtitle,
-            rect(page.info_x, y + 80, remaining, 22),
+            rect(page.info_x, y + count_offset, remaining, 22),
             state.font,
             MUTED,
             0,
         );
-        if page.actions_y > y + 126 {
+        if page.actions_y > y + description_offset + 22 {
             let description = detail.info.description.lines().next().unwrap_or("");
             text(
                 hdc,
                 description,
-                rect(page.info_x, y + 105, remaining, 22),
+                rect(page.info_x, y + description_offset, remaining, 22),
                 state.font,
                 MUTED,
                 0,
@@ -1232,7 +1262,10 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
     let content_w = g.right - g.main;
     let album_x = g.main + content_w * 47 / 100;
     let reveal = if detail.compact.is_none() {
-        REVEAL_START.get().map(|instant| instant.elapsed())
+        REVEAL.get().map(|reveal| match reveal {
+            RowReveal::WaitingForArtwork => Duration::ZERO,
+            RowReveal::Running(instant) => instant.elapsed(),
+        })
     } else {
         None
     };

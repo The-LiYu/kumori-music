@@ -23,13 +23,24 @@ impl Frame {
 
 pub(super) const DURATION: Duration = Duration::from_millis(285);
 
+pub(super) fn backdrop_alpha(elapsed: Duration) -> u8 {
+    if elapsed >= DURATION {
+        return 0;
+    }
+    const PAUSE: Duration = Duration::from_millis(25);
+    let t = (elapsed.saturating_sub(PAUSE).as_secs_f64() / (DURATION - PAUSE).as_secs_f64())
+        .clamp(0.0, 1.0);
+    (255.0 * (1.0 - t * t * (3.0 - 2.0 * t))).round().max(1.0) as u8
+}
+
 pub(super) fn interpolate(from: Frame, to: Frame, elapsed: Duration) -> Frame {
     if elapsed >= DURATION {
         return to;
     }
-    // Fast initial response and a gentle deceleration into the matched slot.
+    // Zero starting and ending velocity keep a 600px move from looking like
+    // a jump on the first compositor tick (or snapping at the landing slot).
     let t = elapsed.as_secs_f64() / DURATION.as_secs_f64();
-    let progress = 1.0 - (1.0 - t).powi(3);
+    let progress = t * t * (3.0 - 2.0 * t);
     let lerp = |a, b| (f64::from(a) + f64::from(b - a) * progress).round() as i32;
     Frame {
         edges: std::array::from_fn(|i| lerp(from.edges[i], to.edges[i])),
@@ -41,6 +52,23 @@ pub(super) fn interpolate(from: Frame, to: Frame, elapsed: Duration) -> Frame {
 mod tests {
     use super::*;
     #[test]
+    fn body_and_artwork_share_the_same_handoff() {
+        let mut last = 255;
+        for ms in 0..=285 {
+            let elapsed = Duration::from_millis(ms);
+            let alpha = backdrop_alpha(elapsed);
+            assert!(alpha <= last);
+            if ms <= 25 {
+                assert_eq!(alpha, 255);
+            } else if elapsed < DURATION {
+                assert!(alpha > 0);
+            }
+            last = alpha;
+        }
+        assert_eq!(backdrop_alpha(DURATION), 0);
+    }
+
+    #[test]
     fn artwork_starts_and_ends_pixel_exact_on_the_original_slots() {
         for dpi in [96, 120, 144, 168, 192, 288] {
             let p = |px: i32| px * dpi / 96;
@@ -49,13 +77,15 @@ mod tests {
                 diameter: p(22),
             };
             let detail = Frame {
-                edges: [p(62), p(80), p(350), p(368)],
+                edges: [p(62), p(75), p(250), p(263)],
                 diameter: p(28),
             };
             for (from, to) in [(tile, detail), (detail, tile)] {
                 assert_eq!(interpolate(from, to, Duration::ZERO), from);
                 assert_eq!(interpolate(from, to, DURATION), to);
                 assert_eq!(interpolate(from, to, DURATION * 2), to);
+                let first_display_tick = interpolate(from, to, Duration::from_millis(16));
+                assert!((first_display_tick.edges[0] - from.edges[0]).abs() <= p(7));
                 let middle = interpolate(from, to, Duration::from_millis(90));
                 assert_ne!(middle, from);
                 assert_ne!(middle, to);

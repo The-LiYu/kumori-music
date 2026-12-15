@@ -155,7 +155,7 @@ pub(super) unsafe fn snapshot(owner: HWND, bounds: RECT) -> Option<Snapshot> {
 // The compositor sees the bitmap, screen position and opacity as one
 // update. In particular, the first upload is made while the window is hidden;
 // there is never a visible window waiting on WM_PAINT for its first pixels.
-unsafe fn upload(hwnd: HWND, image: &Snapshot, origin: POINT, opacity: u8) -> bool {
+pub(super) unsafe fn upload(hwnd: HWND, image: &Snapshot, origin: POINT, opacity: u8) -> bool {
     let source = POINT { x: 0, y: 0 };
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
@@ -194,7 +194,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-unsafe fn new_window(owner: HWND, origin: POINT, size: SIZE) -> HWND {
+pub(super) unsafe fn new_window(owner: HWND, origin: POINT, size: SIZE) -> HWND {
     let instance = GetModuleHandleW(null());
     if !REGISTERED.get() {
         let class = WNDCLASSW {

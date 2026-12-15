@@ -1,9 +1,18 @@
 use std::time::Duration;
 
-pub(super) const ROWS: usize = 8;
-const STAGGER_MS: u64 = 7;
-const SWEEP_MS: u64 = 88;
+pub(super) const ROWS: usize = 5;
+const STAGGER_MS: u64 = 42;
+const SWEEP_MS: u64 = 145;
 pub(super) const TOTAL: Duration = Duration::from_millis(SWEEP_MS + (ROWS as u64 - 1) * STAGGER_MS);
+
+// The supplied width is the detail's padded content width, in logical pixels.
+pub(super) fn compact_cover_size(content_width: i32) -> i32 {
+    (content_width * 48 / 250).clamp(145, 188)
+}
+
+pub(super) fn compact_rows_top(intro: i32, cover: i32) -> i32 {
+    intro + cover + 28
+}
 
 pub(super) fn fraction(row: usize, elapsed: Duration) -> f32 {
     if row >= ROWS || elapsed >= TOTAL {
@@ -20,10 +29,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stagger_finishes_quickly_even_when_frames_are_skipped() {
+    fn only_five_rows_staircase_even_when_frames_are_skipped() {
         for step in [5, 7, 11, 17, 33] {
             let mut before = [0.0; ROWS];
-            for ms in (0..200).step_by(step) {
+            for ms in (0..390).step_by(step) {
                 let elapsed = Duration::from_millis(ms);
                 for row in 0..ROWS {
                     let p = fraction(row, elapsed);
@@ -36,7 +45,25 @@ mod tests {
             }
             assert_eq!(before, [1.0; ROWS]);
         }
-        assert!(TOTAL <= Duration::from_millis(140));
+        assert_eq!(TOTAL, Duration::from_millis(313));
+        for row in 1..ROWS {
+            let before = Duration::from_millis(row as u64 * STAGGER_MS - 1);
+            assert_eq!(fraction(row, before), 0.0);
+            assert!(fraction(row - 1, before) > 0.0);
+        }
         assert_eq!(fraction(ROWS, Duration::ZERO), 1.0);
+    }
+    #[test]
+    fn default_1104_by_702_client_fits_five_complete_song_rows() {
+        let content_width = 1104 - 2 * 62;
+        let row_height = 64;
+        let rows_top = compact_rows_top(75, compact_cover_size(content_width));
+        // Footer 64px, and 25px of clearance above it for status/footer.
+        let bottom = 702 - 64 - 25;
+        assert!(rows_top + 5 * row_height <= bottom);
+        assert!(rows_top + 6 * row_height > bottom);
+        for dpi in [96, 120, 144, 168, 192, 288] {
+            assert!((rows_top + 5 * row_height) * dpi / 96 <= bottom * dpi / 96);
+        }
     }
 }

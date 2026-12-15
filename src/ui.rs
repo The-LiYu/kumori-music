@@ -56,20 +56,12 @@ const GALLERY_RETRY_TIMER: usize = 5;
 const DETAIL_REVEAL_TIMER: usize = 10;
 const POPUP_ONLINE_FIRST: i32 = 400;
 const POPUP_DETAIL_FIRST: i32 = 430;
-const ONLINE_FEEDS: [Feed; 10] = [
-    Feed::Recommended,
-    Feed::Charts,
-    Feed::MyPlaylists,
-    Feed::Daily,
-    Feed::Radio,
-    Feed::Cloud,
-    Feed::Recent,
-    Feed::LikedAlbums,
-    Feed::LikedArtists,
-    Feed::LikedVideos,
-];
+// Home covers expose Daily and Radio. The Library bar already exposes
+// the playlist gallery, Cloud and Recent; keep only distinct entry points here.
+const ONLINE_FEEDS: [Feed; 3] = [Feed::LikedAlbums, Feed::LikedArtists, Feed::LikedVideos];
 const POPUP_CREATE_PLAYLIST: i32 = POPUP_ONLINE_FIRST + ONLINE_FEEDS.len() as i32;
 const POPUP_DETAIL_LAST: i32 = POPUP_DETAIL_FIRST + 3;
+const POPUP_HEART_MODE: i32 = 420;
 
 const LOCAL: i32 = 110;
 const NETEASE: i32 = 111;
@@ -273,6 +265,10 @@ enum Work {
     Liked(u64, u64, bool, music::Result<()>),
     Video(u64, String, music::Result<String>),
     Radio(music::Result<(String, Vec<Track>)>),
+    Intelligence(
+        (u64, u64),
+        music::Result<netease::intelligence::IntelligenceList>,
+    ),
     Edited(music::Result<()>, bool),
     PickPlaylist(u64, music::Result<Vec<(String, u64)>>),
     CloudUpload(usize, Vec<String>),
@@ -282,7 +278,8 @@ enum Work {
     GalleryCover(u64, String, Option<Cover>),
     TrackCover(u64, Cover),
     ProfileAvatar(u64, Cover),
-    LibraryPlaylists(u64, music::Result<Section>),
+    LibraryPlaylists(u64, music::Result<netease::LibraryPlaylists>),
+    LibraryPlaylistEdit(u64, u64, music::Result<()>),
 }
 
 struct Queue {
@@ -348,6 +345,7 @@ struct App {
     likes_pending: HashSet<u64>,
     session: Option<Session>,
     avatar_generation: u64,
+    intelligence_request: Option<(u64, u64)>,
     auth_method: LoginMethod,
     qr_request: auth_state::Request,
     form_request: auth_state::Request,
@@ -379,7 +377,7 @@ struct App {
     lastfm_generation: u64,
     lastfm_track: Option<(Track, u64, u64)>,
     sections: Vec<Option<Section>>,
-    my_playlists: Option<Section>,
+    my_playlists: Option<netease::LibraryPlaylists>,
     library_generation: u64,
     library_loading: bool,
     gallery_pending: HashSet<(u64, String)>,
@@ -446,6 +444,7 @@ impl App {
             likes_pending: HashSet::new(),
             session,
             avatar_generation: 0,
+            intelligence_request: None,
             auth_method: LoginMethod::default(),
             qr_request: auth_state::Request::default(),
             form_request: auth_state::Request::default(),
@@ -564,6 +563,20 @@ impl App {
         }
     }
 
+    fn followed_artist_view(&self) -> bool {
+        self.screen == View::Online && self.feed == Some(Feed::LikedArtists)
+    }
+
+    unsafe fn open_followed_artist(&mut self, id: u64) {
+        if let Some(track) = self
+            .online
+            .iter()
+            .find(|track| track.origin == Origin::Artist(id))
+        {
+            self.open_track_link(track.origin.clone(), track.name.clone());
+        }
+    }
+
     fn current(&self) -> Option<&Track> {
         self.queue
             .index
@@ -611,6 +624,7 @@ impl App {
                 "选中歌曲后点「收藏」，即可在这里找到它。"
             }
             View::Queue if self.queue.tracks.is_empty() => "播放一首歌后，所在列表会成为播放队列。",
+            View::Online if self.followed_artist_view() => "没有关注的歌手。",
             View::Online if self.online_title == "搜索网易云" => {
                 "输入歌曲、歌手，或粘贴网易云公开歌单链接。"
             }
@@ -618,6 +632,10 @@ impl App {
         };
         self.ui
             .cloud_tools(self.screen == View::Online && self.feed == Some(Feed::Cloud));
+        let enter_artists = self.ui.followed_artists(
+            self.followed_artist_view()
+                .then_some(self.online.as_slice()),
+        );
         self.ui.song_list(
             self.screen,
             title,
@@ -637,6 +655,12 @@ impl App {
             self.render_sections();
         }
         self.refresh_commands();
+        if self.followed_artist_view() {
+            if enter_artists && GetForegroundWindow() == self.ui.window && !self.ui.lyrics_open() {
+                SetFocus(self.ui.window);
+            }
+            self.request_gallery_covers();
+        }
     }
 
     unsafe fn view(&mut self, screen: View) {
@@ -755,7 +779,10 @@ impl App {
 
     unsafe fn request_gallery_covers(&mut self) {
         KillTimer(self.ui.window, GALLERY_RETRY_TIMER);
-        if self.suspended || !self.screen.gallery() || self.ui.lyrics_open() {
+        if self.suspended
+            || (!self.screen.gallery() && !self.followed_artist_view())
+            || self.ui.lyrics_open()
+        {
             return;
         }
         let mut next_retry: Option<Instant> = None;
@@ -798,7 +825,10 @@ impl App {
 
     unsafe fn render_sections(&mut self) {
         let sections = if self.screen == View::Library {
-            self.my_playlists.iter().cloned().collect()
+            self.my_playlists
+                .iter()
+                .map(|library| library.section.clone())
+                .collect()
         } else if self.screen == View::Explore {
             let index = self.explore_feed.section();
             self.sections
@@ -830,6 +860,58 @@ impl App {
             });
         }
         self.request_gallery_covers();
+    }
+
+    unsafe fn library_playlist_context(
+        &mut self,
+        id: u64,
+        title: String,
+        anchor: Option<cover_transition::Anchor>,
+    ) {
+        let kind = self
+            .my_playlists
+            .as_ref()
+            .and_then(|library| library.kinds.get(&id))
+            .copied();
+        let mut labels = vec!["打开歌单", "播放歌单"];
+        match kind {
+            Some(netease::LibraryPlaylistKind::Custom) => labels.push("删除自建歌单…"),
+            Some(netease::LibraryPlaylistKind::Subscribed) => labels.push("取消收藏…"),
+            _ => {}
+        }
+        match self.ui.library_card_menu(&labels) {
+            Some(choice @ 0..=1) => {
+                self.tile_action(TileTarget::Playlist(id), title, choice == 1, anchor)
+            }
+            Some(2) => {
+                let Some(session) = self.session.clone() else {
+                    return;
+                };
+                let (prompt, action) = match kind {
+                    Some(netease::LibraryPlaylistKind::Custom) => (
+                        format!("删除网易云歌单「{title}」？"),
+                        netease::Edit::Delete(id),
+                    ),
+                    Some(netease::LibraryPlaylistKind::Subscribed) => (
+                        format!("取消收藏歌单「{title}」？"),
+                        netease::Edit::Follow(Origin::Playlist(id), false),
+                    ),
+                    _ => return,
+                };
+                if self.ui.confirm(&prompt) {
+                    self.set_status("正在同步网易云歌单…");
+                    let epoch = self.avatar_generation;
+                    self.send_work(move |tx, hwnd| {
+                        complete(
+                            tx,
+                            hwnd,
+                            Work::LibraryPlaylistEdit(epoch, id, netease::edit(&session, action)),
+                        )
+                    });
+                }
+            }
+            _ => {}
+        }
     }
 
     unsafe fn tile_action(
@@ -1210,7 +1292,7 @@ impl App {
     unsafe fn online_command(&mut self, command: OnlineCommand) {
         match command {
             OnlineCommand::Feed(feed) => {
-                if self.session.is_none() && !matches!(feed, Feed::Recommended | Feed::Charts) {
+                if self.session.is_none() {
                     self.view(View::Account);
                     self.set_status("登录后即可使用此功能。");
                     return;
@@ -1248,6 +1330,27 @@ impl App {
                 }
             }
         }
+    }
+
+    unsafe fn start_intelligence(&mut self) {
+        let Some(session) = self.session.clone() else {
+            self.require_login();
+            self.set_status("心动模式需要登录网易云。");
+            return;
+        };
+        let request = (self.avatar_generation, self.generation);
+        if self.intelligence_request == Some(request) {
+            return;
+        }
+        self.intelligence_request = Some(request);
+        self.set_status("正在从「我喜欢的音乐」获取心动推荐…");
+        self.send_work(move |tx, hwnd| {
+            complete(
+                tx,
+                hwnd,
+                Work::Intelligence(request, netease::intelligence::recommendations(&session)),
+            );
+        });
     }
 
     unsafe fn play_row(&mut self) {
@@ -2245,7 +2348,13 @@ impl App {
                             self.online = tracks;
                             self.online_title = title;
                             self.ui.cloud_tools(self.feed == Some(Feed::Cloud));
-                            self.set_status(if self.online.is_empty() {
+                            self.set_status(if self.followed_artist_view() {
+                                if self.online.is_empty() {
+                                    "没有关注的歌手。"
+                                } else {
+                                    "点击歌手查看详情。"
+                                }
+                            } else if self.online.is_empty() {
                                 "没有找到歌曲。"
                             } else {
                                 "双击歌曲即可播放。"
@@ -2434,6 +2543,31 @@ impl App {
                         Err(error) => self.set_status(error),
                     }
                 }
+                Work::Intelligence(request, result)
+                    if self.intelligence_request == Some(request) =>
+                {
+                    self.intelligence_request = None;
+                    // Ignore stale responses rather than replacing playback
+                    // chosen after the request or coming from a signed-out account.
+                    if request != (self.avatar_generation, self.generation) {
+                        continue;
+                    }
+                    match result {
+                        Ok(list) => {
+                            let count = list.tracks.len();
+                            self.queue.tracks = list.tracks;
+                            self.queue.radio = false;
+                            self.queue.source_id = list.playlist_id;
+                            // The suggested songs are not necessarily present
+                            // in the source playlist, so locate them in Queue.
+                            self.queue.collection = None;
+                            self.queue.collection_epoch = None;
+                            self.start_with_fallback(0, count.saturating_sub(1).min(8));
+                            self.set_status(format!("心动模式 · 正在缓冲，已推荐 {count} 首。"));
+                        }
+                        Err(error) => self.set_status(error),
+                    }
+                }
                 Work::Edited(result, refresh) => match result {
                     Ok(()) if refresh && self.screen == View::Online => {
                         if self.feed == Some(Feed::Cloud) {
@@ -2534,6 +2668,21 @@ impl App {
                 }
                 Work::TrackCover(epoch, cover) if epoch == self.generation && !self.suspended => {
                     self.ui.track_cover(Some(cover))
+                }
+                Work::LibraryPlaylistEdit(epoch, id, result) if epoch == self.avatar_generation => {
+                    match result {
+                        Ok(()) => {
+                            if let Some(library) = self.my_playlists.as_mut() {
+                                library.kinds.remove(&id);
+                                library.section.tiles.retain(|tile| tile.id != id);
+                            }
+                            if self.screen == View::Library {
+                                self.render_sections();
+                            }
+                            self.set_status("已同步到网易云。");
+                        }
+                        Err(error) => self.set_status(error),
+                    }
                 }
                 Work::LibraryPlaylists(epoch, result) if epoch == self.library_generation => {
                     self.library_loading = false;
@@ -2659,6 +2808,7 @@ impl App {
                     .unwrap_or(OnlineCommand::CreatePlaylist);
                 self.online_command(command);
             }
+            POPUP_HEART_MODE if self.screen == View::Library => self.start_intelligence(),
             POPUP_DETAIL_FIRST..=POPUP_DETAIL_LAST => {
                 self.detail_menu_action(id - POPUP_DETAIL_FIRST)
             }
@@ -3251,6 +3401,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         wp as i32, ACCOUNT | SETTINGS | AUTH_LOGOUT | TRAY_QUIT
                             | POPUP_ONLINE_FIRST..=POPUP_CREATE_PLAYLIST
                             | POPUP_DETAIL_FIRST..=POPUP_DETAIL_LAST
+                            | POPUP_HEART_MODE
                     ) =>
             {
                 app.command(wp as i32)
@@ -3334,6 +3485,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_MOUSEWHEEL if app.ui.lyrics_open() => {
                 app.ui.scroll_lyrics((wp >> 16) as u16 as i16 as i32);
             }
+            WM_MOUSEWHEEL if app.followed_artist_view() => {
+                app.ui.artist_scroll((wp >> 16) as u16 as i16 as i32);
+                app.request_gallery_covers();
+            }
             WM_MOUSEWHEEL if app.screen == View::Search => {
                 app.ui.search_scroll((wp >> 16) as u16 as i16 as i32);
                 app.request_search_art();
@@ -3352,6 +3507,47 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_LBUTTONUP if app.ui.lyrics_open() => {
                 if let Some(ms) = app.ui.lyric_hit(lp) {
                     app.seek_lyric(ms);
+                }
+            }
+            WM_MOUSEMOVE if app.followed_artist_view() => app.ui.artist_hover(lp),
+            WM_MOUSELEAVE if app.followed_artist_view() => app.ui.artist_unhover(),
+            WM_LBUTTONUP if app.followed_artist_view() => {
+                if let Some(id) = app.ui.artist_hit(lp) {
+                    SetFocus(hwnd);
+                    app.open_followed_artist(id);
+                } else if app.ui.footer_cover_hit(lp) {
+                    app.command(LYRICS);
+                }
+            }
+            WM_RBUTTONUP if app.followed_artist_view() && !app.ui.lyrics_open() => {
+                if let Some(id) = app.ui.artist_hit(lp)
+                    && let Some(index) = app
+                        .online
+                        .iter()
+                        .position(|track| track.origin == Origin::Artist(id))
+                {
+                    app.row_context(index, app.online[index].clone());
+                    app.drain();
+                }
+            }
+            WM_KEYDOWN
+                if app.followed_artist_view()
+                    && !app.ui.lyrics_open()
+                    && matches!(wp as u16, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_RETURN) =>
+            {
+                if wp as u16 == VK_RETURN {
+                    if let Some(id) = app.ui.focused_artist() {
+                        app.open_followed_artist(id);
+                    }
+                } else {
+                    let step = match wp as u16 {
+                        VK_LEFT => -1,
+                        VK_RIGHT => 1,
+                        VK_UP => -5,
+                        _ => 5,
+                    };
+                    app.ui.artist_move_focus(step);
+                    app.request_gallery_covers();
                 }
             }
             WM_MOUSEMOVE if app.screen == View::Search && !app.ui.lyrics_open() => {
@@ -3437,6 +3633,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 }
             }
             WM_LBUTTONUP if app.ui.footer_cover_hit(lp) => app.command(LYRICS),
+            WM_RBUTTONUP if app.screen == View::Library && !app.ui.lyrics_open() => {
+                if let Some((TileTarget::Playlist(id), title, _, anchor)) = app.ui.tile_hit(lp) {
+                    app.library_playlist_context(id, title, anchor);
+                    app.drain();
+                }
+            }
             WM_MOUSEMOVE if app.screen.gallery() => app.ui.hover_tile(lp),
             WM_MOUSELEAVE if app.screen.gallery() => app.ui.leave_tiles(),
             WM_LBUTTONUP if app.screen.gallery() => {

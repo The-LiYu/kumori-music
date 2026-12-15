@@ -22,6 +22,21 @@ struct Destination {
     frame: Frame,
 }
 
+struct Backdrop {
+    window: HWND,
+    image: page_transition::Snapshot,
+    origin: POINT,
+    opacity: u8,
+}
+
+impl Drop for Backdrop {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.window);
+        }
+    }
+}
+
 struct Layer {
     owner: HWND,
     overlay: HWND,
@@ -32,11 +47,13 @@ struct Layer {
     to: Destination,
     shown: Frame,
     started: Option<Instant>,
+    backdrop: Backdrop,
 }
 
 thread_local! {
     static LAYER: RefCell<Option<Layer>> = const { RefCell::new(None) };
     static HIDDEN: Cell<Option<(HWND, Destination)>> = const { Cell::new(None) };
+    static CAPTURE_HIDDEN: Cell<Option<Destination>> = const { Cell::new(None) };
 }
 
 pub(super) fn running(owner: HWND) -> bool {
@@ -44,9 +61,9 @@ pub(super) fn running(owner: HWND) -> bool {
 }
 
 pub(super) fn hiding(view: View, frame: Frame) -> bool {
-    HIDDEN
-        .get()
-        .is_some_and(|(_, target)| target.view == view && target.frame == frame)
+    let matches = |target: Destination| target.view == view && target.frame == frame;
+    CAPTURE_HIDDEN.get().is_some_and(matches)
+        || HIDDEN.get().is_some_and(|(_, target)| matches(target))
 }
 
 pub(super) fn destination_matches(owner: HWND, frame: Option<Frame>) -> bool {
@@ -77,6 +94,9 @@ unsafe fn retire(layer: Layer, repaint: bool) {
             RDW_INVALIDATE | RDW_NOCHILDREN | RDW_UPDATENOW,
         );
     }
+    // Remove the backdrop before the moving art. The real destination is
+    // already painted behind both, even for cancellation.
+    drop(layer.backdrop);
     DestroyWindow(layer.overlay);
 }
 
@@ -134,6 +154,46 @@ unsafe fn show_frame(layer: &Layer, frame: Frame) -> bool {
     ) != 0
 }
 
+unsafe fn backdrop(owner: HWND, origin: POINT, from: Frame) -> Option<Backdrop> {
+    let (view, dpi, footer) =
+        VISUAL.with_borrow(|state| (state.view, state.dpi, state.layout.footer));
+    let mut bounds = RECT::default();
+    if GetClientRect(owner, &mut bounds) == 0 {
+        return None;
+    }
+    bounds.top = 56 * dpi / 96;
+    bounds.bottom = bounds.bottom.min((footer - 9) * dpi / 96);
+    let height = bounds.bottom - bounds.top;
+    if height <= 0 || i64::from(bounds.right) * i64::from(height) > 9_000_000 {
+        return None;
+    }
+    // Exactly one copy of the artwork: leave its slot clear in the frozen
+    // body, then supply that slot through the independently moving layer.
+    CAPTURE_HIDDEN.set(Some(Destination { view, frame: from }));
+    let image = page_transition::snapshot(owner, bounds);
+    CAPTURE_HIDDEN.set(None);
+    let image = image?;
+    let origin = POINT {
+        x: origin.x + bounds.left,
+        y: origin.y + bounds.top,
+    };
+    let window = page_transition::new_window(owner, origin, image.size);
+    if window.is_null() {
+        return None;
+    }
+    let backdrop = Backdrop {
+        window,
+        image,
+        origin,
+        opacity: 255,
+    };
+    if page_transition::upload(window, &backdrop.image, origin, 255) {
+        Some(backdrop)
+    } else {
+        None
+    }
+}
+
 pub(super) unsafe fn begin(owner: HWND, image: Cover, from: Frame, to: Frame, view: View) -> bool {
     if !client_motion_enabled()
         || GetForegroundWindow() != owner
@@ -153,6 +213,9 @@ pub(super) unsafe fn begin(owner: HWND, image: Cover, from: Frame, to: Frame, vi
     if ClientToScreen(owner, &mut origin) == 0 {
         return false;
     }
+    let Some(backdrop) = backdrop(owner, origin, from) else {
+        return false;
+    };
     let instance = GetModuleHandleW(null());
     let mut existing = WNDCLASSW::default();
     if GetClassInfoW(instance, CLASS, &mut existing) == 0 {
@@ -203,19 +266,16 @@ pub(super) unsafe fn begin(owner: HWND, image: Cover, from: Frame, to: Frame, vi
         to,
         shown: from,
         started: None,
+        backdrop,
     };
-    // Upload exactly the original location and rounding before becoming visible.
+    // Show the exact opaque artwork first, while the original is still
+    // in place. The pre-populated old body is put immediately beneath it,
+    // so showing the backdrop can never expose the omitted artwork slot.
+    let show = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
     if !show_frame(&layer, from)
         || SetTimer(owner, TIMER, 12, None) == 0
-        || SetWindowPos(
-            overlay,
-            HWND_TOP,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
-        ) == 0
+        || SetWindowPos(overlay, HWND_TOP, 0, 0, 0, 0, show) == 0
+        || SetWindowPos(layer.backdrop.window, overlay, 0, 0, 0, 0, show) == 0
     {
         KillTimer(owner, TIMER);
         DestroyWindow(overlay);
@@ -245,6 +305,19 @@ pub(in crate::ui) unsafe fn tick(owner: HWND) {
         retire(layer, true);
         return;
     }
+    let opacity = cover_motion::backdrop_alpha(elapsed);
+    if opacity != layer.backdrop.opacity
+        && !page_transition::upload(
+            layer.backdrop.window,
+            &layer.backdrop.image,
+            layer.backdrop.origin,
+            opacity,
+        )
+    {
+        retire(layer, true);
+        return;
+    }
+    layer.backdrop.opacity = opacity;
     if elapsed >= cover_motion::DURATION {
         retire(layer, true);
     } else {
