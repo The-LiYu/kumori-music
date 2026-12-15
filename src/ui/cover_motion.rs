@@ -1,4 +1,4 @@
-//! Shared container transform geometry, in device pixels.
+//! Shared collection container motion in device pixels; no page opacity.
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11,13 +11,48 @@ impl Frame {
     pub fn width(self) -> i32 {
         self.edges[2] - self.edges[0]
     }
+
     pub fn height(self) -> i32 {
         self.edges[3] - self.edges[1]
     }
 
-    pub fn contained_in(self, [l, t, r, b]: [i32; 4]) -> bool {
+    /// Keep the visible part of a partly scrolled image as the real anchor.
+    pub fn clipped_to(self, [l, t, r, b]: [i32; 4]) -> Option<Self> {
         let [x0, y0, x1, y1] = self.edges;
-        x0 >= l && y0 >= t && x1 <= r && y1 <= b && x1 > x0 && y1 > y0
+        let frame = Self {
+            edges: [x0.max(l), y0.max(t), x1.min(r), y1.min(b)],
+            diameter: self.diameter,
+        };
+        (frame.width() > 0 && frame.height() > 0).then_some(frame)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::ui) enum Route {
+    Page,
+    CollectionCard,
+    CollectionInstant,
+}
+
+impl Route {
+    pub(in crate::ui) fn collection(anchored: bool) -> Self {
+        if anchored {
+            Self::CollectionCard
+        } else {
+            Self::CollectionInstant
+        }
+    }
+
+    pub(in crate::ui) fn back_to_gallery(anchored: bool, leaving_collection: bool) -> Self {
+        if anchored || leaving_collection {
+            Self::collection(anchored)
+        } else {
+            Self::Page
+        }
+    }
+
+    pub(in crate::ui) fn uses_page_fade(self) -> bool {
+        self == Self::Page
     }
 }
 
@@ -27,20 +62,73 @@ pub(super) enum Direction {
     Close,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Sample {
-    pub frame: Frame,
-    pub detail_alpha: u8,
-    pub blur_alpha: u8,
-}
-
 impl Direction {
-    pub fn duration(self) -> Duration {
+    fn destination(self) -> f64 {
+        if self == Self::Open { 1.0 } else { 0.0 }
+    }
+
+    fn duration(self) -> Duration {
         Duration::from_millis(match self {
-            Self::Open => 335,
-            Self::Close => 310,
+            Self::Open => 405,
+            Self::Close => 570,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Motion {
+    pub direction: Direction,
+    start: f64,
+}
+
+impl Motion {
+    pub fn new(direction: Direction) -> Self {
+        Self::from(direction, 1.0 - direction.destination())
+    }
+
+    pub fn from(direction: Direction, shown: f64) -> Self {
+        Self {
+            direction,
+            start: shown.clamp(0.0, 1.0),
+        }
+    }
+
+    pub fn duration(self) -> Duration {
+        let distance = (self.direction.destination() - self.start).abs();
+        if distance == 0.0 {
+            return Duration::ZERO;
+        }
+        self.direction
+            .duration()
+            .mul_f64(distance.sqrt())
+            .max(Duration::from_millis(170))
+    }
+
+    pub fn at(self, elapsed: Duration) -> f64 {
+        let duration = self.duration();
+        if elapsed >= duration {
+            return self.direction.destination();
+        }
+        let t = elapsed.as_secs_f64() / duration.as_secs_f64();
+        // An ease with zero velocity at both ends. Opening is a little more
+        // responsive; closing spreads the travel over the whole animation
+        // instead of doing almost everything in its last few frames.
+        let progress = if self.direction == Direction::Open {
+            let tail = 1.0 - t;
+            1.0 - tail.powi(3) * (1.0 + 3.0 * t)
+        } else {
+            let tail = 1.0 - t;
+            t * t / (t * t + tail * tail)
+        };
+        self.start + (self.direction.destination() - self.start) * progress
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Shot {
+    Gallery,
+    Panel { frame: Frame, artwork: Frame },
+    Detail,
 }
 
 fn smoothstep(value: f64, start: f64, end: f64) -> f64 {
@@ -48,53 +136,46 @@ fn smoothstep(value: f64, start: f64, end: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn grow(t: f64) -> f64 {
-    if t <= 0.0 {
-        return 0.0;
+pub(super) fn shot(tile: Frame, body: Frame, openness: f64, dpi: i32) -> Shot {
+    if openness <= 0.0 {
+        return Shot::Gallery;
     }
-    if t >= 1.0 {
-        return 1.0;
+    if openness >= 1.0 {
+        return Shot::Detail;
     }
-    // A short acceleration shoulder preserves the exact clicked position
-    // without the long hesitation of a globally symmetric ease-in-out.
-    let lead = |t: f64| t - 0.038 * (1.0 - (-t / 0.038).exp());
-    let response = |x: f64| 1.0 - (1.0 + x) * (-x).exp();
-    response(14.0 * lead(t) / lead(1.0)) / response(14.0)
-}
-
-pub(super) fn sample(
-    tile: Frame,
-    body: Frame,
-    direction: Direction,
-    elapsed: Duration,
-    dpi: i32,
-) -> Sample {
-    let duration = direction.duration();
-    // The recording grows quickly, then coasts to full size. Use the same
-    // damped path backwards on close, not another front-loaded opening.
-    let clock = elapsed.as_secs_f64() / duration.as_secs_f64();
-    let phase = if direction == Direction::Open {
-        clock
-    } else {
-        1.0 - clock
-    };
-    let openness = grow(phase);
-    let as_u8 = |value: f64| (255.0 * value).round() as u8;
     let radius = f64::from(tile.diameter);
-    let portrait = 40.0 * f64::from(dpi) / 96.0;
+    let portrait = 35.0 * f64::from(dpi) / 96.0;
     let diameter = (radius + (portrait - radius) * smoothstep(openness, 0.0, 0.52))
-        * (1.0 - smoothstep(openness, 0.78, 1.0));
-    Sample {
-        frame: Frame {
-            edges: std::array::from_fn(|i| {
-                (f64::from(tile.edges[i]) + f64::from(body.edges[i] - tile.edges[i]) * openness)
-                    .round() as i32
-            }),
-            diameter: diameter.round() as i32,
-        },
-        detail_alpha: as_u8(smoothstep(openness, 0.10, 0.72)),
-        blur_alpha: as_u8(0.78 * smoothstep(openness, 0.015, 0.50)),
+        * (1.0 - smoothstep(openness, 0.72, 1.0));
+    let frame = Frame {
+        edges: std::array::from_fn(|i| {
+            (f64::from(tile.edges[i]) + f64::from(body.edges[i] - tile.edges[i]) * openness).round()
+                as i32
+        }),
+        diameter: diameter.round() as i32,
+    };
+
+    // A small, spatial (opaque) reveal on the moving panel. The real pixels
+    // from the clicked card give the first steps their identity. Reveal detail
+    // from its right edge as the container expands; no layer opacity ramps.
+    // Reverse follows the same geometry back to those exact card pixels.
+    let art_fraction = 1.0 - smoothstep(openness, 0.008, 0.34);
+    let artwork = Frame {
+        edges: [
+            0,
+            0,
+            (frame.width() as f64 * art_fraction).round() as i32,
+            frame.height(),
+        ],
+        diameter: 0,
+    };
+    if frame.edges == tile.edges {
+        return Shot::Gallery;
     }
+    if frame.edges == body.edges && frame.diameter == 0 {
+        return Shot::Detail;
+    }
+    Shot::Panel { frame, artwork }
 }
 
 /// Centered source crop for a uniform (never horizontally squeezed) scale.
@@ -118,7 +199,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn container_opens_and_closes_between_the_exact_icon_and_body() {
+    fn card_zoom_is_exclusive_across_open_delayed_reply_and_back() {
+        for has_card in [true, false] {
+            let route = Route::collection(has_card);
+            assert_eq!(
+                route,
+                if has_card {
+                    Route::CollectionCard
+                } else {
+                    Route::CollectionInstant
+                }
+            );
+            // The same policy gates open, view commit and loading completion.
+            // Setup failure only drops the layer, never changes this route.
+            for zoom_available in [true, false] {
+                if zoom_available && has_card {
+                    assert_eq!(route, Route::CollectionCard);
+                }
+                assert!(!route.uses_page_fade());
+                assert!(!Route::back_to_gallery(has_card, true).uses_page_fade());
+            }
+        }
+        assert!(Route::back_to_gallery(false, false).uses_page_fade());
+    }
+
+    #[test]
+    fn substantial_visible_motion_is_spread_across_the_full_duration() {
+        let ms = Duration::from_millis;
+        let open = Motion::new(Direction::Open);
+        let close = Motion::new(Direction::Close);
+        assert!(
+            open.at(ms(80)) < 0.50,
+            "don't complete most of the zoom in a few frames"
+        );
+        assert!(
+            open.at(ms(185)) < 0.80,
+            "opening is still moving near its midpoint"
+        );
+        assert!(
+            close.at(ms(142)) < 0.94,
+            "reverse must already be visibly moving"
+        );
+        let last_85 = close.duration() - ms(85);
+        assert!(
+            close.at(last_85) > 0.007,
+            "keep some easing until close lands"
+        );
+        assert!(close.at(last_85) < 0.19, "no last-85ms collapse");
+        let range = 0..=close.duration().as_millis() as u64;
+        for t in range {
+            assert!(close.at(ms(t + 1)) <= close.at(ms(t)));
+            assert!(open.at(ms(t + 1)) >= open.at(ms(t)));
+        }
+    }
+
+    #[test]
+    fn container_moves_between_identical_endpoints_across_dpi() {
         for dpi in [96, 120, 144, 168, 192, 288] {
             let p = |v: i32| v * dpi / 96;
             let tile = Frame {
@@ -129,67 +265,66 @@ mod tests {
                 edges: [p(44), p(56), p(1104), p(630)],
                 diameter: 0,
             };
-            let start = sample(tile, body, Direction::Open, Duration::ZERO, dpi);
-            let open = sample(tile, body, Direction::Open, Direction::Open.duration(), dpi);
+            let opening = Motion::new(Direction::Open);
+            let closing = Motion::new(Direction::Close);
             assert_eq!(
-                start,
-                Sample {
-                    frame: tile,
-                    detail_alpha: 0,
-                    blur_alpha: 0
+                shot(tile, body, opening.at(Duration::ZERO), dpi),
+                Shot::Gallery
+            );
+            assert_eq!(
+                shot(tile, body, opening.at(opening.duration()), dpi),
+                Shot::Detail
+            );
+            assert_eq!(
+                shot(tile, body, closing.at(Duration::ZERO), dpi),
+                Shot::Detail
+            );
+            assert_eq!(
+                shot(tile, body, closing.at(closing.duration()), dpi),
+                Shot::Gallery
+            );
+            let width = |progress| match shot(tile, body, progress, dpi) {
+                Shot::Panel { frame, artwork } => {
+                    assert_eq!(frame.clipped_to(body.edges), Some(frame));
+                    assert_eq!(tile.clipped_to(frame.edges), Some(tile));
+                    assert!(artwork.width() >= 0 && artwork.width() <= frame.width());
+                    frame.width()
                 }
-            );
-            assert_eq!(open.frame, body);
-            assert_eq!(open.detail_alpha, 255);
-            assert_eq!(
-                sample(tile, body, Direction::Close, Duration::ZERO, dpi),
-                open
-            );
-            assert_eq!(
-                sample(
-                    tile,
-                    body,
-                    Direction::Close,
-                    Direction::Close.duration(),
-                    dpi
-                ),
-                start
-            );
-            for direction in [Direction::Open, Direction::Close] {
-                for elapsed in [16, 65, 100, 165, 225, 295] {
-                    let step = sample(tile, body, direction, Duration::from_millis(elapsed), dpi);
-                    assert!(step.frame.contained_in(body.edges));
-                    assert!(tile.contained_in(step.frame.edges));
-                }
-            }
-            let mid = sample(tile, body, Direction::Open, Duration::from_millis(55), dpi);
-            assert!(mid.frame.width() > p(400) && mid.frame.height() > p(300));
-            assert!(mid.frame.diameter > 0);
-            assert!((1..255).contains(&mid.detail_alpha) && mid.blur_alpha > 0);
-            let early_open = sample(tile, body, Direction::Open, Duration::from_millis(70), dpi);
-            let early_close = sample(tile, body, Direction::Close, Duration::from_millis(70), dpi);
-            // Opening is already expansive after ~70ms, while reverse still
-            // preserves most of the full page before pulling briskly inward.
-            assert!(early_open.frame.width() * 100 >= body.width() * 70);
-            assert!(early_close.frame.width() > early_open.frame.width());
+                Shot::Gallery => tile.width(),
+                Shot::Detail => body.width(),
+            };
+            let elapsed = |ms| Duration::from_millis(ms);
+            // Both paths show geometric movement, with a readable reverse
+            // well before the final instant; not a terminal snap.
+            assert!(width(opening.at(elapsed(90))) > p(332));
+            assert!(width(closing.at(elapsed(190))) < p(931));
+            assert!(width(closing.at(elapsed(380))) > p(300));
+            assert!(width(closing.at(elapsed(450))) < p(254));
         }
     }
 
     #[test]
-    fn crops_instead_of_squeezing_text_and_reuses_a_full_frame_on_landing() {
-        assert_eq!(aspect_fill([1060, 574], [1060, 574]), [0, 0, 1060, 574]);
-        assert_eq!(aspect_fill([1060, 574], [176, 176]), [243, 0, 574, 574]);
-        assert_eq!(aspect_fill([176, 176], [96, 48]), [0, 44, 176, 88]);
+    fn rapid_back_reverses_from_the_last_presented_frame_and_lands_exactly() {
+        let enter = Motion::new(Direction::Open);
+        let visible = enter.at(Duration::from_millis(120));
+        let reverse = Motion::from(Direction::Close, visible);
+        assert_eq!(reverse.at(Duration::ZERO), visible);
+        assert!(reverse.at(Duration::from_millis(80)) < visible);
+        assert_eq!(reverse.at(reverse.duration()), 0.0);
+        let skipped = Motion::from(Direction::Close, enter.at(Duration::ZERO));
+        assert_eq!(skipped.duration(), Duration::ZERO);
     }
 
     #[test]
-    fn a_clipped_tile_is_not_a_fully_visible_anchor() {
+    fn crops_instead_of_squeezing_and_keeps_partially_visible_card_pixels() {
+        assert_eq!(aspect_fill([1060, 574], [1060, 574]), [0, 0, 1060, 574]);
+        assert_eq!(aspect_fill([1060, 574], [176, 176]), [243, 0, 574, 574]);
         let cover = Frame {
             edges: [72, 109, 235, 272],
             diameter: 22,
         };
-        assert!(cover.contained_in([0, 109, 800, 400]));
-        assert!(!cover.contained_in([0, 110, 800, 400]));
-        assert!(!cover.contained_in([0, 100, 800, 271]));
+        let partial = cover.clipped_to([0, 140, 800, 400]).unwrap();
+        assert_eq!(partial.edges, [72, 140, 235, 272]);
+        assert_eq!(cover.clipped_to([0, 272, 800, 400]), None);
     }
 }

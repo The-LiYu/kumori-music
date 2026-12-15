@@ -338,6 +338,7 @@ struct App {
     linked_back: Vec<(Origin, String, i32)>,
     saved_detail_scroll: Option<i32>,
     gallery_cover_back: Option<cover_transition::Anchor>,
+    collection_motion: cover_motion::Route,
     cloud_likes: Option<HashSet<u64>>,
     likes_loading: bool,
     likes_pending: HashSet<u64>,
@@ -441,6 +442,7 @@ impl App {
             linked_back: Vec::new(),
             saved_detail_scroll: None,
             gallery_cover_back: None,
+            collection_motion: cover_motion::Route::Page,
             cloud_likes: None,
             likes_loading: false,
             likes_pending: HashSet::new(),
@@ -666,6 +668,10 @@ impl App {
     }
 
     unsafe fn view(&mut self, screen: View) {
+        self.view_with_motion(screen, cover_motion::Route::Page);
+    }
+
+    unsafe fn view_with_motion(&mut self, screen: View, motion: cover_motion::Route) {
         if self.screen == screen {
             return;
         }
@@ -674,14 +680,25 @@ impl App {
             self.past.remove(0);
         }
         self.forward.clear();
-        self.set_view(screen);
+        self.set_view_with_motion(screen, motion);
     }
 
     unsafe fn set_view(&mut self, screen: View) {
+        self.set_view_with_motion(screen, cover_motion::Route::Page);
+    }
+
+    unsafe fn set_view_with_motion(&mut self, screen: View, motion: cover_motion::Route) {
         if self.screen == screen {
             return;
         }
-        self.ui.begin_page_transition();
+        if motion.uses_page_fade() {
+            self.ui.begin_page_transition();
+        } else {
+            page_transition::cancel(self.ui.window);
+            if motion == cover_motion::Route::CollectionInstant {
+                cover_transition::cancel(self.ui.window);
+            }
+        }
         if self.screen == View::Account {
             self.clear_auth();
             self.ui.clear_credentials();
@@ -735,6 +752,8 @@ impl App {
     }
 
     unsafe fn step_navigation(&mut self, forward: bool) {
+        let leaving_collection =
+            self.screen == View::Online && !self.collection_motion.uses_page_fade();
         if !forward
             && self.screen == View::Online
             && let Some((origin, name, scroll)) = self.linked_back.pop()
@@ -747,7 +766,12 @@ impl App {
             && self.screen == View::Online
             && let Some((title, tracks, feed)) = self.back.take()
         {
-            self.ui.begin_page_transition();
+            if leaving_collection {
+                page_transition::cancel(self.ui.window);
+                cover_transition::cancel(self.ui.window);
+            } else {
+                self.ui.begin_page_transition();
+            }
             self.search_generation += 1;
             self.clear_collection();
             self.playlist = None;
@@ -779,7 +803,8 @@ impl App {
             if let Some(anchor) = &anchor {
                 self.ui.begin_return_cover(anchor);
             }
-            self.set_view(screen);
+            let motion = cover_motion::Route::back_to_gallery(anchor.is_some(), leaving_collection);
+            self.set_view_with_motion(screen, motion);
             if let Some(anchor) = &anchor {
                 self.ui.restore_gallery_cover_scroll(anchor);
                 self.request_gallery_covers();
@@ -957,7 +982,8 @@ impl App {
             if let Some(anchor) = &anchor {
                 self.ui.begin_gallery_cover(anchor);
             }
-            self.open_collection(origin, title);
+            let motion = cover_motion::Route::collection(anchor.is_some());
+            self.open_collection_with_motion(origin, title, motion);
             self.gallery_cover_back = anchor;
             self.play_on_arrival = play;
         } else {
@@ -1038,6 +1064,7 @@ impl App {
             cancel.store(true, Ordering::Relaxed);
         }
         self.collection = None;
+        self.collection_motion = cover_motion::Route::Page;
         self.detail_cover_url = None;
         self.detail_thumbnails_pending.clear();
         self.saved_detail_scroll = None;
@@ -1073,9 +1100,21 @@ impl App {
     }
 
     unsafe fn open_collection(&mut self, origin: Origin, title: String) {
-        self.ui.begin_page_transition();
-        page_transition::hold_for_content(self.ui.window);
+        self.open_collection_with_motion(origin, title, cover_motion::Route::CollectionInstant);
+    }
+
+    unsafe fn open_collection_with_motion(
+        &mut self,
+        origin: Origin,
+        title: String,
+        motion: cover_motion::Route,
+    ) {
+        page_transition::cancel(self.ui.window);
+        if motion == cover_motion::Route::CollectionInstant {
+            cover_transition::cancel(self.ui.window);
+        }
         self.reset_collection_request();
+        self.collection_motion = motion;
         self.feed = None;
         self.playlist = match origin {
             Origin::Playlist(id) => Some(id),
@@ -1092,7 +1131,7 @@ impl App {
         if self.screen == View::Online {
             self.rebuild(None);
         } else {
-            self.view(View::Online);
+            self.view_with_motion(View::Online, motion);
         }
         self.set_status("");
         self.search_generation += 1;
@@ -2267,14 +2306,6 @@ impl App {
                 {
                     match result {
                         Ok(mut collection) => {
-                            if self.screen == View::Online
-                                && matches!(origin, Origin::Artist(_))
-                                && !page_transition::running(self.ui.window)
-                            {
-                                // A slow request may outlast the bounded loading hold.
-                                // Replace its placeholder through a complete frame too.
-                                self.ui.begin_page_transition();
-                            }
                             self.online = std::mem::take(&mut collection.tracks);
                             self.online_title.clone_from(&collection.title);
                             self.detail_cover_url.clone_from(&collection.art);
@@ -2307,7 +2338,6 @@ impl App {
                         }
                         Err(error) => self.ui.fail_detail(error),
                     }
-                    page_transition::content_ready(self.ui.window);
                     cover_transition::content_ready(self.ui.window);
                 }
                 Work::DetailCover(epoch, cover)
@@ -2315,10 +2345,12 @@ impl App {
                 {
                     if let Some(cover) = cover {
                         self.ui.detail_cover(cover);
+                        cover_transition::destination_changed(self.ui.window);
                     }
                 }
                 Work::ArtistAlbums(epoch, cards, status) if epoch == self.search_generation => {
                     self.ui.append_artist_albums(cards, status);
+                    cover_transition::destination_changed(self.ui.window);
                     if self.screen == View::Online {
                         if let Some(scroll) = self.saved_detail_scroll
                             && self.ui.restore_detail_scroll(scroll)
@@ -2332,6 +2364,7 @@ impl App {
                     self.detail_thumbnails_pending.remove(&key);
                     if !self.suspended {
                         self.ui.detail_thumbnail(key, cover);
+                        cover_transition::destination_changed(self.ui.window);
                         self.request_detail_thumbnails();
                     }
                 }
@@ -2344,6 +2377,7 @@ impl App {
                             let start = self.online.len();
                             self.online.extend_from_slice(&tracks);
                             self.ui.append_detail(&tracks);
+                            cover_transition::destination_changed(self.ui.window);
                             if self.screen == View::Online {
                                 self.visible_tracks.extend(start..self.online.len());
                                 self.resolve_track_location();
@@ -2694,6 +2728,7 @@ impl App {
                         if let Some(cover) = cover {
                             self.gallery_retry.remove(&key);
                             self.ui.cover(id, key.1, cover);
+                            cover_transition::destination_changed(self.ui.window);
                         } else {
                             let failure =
                                 self.gallery_retry.entry(key).or_insert((0, Instant::now()));
@@ -3809,6 +3844,9 @@ pub fn run() {
         native::keyboard_focus(hwnd, false);
         let mut message: MSG = zeroed();
         while lyrics_transition::next_message(hwnd, &mut message) {
+            if cover_transition::blocks_pointer(hwnd, &message) {
+                continue;
+            }
             page_transition::cancel_on_input(hwnd, message.message);
             if native::account_menu::dispatch(&message) {
                 continue;

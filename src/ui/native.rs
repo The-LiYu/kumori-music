@@ -5,7 +5,7 @@ pub(super) mod account_menu;
 #[path = "artist_cards.rs"]
 mod artist_cards;
 #[path = "cover_motion.rs"]
-mod cover_motion;
+pub(super) mod cover_motion;
 #[path = "cover_transition.rs"]
 pub(super) mod cover_transition;
 #[path = "lyrics_transition.rs"]
@@ -1142,7 +1142,7 @@ impl Native {
                 TileTarget::Album(_) | TileTarget::Playlist(_) | TileTarget::Artist(_)
             )
             .then(|| {
-                Some(cover_transition::Anchor {
+                let mut anchor = cover_transition::Anchor {
                     view: state.view,
                     category: state.explore_feed,
                     section,
@@ -1155,7 +1155,10 @@ impl Native {
                         let (cached, cover) = state.covers.get(&tile.id)?;
                         (cached == url).then(|| copied_cover(cover))
                     }),
-                })
+                    clicked: None,
+                };
+                anchor.clicked = gallery_cover(state, &anchor, true).map(|(rect, _)| rect);
+                Some(anchor)
             })
             .flatten();
             Some((tile.target, tile.title.clone(), play, anchor))
@@ -1163,23 +1166,13 @@ impl Native {
     }
 
     pub unsafe fn begin_gallery_cover(&self, anchor: &cover_transition::Anchor) {
-        let animation = VISUAL.with_borrow(|state| {
-            let (opening, cached) = gallery_cover(state, anchor, true)?;
-            Some((opening, copied_cover(cached.or(anchor.retained.as_ref())?)))
-        });
-        if let Some((opening, image)) = animation {
-            cover_transition::begin(self.window, image, opening, cover_motion::Direction::Open);
-        }
+        cover_transition::begin(self.window, anchor.clicked, cover_motion::Direction::Open);
     }
 
     pub unsafe fn begin_return_cover(&self, anchor: &cover_transition::Anchor) {
-        let animation = VISUAL.with_borrow(|state| {
-            let (closing, cached) = gallery_cover(state, anchor, false)?;
-            Some((closing, copied_cover(cached.or(anchor.retained.as_ref())?)))
-        });
-        if let Some((closing, image)) = animation {
-            cover_transition::begin(self.window, image, closing, cover_motion::Direction::Close);
-        }
+        let frame =
+            VISUAL.with_borrow(|state| gallery_cover(state, anchor, false).map(|(frame, _)| frame));
+        cover_transition::begin(self.window, frame, cover_motion::Direction::Close);
     }
 
     pub unsafe fn restore_gallery_cover_scroll(&self, anchor: &cover_transition::Anchor) {
@@ -1195,9 +1188,7 @@ impl Native {
             }
             Some(frame)
         });
-        if !cover_transition::destination_matches(self.window, actual) {
-            cover_transition::cancel(self.window);
-        }
+        cover_transition::confirm_destination(self.window, actual);
         InvalidateRect(self.window, null(), 0);
     }
 
@@ -1582,6 +1573,12 @@ impl Native {
 
     pub unsafe fn begin_page_transition(&self) {
         if !self.show_lyrics {
+            if cover_transition::running(self.window) {
+                // A deliberate navigation away settles the collection without
+                // piling an unrelated fade on top of an active zoom.
+                cover_transition::cancel(self.window);
+                return;
+            }
             lyrics_transition::cancel(self.window);
             page_transition::begin(self.window, false);
         }
@@ -3237,11 +3234,11 @@ fn gallery_cover<'a>(
     {
         return None;
     }
-    let url = anchor.url.as_deref()?;
+    let url = anchor.url.as_deref();
     let image = state
         .covers
         .get(&anchor.id)
-        .and_then(|(cached, cover)| (cached == url).then_some(cover));
+        .and_then(|(cached, cover)| (Some(cached.as_str()) == url).then_some(cover));
     let (bands, total) = grid_for(state, anchor.view, 0);
     let scroll = if already_visible {
         // Match the actual grid pixels, even after a resize has changed the
@@ -3252,9 +3249,7 @@ fn gallery_cover<'a>(
     };
     let band = bands.iter().find(|band| band.title == anchor.section)?;
     let matches = |p: &&Placement<'_>| {
-        p.tile.id == anchor.id
-            && p.tile.target.origin().as_ref() == Some(&anchor.origin)
-            && p.tile.art.as_deref() == Some(url)
+        p.tile.id == anchor.id && p.tile.target.origin().as_ref() == Some(&anchor.origin)
     };
     let place = band
         .placements
@@ -3280,13 +3275,13 @@ fn gallery_cover<'a>(
         },
     };
     frame
-        .contained_in([
+        .clipped_to([
             0,
             p(gallery_top_for(anchor.view)),
             p(state.layout.width),
             p(state.layout.footer),
         ])
-        .then_some((frame, image))
+        .map(|frame| (frame, image))
 }
 
 #[test]
@@ -3338,6 +3333,7 @@ fn library_back_anchor_matches_the_selected_playlist_not_another_copy_of_its_art
         url: Some(image_url.into()),
         scroll: 120,
         retained: None,
+        clicked: None,
     };
     let (positions, _) = grid_for(&state, View::Library, anchor.scroll);
     let exact = &positions[0].placements[anchor.index];
@@ -3412,6 +3408,7 @@ fn clicked_relax_playlist_uses_its_own_on_screen_artwork_not_the_play_badge() {
         url: tile.art.clone(),
         scroll: state.scroll,
         retained: None,
+        clicked: None,
     };
     let frame = gallery_cover(&state, &anchor, true).unwrap().0;
     assert_eq!(frame.edges, [662, 222, 838, 398]);
@@ -3420,6 +3417,14 @@ fn clicked_relax_playlist_uses_its_own_on_screen_artwork_not_the_play_badge() {
     state.scroll = 20;
     let still_visible = gallery_cover(&state, &anchor, true).unwrap().0;
     assert_eq!(still_visible.edges, [662, 202, 838, 378]);
+
+    // Simulate an immediately clicked card after layout, no decoded art,
+    // with its top scrolled behind the library header.
+    state.scroll = 96;
+    state.covers.clear();
+    let (visible, cached) = gallery_cover(&state, &anchor, true).unwrap();
+    assert_eq!(visible.edges, [662, 166, 838, 302]);
+    assert!(cached.is_none());
 }
 
 struct ArtSurface {

@@ -199,7 +199,6 @@ pub(in crate::ui) unsafe fn cancel_on_input(owner: HWND, message: u32) {
     ) {
         cancel(owner);
         lyrics_transition::cancel(owner);
-        cover_transition::cancel(owner);
     }
 }
 
@@ -388,7 +387,8 @@ pub(super) unsafe fn new_window(owner: HWND, origin: POINT, size: SIZE) -> HWND 
 }
 
 pub(super) unsafe fn begin(owner: HWND, whole_client: bool) {
-    if !eligible(owner)
+    if cover_transition::running(owner)
+        || !eligible(owner)
         || LAYER.with_borrow(|slot| {
             slot.as_ref()
                 .is_some_and(|layer| layer.owner == owner && layer.started.is_none())
