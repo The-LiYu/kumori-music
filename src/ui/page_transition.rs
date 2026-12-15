@@ -28,9 +28,8 @@ struct Layer {
     owner: HWND,
     window: HWND,
     origin: POINT,
-    dpi: i32,
     started: Option<Instant>,
-    frame: (u8, i32),
+    frame: u8,
 }
 
 thread_local! {
@@ -66,6 +65,7 @@ pub(in crate::ui) unsafe fn cancel_on_input(owner: HWND, message: u32) {
     ) {
         cancel(owner);
         lyrics_transition::cancel(owner);
+        cover_transition::cancel(owner);
     }
 }
 
@@ -252,15 +252,9 @@ pub(super) unsafe fn begin(owner: HWND, whole_client: bool) {
     if GetClientRect(owner, &mut bounds) == 0 {
         return;
     }
-    let excursion = visual_metrics::page_excursion(dpi);
-    // Keep the persistent toolbar and transport out of regular transitions.
-    // The extra excursion at the top is blank padding that lets the snapshot
-    // glide upward without painting over the toolbar or outside the client.
-    bounds.top = if whole_client {
-        excursion
-    } else {
-        56 * dpi / 96 + excursion
-    };
+    // Old and new content stay at exactly the same coordinates. In
+    // particular, the library subnavigation only changes its colors.
+    bounds.top = if whole_client { 0 } else { 56 * dpi / 96 };
     if !whole_client {
         bounds.bottom = bounds.bottom.min((geometry.footer - 9) * dpi / 96);
     }
@@ -285,8 +279,8 @@ pub(super) unsafe fn begin(owner: HWND, whole_client: bool) {
     }
     // Old pixels must be fully opaque and at their exact old screen position
     // before they are allowed to cover the live page.
-    let first = visual_metrics::page_motion(Duration::ZERO, dpi);
-    if !upload(hwnd, &image, origin, first.0) || SetTimer(owner, TIMER, 16, None) == 0 {
+    let first = visual_metrics::page_opacity(Duration::ZERO);
+    if !upload(hwnd, &image, origin, first) || SetTimer(owner, TIMER, 16, None) == 0 {
         DestroyWindow(hwnd);
         return;
     }
@@ -295,7 +289,6 @@ pub(super) unsafe fn begin(owner: HWND, whole_client: bool) {
         owner,
         window: hwnd,
         origin,
-        dpi,
         started: None,
         frame: first,
     }));
@@ -322,24 +315,19 @@ pub(in crate::ui) unsafe fn tick(owner: HWND) {
         return;
     }
     let started = *layer.started.get_or_insert_with(Instant::now);
-    let (opacity, shift) = visual_metrics::page_motion(started.elapsed(), layer.dpi);
+    let opacity = visual_metrics::page_opacity(started.elapsed());
     if opacity == 0 {
         cancel(owner);
         return;
     }
-    if (opacity, shift) != layer.frame {
+    if opacity != layer.frame {
         let image = (GetWindowLongPtrW(layer.window, GWLP_USERDATA) as *const Snapshot).as_ref();
-        let destination = POINT {
-            x: layer.origin.x,
-            y: layer.origin.y - shift,
-        };
-        if !image.is_some_and(|image| upload(layer.window, image, destination, opacity)) {
-            // Fall through to the already-live destination on compositor errors.
+        if !image.is_some_and(|image| upload(layer.window, image, layer.origin, opacity)) {
             cancel(owner);
             return;
         }
     }
-    layer.frame = (opacity, shift);
+    layer.frame = opacity;
     LAYER.set(Some(layer));
 }
 
@@ -381,32 +369,24 @@ mod tests {
             .expect("create the outgoing client bitmap");
             let layer = new_window(owner, origin, image.size);
             assert!(!layer.is_null());
-            let (alpha, shift) = visual_metrics::page_motion(Duration::ZERO, 96);
-            assert_eq!((alpha, shift), (255, 0));
+            let alpha = visual_metrics::page_opacity(Duration::ZERO);
+            assert_eq!(alpha, 255);
             let initial = upload(layer, &image, origin, alpha);
             let hidden = IsWindowVisible(layer) == 0;
             let hit_test = SendMessageW(layer, WM_NCHITTEST, 0, 0);
             let activate = SendMessageW(layer, WM_MOUSEACTIVATE, owner as WPARAM, 0);
             let mut first = RECT::default();
             assert_ne!(GetWindowRect(layer, &mut first), 0);
-            let moved = upload(
-                layer,
-                &image,
-                POINT {
-                    x: origin.x,
-                    y: origin.y - 6,
-                },
-                128,
-            );
+            let faded = upload(layer, &image, origin, 128);
             let mut next = RECT::default();
             assert_ne!(GetWindowRect(layer, &mut next), 0);
             DestroyWindow(layer);
             DestroyWindow(owner);
-            assert!(initial && hidden && moved);
+            assert!(initial && hidden && faded);
             assert_eq!(hit_test, HTTRANSPARENT as LRESULT);
             assert_eq!(activate, MA_NOACTIVATE as LRESULT);
             assert_eq!((first.left, first.top), (origin.x, origin.y));
-            assert_eq!((next.left, next.top), (origin.x, origin.y - 6));
+            assert_eq!((next.left, next.top), (origin.x, origin.y));
             assert_eq!((next.right - next.left, next.bottom - next.top), (79, 66));
         }
     }

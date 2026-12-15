@@ -2,6 +2,10 @@
 mod account_card;
 #[path = "account_menu.rs"]
 pub(super) mod account_menu;
+#[path = "cover_motion.rs"]
+mod cover_motion;
+#[path = "cover_transition.rs"]
+pub(super) mod cover_transition;
 #[path = "lyrics_transition.rs"]
 pub(super) mod lyrics_transition;
 #[path = "page_transition.rs"]
@@ -22,6 +26,7 @@ mod visual_metrics;
 use super::*;
 use std::time::Instant;
 use std::{collections::HashMap, os::windows::ffi::OsStringExt};
+use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
@@ -134,6 +139,8 @@ struct Visual {
     account: Option<String>,
     avatar: Option<Cover>,
     qr: Option<(i32, Vec<bool>)>,
+    qr_status: String,
+    account_status: String,
     back: bool,
     home_sections: Vec<Section>,
     covers: HashMap<u64, (String, Cover)>,
@@ -184,10 +191,12 @@ impl Default for Visual {
             library_feed: None,
             audio_retry: false,
             playing: false,
-            auth_method: LoginMethod::Qr,
+            auth_method: LoginMethod::Email,
             account: None,
             avatar: None,
             qr: None,
+            qr_status: String::new(),
+            account_status: String::new(),
             back: false,
             home_sections: Vec::new(),
             covers: HashMap::new(),
@@ -209,6 +218,7 @@ thread_local! {
     static QUERY_COMPOSING: Cell<bool> = const { Cell::new(false) };
     static POINTER: Cell<HWND> = const { Cell::new(null_mut()) };
     static KEYBOARD_FOCUS: Cell<bool> = const { Cell::new(false) };
+    static APP_ANIMATIONS: Cell<bool> = const { Cell::new(true) };
     static RELEASE: Cell<Option<(HWND, Instant)>> = const { Cell::new(None) };
 }
 
@@ -359,10 +369,10 @@ impl Native {
             (TOGGLE, "播放"),
             (NEXT, "下一首"),
             (MODE, "顺序"),
-            (QR, "扫码"),
+            (QR, "刷新二维码"),
             (PHONE, "手机号"),
             (EMAIL, "邮箱"),
-            (AUTH_SUBMIT, "生成二维码"),
+            (AUTH_SUBMIT, "登录"),
             (SEND_CODE, "发验证码"),
             (AUTH_LOGOUT, "退出登录"),
         ];
@@ -388,6 +398,31 @@ impl Native {
             show_lyrics: false,
             fullscreen: None,
         };
+        // Move auth controls together in visual reading order without moving
+        // their rectangles: Tab scans the native sibling order.
+        let mut after = ui.button(PROFILE);
+        for child in [
+            ui.button(QR),
+            ui.button(PHONE),
+            ui.button(EMAIL),
+            user,
+            password,
+            code,
+            ui.button(SEND_CODE),
+            ui.button(AUTH_SUBMIT),
+            ui.button(AUTH_LOGOUT),
+        ] {
+            SetWindowPos(
+                child,
+                after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+            );
+            after = child;
+        }
         let tooltip = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             TOOLTIPS_CLASSW,
@@ -800,45 +835,48 @@ impl Native {
         }
         self.layout_detail();
         if account {
-            let card = account_card::Card::login(geometry, method, connected);
-            let inner = card.w - 56;
-            let step = (inner - 8) / 3;
-            for (i, id) in [QR, PHONE, EMAIL].into_iter().enumerate() {
-                button(id, card.x + 32 + i as i32 * step, card.y + 99, step, 35);
+            let card = account_card::Card::login(geometry, connected);
+            if connected {
+                let (x, y, w, h) = card.rect(28, 159, 128, 35);
+                button(AUTH_LOGOUT, x, y, w, h);
+            } else {
+                let (left, right) = (card.left(), card.right());
+                for (id, (x, y, w, h)) in [
+                    (QR, left.refresh()),
+                    (PHONE, right.selector(false)),
+                    (EMAIL, right.selector(true)),
+                    (SEND_CODE, right.send_code()),
+                    (AUTH_SUBMIT, right.submit()),
+                ] {
+                    button(id, x, y, w, h);
+                }
+                for (index, entry) in [self.user, self.password, self.code]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (x, y, w, h) = right.field(index);
+                    let top = (p(y) + p(y + h) - query_height) / 2;
+                    SetWindowPos(
+                        entry,
+                        null_mut(),
+                        p(x + 12),
+                        top,
+                        p(x + w - 12) - p(x + 12),
+                        query_height + 1,
+                        position_flags,
+                    );
+                }
             }
-            for (index, entry) in [self.user, self.password, self.code]
-                .into_iter()
-                .enumerate()
-            {
-                let (x, y, w) = card.field(index as i32);
-                let w = if index == 2 { w - 116 } else { w };
-                let top = (p(y) + p(y + 35) - query_height) / 2;
-                SetWindowPos(
-                    entry,
-                    null_mut(),
-                    p(x + 12),
-                    top,
-                    p(w - 24),
-                    query_height + 1,
-                    position_flags,
-                );
-            }
-            let (x, y, w) = card.field(2);
-            button(SEND_CODE, x + w - 105, y, 105, 35);
-            let (x, y, w) = card.submit(method);
-            button(AUTH_SUBMIT, x, y, w, 40);
-            button(AUTH_LOGOUT, card.x + 28, card.y + 159, 128, 35);
         }
         let form = account && !connected;
-        let text_fields = form && method != LoginMethod::Qr;
         for id in [QR, PHONE, EMAIL, AUTH_SUBMIT] {
             show_button(id, form);
         }
         for hwnd in [self.user, self.password] {
-            show(hwnd, text_fields);
+            show(hwnd, form);
         }
         for hwnd in [self.code, self.button(SEND_CODE)] {
-            show(hwnd, text_fields && method == LoginMethod::Phone);
+            show(hwnd, form && method == LoginMethod::Phone);
         }
         show_button(AUTH_LOGOUT, account && connected);
         self.repaint_layout(false);
@@ -1042,7 +1080,7 @@ impl Native {
 
     pub unsafe fn hover_tile(&self, lp: LPARAM) {
         let changed = VISUAL.with_borrow_mut(|state| {
-            let hit = find_tile(state, lp).map(|(tile, _)| tile.id);
+            let hit = find_tile(state, lp).map(|(tile, ..)| tile.id);
             if hit.is_some() {
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
             }
@@ -1074,10 +1112,62 @@ impl Native {
         });
     }
 
-    pub fn tile_hit(&self, lp: LPARAM) -> Option<(TileTarget, String, bool)> {
+    pub fn tile_hit(
+        &self,
+        lp: LPARAM,
+    ) -> Option<(TileTarget, String, bool, Option<cover_transition::Anchor>)> {
         VISUAL.with_borrow(|state| {
-            find_tile(state, lp).map(|(tile, play)| (tile.target, tile.title.clone(), play))
+            let (tile, play, section, index) = find_tile(state, lp)?;
+            let anchor = matches!(tile.target, TileTarget::Album(_) | TileTarget::Playlist(_))
+                .then(|| {
+                    Some(cover_transition::Anchor {
+                        view: state.view,
+                        category: state.explore_feed,
+                        section,
+                        index,
+                        id: tile.id,
+                        origin: tile.target.origin()?,
+                        url: tile.art.clone(),
+                        scroll: state.scroll,
+                    })
+                })
+                .flatten();
+            Some((tile.target, tile.title.clone(), play, anchor))
         })
+    }
+
+    pub unsafe fn begin_gallery_cover(&self, anchor: &cover_transition::Anchor) {
+        let animation = VISUAL.with_borrow(|state| {
+            let (from, image) = gallery_cover(state, anchor)?;
+            let to = pages::cover_frame(state, 0)?;
+            Some((from, copied_cover(image), to))
+        });
+        if let Some((from, image, to)) = animation {
+            cover_transition::begin(self.window, image, from, to, View::Online);
+        }
+    }
+
+    pub unsafe fn begin_return_cover(&self, anchor: &cover_transition::Anchor) {
+        let animation = VISUAL.with_borrow(|state| {
+            let (to, _) = gallery_cover(state, anchor)?;
+            let (from, image) = pages::current_cover(state, anchor.id)?;
+            Some((from, image, to))
+        });
+        if let Some((from, image, to)) = animation {
+            cover_transition::begin(self.window, image, from, to, anchor.view);
+        }
+    }
+
+    pub unsafe fn restore_gallery_cover_scroll(&self, anchor: &cover_transition::Anchor) {
+        let actual = VISUAL.with_borrow_mut(|state| {
+            state.scroll = anchor.scroll.clamp(0, max_scroll(state));
+            let (frame, _) = gallery_cover(state, anchor)?;
+            Some(frame)
+        });
+        if !cover_transition::destination_matches(self.window, actual) {
+            cover_transition::cancel(self.window);
+        }
+        InvalidateRect(self.window, null(), 0);
     }
 
     pub unsafe fn shuffle(&self, enabled: bool) {
@@ -1116,17 +1206,33 @@ impl Native {
         if !changed {
             return;
         }
-        caption(
-            self.button(AUTH_SUBMIT),
-            if method == LoginMethod::Qr {
-                "生成二维码"
-            } else {
-                "登录"
-            },
-        );
         self.layout();
-        for id in [QR, EMAIL, PHONE] {
-            InvalidateRect(self.button(id), null(), 0);
+    }
+
+    pub unsafe fn qr_status(&self, status: &str) {
+        self.auth_status(status, true);
+    }
+
+    pub unsafe fn account_status(&self, status: &str) {
+        self.auth_status(status, false);
+    }
+
+    unsafe fn auth_status(&self, status: &str, qr: bool) {
+        let rect = VISUAL.with_borrow_mut(|state| {
+            let target = if qr {
+                &mut state.qr_status
+            } else {
+                &mut state.account_status
+            };
+            if *target == status {
+                return None;
+            }
+            status.clone_into(target);
+            (state.view == View::Account && state.account.is_none() && !state.layout.lyrics)
+                .then(|| account_card::status_rect(state, qr))
+        });
+        if let Some(rect) = rect {
+            InvalidateRect(self.window, &rect, 0);
         }
     }
 
@@ -1155,7 +1261,6 @@ impl Native {
             });
         });
         InvalidateRect(self.window, null(), 0);
-        InvalidateRect(self.button(AUTH_SUBMIT), null(), 0);
     }
 
     pub unsafe fn back_available(&self, available: bool) {
@@ -2420,15 +2525,43 @@ unsafe fn button_focus(hdc: HDC, draw: &DRAWITEMSTRUCT, dpi: i32) {
     DeleteObject(pen);
 }
 
-unsafe fn client_motion_enabled() -> bool {
+pub(super) fn set_animation_preference(enabled: bool) {
+    APP_ANIMATIONS.set(enabled);
+}
+
+pub(super) unsafe fn client_motion_enabled() -> bool {
+    if !APP_ANIMATIONS.get() {
+        return false;
+    }
     let mut enabled = 0i32;
-    SystemParametersInfoW(
+    if SystemParametersInfoW(
         SPI_GETCLIENTAREAANIMATION,
         0,
         (&mut enabled as *mut i32).cast(),
         0,
-    ) != 0
-        && enabled != 0
+    ) == 0
+        || enabled == 0
+    {
+        return false;
+    }
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..zeroed()
+    };
+    let known = SystemParametersInfoW(
+        SPI_GETHIGHCONTRAST,
+        contrast.cbSize,
+        (&mut contrast as *mut HIGHCONTRASTW).cast(),
+        0,
+    ) != 0;
+    !known || contrast.dwFlags & HCF_HIGHCONTRASTON == 0
+}
+
+pub(super) unsafe fn stop_button_motion() {
+    if let Some((hwnd, _)) = RELEASE.take() {
+        KillTimer(hwnd, RELEASE_TIMER);
+        InvalidateRect(hwnd, null(), 0);
+    }
 }
 
 unsafe fn popup_motion(direction: u32) -> u32 {
@@ -2440,38 +2573,14 @@ unsafe fn popup_motion(direction: u32) -> u32 {
     }
 }
 
-fn menu_tab(id: i32) -> bool {
-    SEARCH_TABS.contains(&id)
-        || matches!(
-            id,
-            HOME | EXPLORE
-                | LOCAL
-                | FAVORITES
-                | LIB_PLAYLISTS
-                | LIB_CLOUD
-                | LIB_RECENT
-                | LIB_LOCAL
-                | DISCOVER_RECOMMENDED
-                | DISCOVER_CHARTS
-                | DISCOVER_ARTISTS
-                | DISCOVER_ALBUMS
-                | QR
-                | PHONE
-                | EMAIL
-        )
-}
-
 // Start on BN_CLICKED rather than mouse-up, so keyboard activation works
 // too and dragging off a button never triggers a transition.
 pub(super) unsafe fn animate_click(hwnd: HWND) {
     let id = GetDlgCtrlID(hwnd);
-    if !menu_tab(id) && id != TOGGLE {
+    if id != TOGGLE {
         return;
     }
-    if let Some((old, _)) = RELEASE.take() {
-        KillTimer(old, RELEASE_TIMER);
-        InvalidateRect(old, null(), 0);
-    }
+    stop_button_motion();
     if client_motion_enabled() && SetTimer(hwnd, RELEASE_TIMER, 16, None) != 0 {
         RELEASE.set(Some((hwnd, Instant::now())));
         InvalidateRect(hwnd, null(), 0);
@@ -2480,23 +2589,16 @@ pub(super) unsafe fn animate_click(hwnd: HWND) {
 
 fn press_amount(draw: &DRAWITEMSTRUCT) -> f32 {
     if draw.itemState & ODS_SELECTED != 0 {
-        return 1.0;
+        return if unsafe { client_motion_enabled() } {
+            1.0
+        } else {
+            0.0
+        };
     }
     RELEASE
         .get()
         .filter(|(hwnd, _)| *hwnd == draw.hwndItem)
         .map_or(0.0, |(_, start)| visual_metrics::release(start.elapsed()))
-}
-
-unsafe fn tab_surface(draw: &DRAWITEMSTRUCT, dpi: i32) -> RECT {
-    let mut rect = draw.rcItem;
-    let amount = press_amount(draw) * dpi as f32 / 96.0;
-    InflateRect(
-        &mut rect,
-        -(amount * 4.0).round() as i32,
-        -(amount * 2.0).round() as i32,
-    );
-    rect
 }
 
 pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
@@ -2511,7 +2613,7 @@ pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
 
 unsafe fn draw_button_contents(draw: &DRAWITEMSTRUCT, id: i32, hdc: HDC) {
     VISUAL.with_borrow(|state| {
-        if account_card::draw_button(draw, state) || draw_main_button(hdc, draw, state, id) {
+        if account_card::draw_button(hdc, draw, state) || draw_main_button(hdc, draw, state, id) {
             return;
         }
         let mut rect = draw.rcItem;
@@ -2524,10 +2626,6 @@ unsafe fn draw_button_contents(draw: &DRAWITEMSTRUCT, id: i32, hdc: HDC) {
                     (Some(Feed::Cloud), LIB_CLOUD) | (Some(Feed::Recent), LIB_RECENT)
                 ))
             || (id == LYRICS && state.layout.lyrics)
-            || matches!(
-                (state.auth_method, id),
-                (LoginMethod::Qr, QR) | (LoginMethod::Email, EMAIL) | (LoginMethod::Phone, PHONE)
-            )
             || matches!(
                 (state.explore_feed, id),
                 (HomeFeed::Recommended, DISCOVER_RECOMMENDED)
@@ -2548,9 +2646,7 @@ unsafe fn draw_button_contents(draw: &DRAWITEMSTRUCT, id: i32, hdc: HDC) {
             BG
         };
         fill(hdc, &rect, surface);
-        if menu_tab(id) {
-            rect = tab_surface(draw, state.dpi);
-        } else if pressed {
+        if pressed && id == TOGGLE && client_motion_enabled() {
             let inset_x = ((rect.right - rect.left) as f32 * 0.015).round() as i32;
             let inset_y = ((rect.bottom - rect.top) as f32 * 0.015).round() as i32;
             InflateRect(&mut rect, -inset_x, -inset_y);
@@ -2670,12 +2766,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
             } else {
                 HOVER
             };
-            rounded(
-                hdc,
-                tab_surface(draw, state.dpi),
-                23 * state.dpi / 96,
-                color,
-            );
+            rounded(hdc, rect, 23 * state.dpi / 96, color);
         }
         let label = value(draw.hwndItem);
         text(
@@ -2766,11 +2857,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
     if hovered && id != PROFILE && id != FIND && draw.itemState & ODS_DISABLED == 0 {
         rounded(
             hdc,
-            if nav {
-                tab_surface(draw, state.dpi)
-            } else {
-                rect
-            },
+            rect,
             10 * state.dpi / 96,
             if state.layout.lyrics {
                 state.lyrics_surface + rgb(16, 16, 16)
@@ -2796,8 +2883,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
         );
         if selected {
             let center = (rect.left + rect.right) / 2;
-            let half =
-                ((12.0 - 10.0 * press_amount(draw)) * state.dpi as f32 / 96.0).round() as i32;
+            let half = 12 * state.dpi / 96;
             let bottom = rect.bottom - 4 * state.dpi / 96;
             let height = 2 * state.dpi / 96;
             rounded(
@@ -2965,15 +3051,19 @@ struct Placement<'a> {
 }
 
 struct Band<'a> {
-    title: &'a str,
+    title: &'static str,
     y: i32,
     columns: usize,
     placements: Vec<Placement<'a>>,
 }
 
 fn grid(state: &Visual) -> (Vec<Band<'_>>, i32) {
+    grid_for(state, state.view, state.scroll)
+}
+
+fn grid_for(state: &Visual, view: View, scroll: i32) -> (Vec<Band<'_>>, i32) {
     let g = state.layout;
-    let mut y = gallery_top(state) + if state.view == View::Home { 14 } else { 6 };
+    let mut y = gallery_top_for(view) + if view == View::Home { 14 } else { 6 };
     let mut bands = Vec::new();
     for section in &state.home_sections {
         if section.tiles.is_empty() {
@@ -2992,7 +3082,7 @@ fn grid(state: &Visual) -> (Vec<Band<'_>>, i32) {
                 Placement {
                     tile,
                     x: g.main + index % count * (width + gap),
-                    y: y + 50 + index / count * (height + 84) - state.scroll,
+                    y: y + 50 + index / count * (height + 84) - scroll,
                     width,
                     height,
                 }
@@ -3000,7 +3090,7 @@ fn grid(state: &Visual) -> (Vec<Band<'_>>, i32) {
             .collect();
         bands.push(Band {
             title: section.title,
-            y: y - state.scroll,
+            y: y - scroll,
             columns: section.columns,
             placements: cards,
         });
@@ -3010,7 +3100,11 @@ fn grid(state: &Visual) -> (Vec<Band<'_>>, i32) {
 }
 
 fn gallery_top(state: &Visual) -> i32 {
-    match state.view {
+    gallery_top_for(state.view)
+}
+
+fn gallery_top_for(view: View) -> i32 {
+    match view {
         View::Home => 61,
         View::Library => 166,
         _ => 108,
@@ -3073,7 +3167,7 @@ unsafe fn buffer_paint(hdc: HDC, dirty: RECT, draw: impl FnOnce(HDC)) {
     DeleteDC(memory);
 }
 
-fn find_tile(state: &Visual, lp: LPARAM) -> Option<(&covers::Tile, bool)> {
+fn find_tile(state: &Visual, lp: LPARAM) -> Option<(&covers::Tile, bool, &'static str, usize)> {
     if state.layout.lyrics {
         return None;
     }
@@ -3084,7 +3178,7 @@ fn find_tile(state: &Visual, lp: LPARAM) -> Option<(&covers::Tile, bool)> {
         return None;
     }
     for band in grid(state).0 {
-        for place in band.placements {
+        for (index, place) in band.placements.into_iter().enumerate() {
             if (place.x..place.x + place.width).contains(&x)
                 && (place.y..place.y + place.height + 41).contains(&y)
             {
@@ -3093,11 +3187,140 @@ fn find_tile(state: &Visual, lp: LPARAM) -> Option<(&covers::Tile, bool)> {
                     TileTarget::Playlist(_) | TileTarget::Album(_)
                 ) && (x - place.x - place.width / 2).abs() < 27
                     && (y - place.y - place.height / 2).abs() < 27;
-                return Some((place.tile, play));
+                return Some((place.tile, play, band.title, index));
             }
         }
     }
     None
+}
+
+fn artwork_frame(rect: RECT, diameter: i32) -> cover_motion::Frame {
+    cover_motion::Frame {
+        edges: [rect.left, rect.top, rect.right, rect.bottom],
+        diameter,
+    }
+}
+
+fn copied_cover(art: &Cover) -> Cover {
+    Cover {
+        width: art.width,
+        height: art.height,
+        bgra: art.bgra.clone(),
+    }
+}
+
+fn gallery_cover<'a>(
+    state: &'a Visual,
+    anchor: &cover_transition::Anchor,
+) -> Option<(cover_motion::Frame, &'a Cover)> {
+    if state.layout.lyrics || state.explore_feed != anchor.category {
+        return None;
+    }
+    let url = anchor.url.as_deref()?;
+    let (cached_url, image) = state.covers.get(&anchor.id)?;
+    if cached_url != url {
+        return None;
+    }
+    let (bands, total) = grid_for(state, anchor.view, 0);
+    let scroll = anchor.scroll.clamp(0, (total - state.layout.footer).max(0));
+    let band = bands.iter().find(|band| band.title == anchor.section)?;
+    let matches = |p: &&Placement<'_>| {
+        p.tile.id == anchor.id
+            && p.tile.target.origin().as_ref() == Some(&anchor.origin)
+            && p.tile.art.as_deref() == Some(url)
+    };
+    let place = band
+        .placements
+        .get(anchor.index)
+        .filter(matches)
+        .or_else(|| {
+            let mut still_in_band = band.placements.iter().filter(matches);
+            let only = still_in_band.next()?;
+            still_in_band.next().is_none().then_some(only)
+        })?;
+    let p = |n| n * state.dpi / 96;
+    let frame = cover_motion::Frame {
+        edges: [
+            p(place.x),
+            p(place.y - scroll),
+            p(place.x + place.width),
+            p(place.y - scroll + place.height),
+        ],
+        diameter: if band.columns == 6 {
+            p(place.width)
+        } else {
+            p(22)
+        },
+    };
+    frame
+        .contained_in([
+            0,
+            p(gallery_top_for(anchor.view)),
+            p(state.layout.width),
+            p(state.layout.footer),
+        ])
+        .then_some((frame, image))
+}
+
+#[test]
+fn library_back_anchor_matches_the_selected_playlist_not_another_copy_of_its_art() {
+    let image_url = "https://example.invalid/shared-cover";
+    let tile = |id| covers::Tile {
+        id,
+        title: "测试歌单".into(),
+        caption: String::new(),
+        art: Some(image_url.into()),
+        target: TileTarget::Playlist(id),
+    };
+    let mut state = Visual {
+        dpi: 144,
+        layout: Geometry {
+            width: 1104,
+            height: 702,
+            main: 62,
+            right: 1042,
+            footer: 638,
+            lyrics: false,
+        },
+        view: View::Online,
+        home_sections: vec![Section {
+            title: "我的歌单",
+            columns: 5,
+            tiles: (0..14).map(tile).collect(),
+        }],
+        ..Visual::default()
+    };
+    state.covers.insert(
+        7,
+        (
+            image_url.into(),
+            Cover {
+                width: 1,
+                height: 1,
+                bgra: vec![0, 0, 0, 255],
+            },
+        ),
+    );
+    let mut anchor = cover_transition::Anchor {
+        view: View::Library,
+        category: state.explore_feed,
+        section: "我的歌单",
+        index: 7,
+        id: 7,
+        origin: Origin::Playlist(7),
+        url: Some(image_url.into()),
+        scroll: 120,
+    };
+    let (positions, _) = grid_for(&state, View::Library, anchor.scroll);
+    let exact = &positions[0].placements[anchor.index];
+    let matched = gallery_cover(&state, &anchor)
+        .expect("the clicked tile still exists")
+        .0;
+    assert_eq!(matched.edges[0], exact.x * state.dpi / 96);
+    assert_eq!(matched.edges[1], exact.y * state.dpi / 96);
+    // The URL can be identical; collection identity must match as well.
+    anchor.origin = Origin::Album(7);
+    assert!(gallery_cover(&state, &anchor).is_none());
 }
 
 struct ArtSurface {
@@ -3381,7 +3604,9 @@ unsafe fn paint_to(hdc: HDC, dirty: RECT, buffered: bool) {
                         let cover = state.covers.get(&tile.tile.id).and_then(|(url, image)| {
                             (tile.tile.art.as_deref() == Some(url.as_str())).then_some(image)
                         });
-                        if let Some(cover) = cover {
+                        if cover_transition::hiding(state.view, artwork_frame(r, corner)) {
+                            // The moving copy owns these pixels until it has landed.
+                        } else if let Some(cover) = cover {
                             cover_image(hdc, cover, r, corner);
                         } else {
                             rounded(
@@ -3435,7 +3660,10 @@ unsafe fn paint_to(hdc: HDC, dirty: RECT, buffered: bool) {
                                 MUTED,
                                 0,
                             );
-                            if state.tile_hover == Some(tile.tile.id) && band.columns != 6 {
+                            if state.tile_hover == Some(tile.tile.id)
+                                && band.columns != 6
+                                && !cover_transition::hiding(state.view, artwork_frame(r, corner))
+                            {
                                 let x = tile.x + tile.width / 2;
                                 let y = tile.y + tile.height / 2;
                                 circle(hdc, p(x - 25), p(y - 25), p(50), rgb(81, 64, 116));

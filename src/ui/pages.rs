@@ -1,13 +1,53 @@
 use super::*;
+#[path = "detail_reveal.rs"]
+mod detail_reveal;
 use std::collections::HashSet;
 use std::ops::Range;
 
 const TOP: i32 = 66;
+
+fn detail_cover_size(g: Geometry) -> i32 {
+    let previous = ((g.right - g.main) * 3 / 10).clamp(155, 288);
+    (previous * 88 + 50) / 100
+}
+
+fn detail_artwork(state: &Visual, intro: i32, size: i32) -> cover_motion::Frame {
+    artwork_frame(
+        page_rect(state, state.layout.main, intro, size, size),
+        22 * state.dpi / 96,
+    )
+}
+
+pub(super) fn cover_frame(state: &Visual, scroll: i32) -> Option<cover_motion::Frame> {
+    if state.layout.lyrics {
+        return None;
+    }
+    let g = state.layout;
+    let p = |n: i32| n * state.dpi / 96;
+    let frame = detail_artwork(state, TOP + 9 - scroll, detail_cover_size(g));
+    frame
+        .contained_in([p(g.main - 14), p(TOP), p(g.right + 6), p(g.footer - 25)])
+        .then_some(frame)
+}
+
+pub(super) fn current_cover(state: &Visual, id: u64) -> Option<(cover_motion::Frame, Cover)> {
+    let detail = active_detail(state).filter(|d| d.compact.is_none() && d.art_id == id)?;
+    let image = detail
+        .cover
+        .as_ref()
+        .or_else(|| state.covers.get(&id).map(|(_, image)| image))?;
+    Some((cover_frame(state, detail.scroll)?, copied_cover(image)))
+}
+
 const ROW: i32 = 64;
 const ALBUM_COLUMNS: usize = 5;
 const ALBUM_GAP: i32 = 24;
 const SONG_ART_SIZE: u32 = 80;
 const ALBUM_ART_SIZE: u32 = 256;
+
+thread_local! {
+    static REVEAL_START: Cell<Option<Instant>> = const { Cell::new(None) };
+}
 
 enum DetailPhase {
     Loading,
@@ -120,7 +160,7 @@ struct DetailLayout {
 
 impl DetailLayout {
     fn new(g: Geometry, detail: &Detail, library: bool) -> Self {
-        let cover = ((g.right - g.main) * 3 / 10).clamp(155, 288);
+        let cover = detail_cover_size(g);
         let intro = TOP + 9 - detail.scroll;
         let top = if detail.compact.is_some() {
             if library { 183 } else { 145 }
@@ -217,6 +257,7 @@ fn page_rect(state: &Visual, x: i32, y: i32, w: i32, h: i32) -> RECT {
 impl Native {
     pub unsafe fn begin_detail(&self, title: &str, art_id: u64) {
         let info = music::Collection::from_payload(&serde_json::Value::Null, title, Vec::new());
+        self.stop_detail_reveal();
         self.show_detail(info, art_id, &[], DetailPhase::Loading, false);
     }
 
@@ -239,6 +280,48 @@ impl Native {
         artist: bool,
     ) {
         self.show_detail(info, art_id, tracks, DetailPhase::Ready, artist);
+        if self.detail_open()
+            && !tracks.is_empty()
+            && !artist
+            && client_motion_enabled()
+            && SetTimer(self.window, DETAIL_REVEAL_TIMER, 13, None) != 0
+        {
+            REVEAL_START.set(Some(Instant::now()));
+            self.invalidate_revealing_rows();
+        }
+    }
+
+    pub unsafe fn stop_detail_reveal(&self) {
+        if REVEAL_START.take().is_some() {
+            KillTimer(self.window, DETAIL_REVEAL_TIMER);
+            self.invalidate_revealing_rows();
+        }
+    }
+
+    pub unsafe fn tick_detail_reveal(&self) {
+        let active = REVEAL_START
+            .get()
+            .is_some_and(|start| start.elapsed() < detail_reveal::TOTAL);
+        if !active || !self.detail_open() || !client_motion_enabled() {
+            self.stop_detail_reveal();
+        } else {
+            self.invalidate_revealing_rows();
+        }
+    }
+
+    unsafe fn invalidate_revealing_rows(&self) {
+        let rect = VISUAL.with_borrow(|state| {
+            let detail = state.detail.as_ref()?;
+            let g = state.layout;
+            let page = DetailLayout::new(g, detail, library_navigation(state));
+            let top = page.rows.max(page.top);
+            let bottom = (page.rows + detail_reveal::ROWS as i32 * ROW).min(g.footer - 25);
+            (bottom > top)
+                .then(|| page_rect(state, g.main, top, g.right - g.main + 6, bottom - top))
+        });
+        if let Some(rect) = rect {
+            InvalidateRect(self.window, &rect, 0);
+        }
     }
 
     unsafe fn show_detail(
@@ -399,6 +482,7 @@ impl Native {
     }
 
     unsafe fn offset_detail(&self, delta: i32) {
+        self.stop_detail_reveal();
         VISUAL.with_borrow_mut(|state| {
             let g = state.layout;
             let library = library_navigation(state);
@@ -1035,7 +1119,9 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
     );
     if detail.compact.is_none() {
         let art = rect(g.main, page.intro, page.cover, page.cover);
-        if let Some(cover) = detail
+        if cover_transition::hiding(state.view, detail_artwork(state, page.intro, page.cover)) {
+            // Shared artwork is still travelling to this exact slot.
+        } else if let Some(cover) = detail
             .cover
             .as_ref()
             .or_else(|| state.covers.get(&detail.art_id).map(|(_, cover)| cover))
@@ -1145,9 +1231,28 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
     }
     let content_w = g.right - g.main;
     let album_x = g.main + content_w * 47 / 100;
+    let reveal = if detail.compact.is_none() {
+        REVEAL_START.get().map(|instant| instant.elapsed())
+    } else {
+        None
+    };
     for index in page.visible(g, detail.tracks.len(), 0) {
         let track = &detail.tracks[index];
         let y = page.rows + index as i32 * ROW;
+        let amount = reveal.map_or(1.0, |elapsed| detail_reveal::fraction(index, elapsed));
+        if amount <= 0.0 {
+            continue;
+        }
+        let clip = if amount < 1.0 { SaveDC(hdc) } else { 0 };
+        if clip != 0 {
+            IntersectClipRect(
+                hdc,
+                p(g.main),
+                p(y),
+                p(g.main + (content_w as f32 * amount).round() as i32),
+                p(y + ROW),
+            );
+        }
         if detail.selected == Some(index) || detail.hover == Some(index) {
             rounded(hdc, rect(g.main, y + 2, content_w, ROW - 4), p(14), CONTROL);
         }
@@ -1219,6 +1324,9 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
             MUTED,
             DT_CENTER,
         );
+        if clip != 0 {
+            RestoreDC(hdc, clip);
+        }
     }
     if let Some((grid, albums)) = page.albums.zip(detail.albums.as_ref()) {
         paint_artist_albums(hdc, state, grid, albums);

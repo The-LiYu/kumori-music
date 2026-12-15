@@ -203,6 +203,7 @@ pub struct Preferences {
     pub other_lyric_reading: Option<bool>,
     pub global_shortcuts: bool,
     pub close_to_tray: bool,
+    pub animations: bool,
     pub local_keys: [Shortcut; 7],
     pub global_keys: [Shortcut; 7],
     pub cache_mib: u32,
@@ -221,6 +222,7 @@ impl Default for Preferences {
             other_lyric_reading: None,
             global_shortcuts: false,
             close_to_tray: true,
+            animations: true,
             local_keys: SHORTCUTS,
             global_keys: SHORTCUTS.map(|key| Shortcut {
                 modifiers: key.modifiers | 1,
@@ -991,6 +993,20 @@ pub fn time(milliseconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interface_animations_default_on_and_persist_both_choices() {
+        let mut library: Library = serde_json::from_str(r#"{"preferences": {}}"#).unwrap();
+        assert!(library.preferences.animations); // Existing libraries have no key.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library.json");
+        for enabled in [false, true] {
+            library.preferences.animations = enabled;
+            save(&path, &library).unwrap();
+            let restored: Library = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+            assert_eq!(restored.preferences.animations, enabled);
+        }
+    }
 
     #[test]
     fn existing_preferences_keep_their_device_and_bypass_eq() {

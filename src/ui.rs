@@ -1,3 +1,4 @@
+mod auth_state;
 mod media_keys;
 mod native;
 mod search;
@@ -49,8 +50,10 @@ const TRAY: u32 = WM_APP + 2;
 const MEDIA: u32 = WM_APP + 3;
 const TIMER: usize = 1;
 const QR_TIMER: usize = 2;
+const QR_POLL_MS: u32 = 2300;
 const LYRICS_FOLLOW_TIMER: usize = 4;
 const GALLERY_RETRY_TIMER: usize = 5;
+const DETAIL_REVEAL_TIMER: usize = 10;
 const POPUP_ONLINE_FIRST: i32 = 400;
 const POPUP_DETAIL_FIRST: i32 = 430;
 const ONLINE_FEEDS: [Feed; 10] = [
@@ -162,9 +165,8 @@ impl View {
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum LoginMethod {
-    #[default]
-    Qr,
     Phone,
+    #[default]
     Email,
 }
 
@@ -200,6 +202,7 @@ enum Setting {
     OtherReading,
     Global,
     CloseBehavior(bool),
+    Animation(bool),
     Shortcut(usize, bool),
     ResetShortcuts,
     CacheLimit,
@@ -339,14 +342,15 @@ struct App {
     collection_cancel: Option<Arc<AtomicBool>>,
     linked_back: Vec<(Origin, String, i32)>,
     saved_detail_scroll: Option<i32>,
+    gallery_cover_back: Option<cover_transition::Anchor>,
     cloud_likes: Option<HashSet<u64>>,
     likes_loading: bool,
     likes_pending: HashSet<u64>,
     session: Option<Session>,
     avatar_generation: u64,
     auth_method: LoginMethod,
-    auth_generation: u64,
-    auth_busy: bool,
+    qr_request: auth_state::Request,
+    form_request: auth_state::Request,
     qr_key: Option<String>,
     video_generation: u64,
     visible_tracks: Vec<usize>,
@@ -408,6 +412,7 @@ impl App {
             Err(_) => (Library::default(), "无法打开保存的曲库。".into()),
         };
         library.volume = library.volume.clamp(0, 100);
+        native::set_animation_preference(library.preferences.animations);
         let session = Session::read(&state_file);
         let lastfm = lastfm::Account::load(&state_file);
         let playback = library
@@ -435,14 +440,15 @@ impl App {
             collection_cancel: None,
             linked_back: Vec::new(),
             saved_detail_scroll: None,
+            gallery_cover_back: None,
             cloud_likes: None,
             likes_loading: false,
             likes_pending: HashSet::new(),
             session,
             avatar_generation: 0,
-            auth_method: LoginMethod::Qr,
-            auth_generation: 0,
-            auth_busy: false,
+            auth_method: LoginMethod::default(),
+            qr_request: auth_state::Request::default(),
+            form_request: auth_state::Request::default(),
             qr_key: None,
             video_generation: 0,
             visible_tracks: Vec::new(),
@@ -658,6 +664,7 @@ impl App {
         }
         if self.screen == View::Online {
             self.linked_back.clear();
+            self.gallery_cover_back = None;
         }
         self.screen = screen;
         self.locate_pending = None;
@@ -685,6 +692,8 @@ impl App {
             self.render_search();
         } else if screen == View::Library {
             self.open_library();
+        } else if screen == View::Account && self.session.is_none() {
+            self.refresh_qr();
         }
     }
 
@@ -708,7 +717,18 @@ impl App {
         };
         if let Some(screen) = from.pop() {
             to.push(self.screen);
+            let anchor = (!forward && self.screen == View::Online)
+                .then(|| self.gallery_cover_back.take())
+                .flatten()
+                .filter(|anchor| anchor.view == screen);
+            if let Some(anchor) = &anchor {
+                self.ui.begin_return_cover(anchor);
+            }
             self.set_view(screen);
+            if let Some(anchor) = &anchor {
+                self.ui.restore_gallery_cover_scroll(anchor);
+                self.request_gallery_covers();
+            }
         }
     }
 
@@ -812,10 +832,20 @@ impl App {
         self.request_gallery_covers();
     }
 
-    unsafe fn tile_action(&mut self, target: TileTarget, title: String, play: bool) {
+    unsafe fn tile_action(
+        &mut self,
+        target: TileTarget,
+        title: String,
+        play: bool,
+        anchor: Option<cover_transition::Anchor>,
+    ) {
         if let Some(origin) = target.origin() {
             self.back = None;
+            if let Some(anchor) = &anchor {
+                self.ui.begin_gallery_cover(anchor);
+            }
             self.open_collection(origin, title);
+            self.gallery_cover_back = anchor;
             self.play_on_arrival = play;
         } else {
             self.view(View::Online);
@@ -898,6 +928,7 @@ impl App {
         self.detail_cover_url = None;
         self.detail_thumbnails_pending.clear();
         self.saved_detail_scroll = None;
+        self.gallery_cover_back = None;
         self.collection_loading = false;
         self.locate_pending = None;
     }
@@ -1682,97 +1713,109 @@ impl App {
         }
     }
 
-    unsafe fn clear_auth(&mut self) {
-        self.auth_generation += 1;
-        self.auth_busy = false;
+    unsafe fn clear_qr(&mut self) {
+        self.qr_request.invalidate();
         self.qr_key = None;
         KillTimer(self.ui.window, QR_TIMER);
         self.ui.qr(None);
+        self.ui.qr_status("");
+    }
+
+    unsafe fn clear_auth(&mut self) {
+        self.clear_qr();
+        self.form_request.invalidate();
+        self.ui.account_status("");
     }
 
     unsafe fn auth_method(&mut self, method: LoginMethod) {
-        if self.auth_method != method {
-            self.ui.begin_page_transition();
+        if self.auth_method == method || self.session.is_some() || self.screen != View::Account {
+            return;
         }
-        self.clear_auth();
+        // Do not regenerate a valid QR code merely because the right-hand
+        // form changed. Only that form's in-flight response is stale.
+        self.form_request.invalidate();
         self.auth_method = method;
         self.ui.clear_credentials();
-        self.ui.account(
-            method,
-            self.session
-                .as_ref()
-                .map(|session| session.nickname.as_str()),
-        );
-        self.set_status("");
+        self.ui.account(method, None);
+        self.ui.account_status("");
+    }
+
+    unsafe fn refresh_qr(&mut self) {
+        if self.screen != View::Account || self.session.is_some() || self.suspended {
+            return;
+        }
+        // A poll can be replaced by a refresh. Repeated clicks during the
+        // initial network request are ignored to avoid a request storm.
+        if self.qr_request.is_busy() && self.qr_key.is_none() {
+            return;
+        }
+        self.clear_qr();
+        let Some(epoch) = self.qr_request.start() else {
+            return;
+        };
+        self.ui.qr_status("正在获取二维码…");
+        self.send_work(move |tx, hwnd| complete(tx, hwnd, Work::Qr(epoch, netease::qr_start())));
     }
 
     unsafe fn authenticate(&mut self) {
-        if self.auth_busy || self.session.is_some() {
-            return;
-        }
-        if self.auth_method == LoginMethod::Qr {
-            self.clear_auth();
-            self.auth_busy = true;
-            self.set_status("正在向网易云获取二维码…");
-            let epoch = self.auth_generation;
-            self.send_work(move |tx, hwnd| {
-                complete(tx, hwnd, Work::Qr(epoch, netease::qr_start()))
-            });
+        if self.screen != View::Account
+            || self.session.is_some()
+            || self.suspended
+            || self.form_request.is_busy()
+        {
             return;
         }
         let (name, password, code) = self.ui.credentials();
-        let name = name.trim().to_owned();
-        let code = code.trim().to_owned();
-        let credentials = match self.auth_method {
-            LoginMethod::Email if name.contains('@') && !password.is_empty() => {
-                Login::Email(name, password)
-            }
-            LoginMethod::Phone if valid_phone(&name) && !code.is_empty() => {
-                Login::PhoneCode(name, code)
-            }
-            LoginMethod::Phone if valid_phone(&name) && !password.is_empty() => {
-                Login::PhonePassword(name, password)
-            }
-            _ => {
-                self.set_status("请填写账号和密码或验证码。");
+        let credentials = match login_input(self.auth_method, name, password, code) {
+            Ok(credentials) => credentials,
+            Err(error) => {
+                self.ui.account_status(error);
                 return;
             }
         };
+        let Some(epoch) = self.form_request.start() else {
+            return;
+        };
         self.ui.clear_secret_fields();
-        self.auth_busy = true;
-        self.set_status("正在登录…");
-        let epoch = self.auth_generation;
+        self.ui.account_status("正在登录…");
         self.send_work(move |tx, hwnd| {
             complete(tx, hwnd, Work::Login(epoch, netease::login(credentials)))
         });
     }
 
     unsafe fn check_qr(&mut self) {
-        if self.auth_busy || self.suspended || self.screen != View::Account {
+        if self.suspended || self.screen != View::Account || self.session.is_some() {
             return;
         }
         let Some(key) = self.qr_key.clone() else {
             return;
         };
-        self.auth_busy = true;
-        let epoch = self.auth_generation;
+        let Some(epoch) = self.qr_request.start() else {
+            return;
+        };
         self.send_work(move |tx, hwnd| {
             complete(tx, hwnd, Work::QrState(epoch, netease::qr_check(&key)))
         });
     }
 
     unsafe fn sms(&mut self) {
-        if self.auth_busy {
+        if self.screen != View::Account
+            || self.auth_method != LoginMethod::Phone
+            || self.session.is_some()
+            || self.suspended
+            || self.form_request.is_busy()
+        {
             return;
         }
         let phone = self.ui.account_name().trim().to_owned();
         if !valid_phone(&phone) {
-            self.set_status("请输入 11 位中国大陆手机号。");
+            self.ui.account_status("请输入 11 位中国大陆手机号。");
             return;
         }
-        self.auth_busy = true;
-        self.set_status("正在申请发送验证码…");
-        let epoch = self.auth_generation;
+        let Some(epoch) = self.form_request.start() else {
+            return;
+        };
+        self.ui.account_status("正在申请发送验证码…");
         self.send_work(move |tx, hwnd| {
             complete(tx, hwnd, Work::Sms(epoch, netease::send_code(&phone)))
         });
@@ -1837,7 +1880,11 @@ impl App {
         self.online.clear();
         self.feed = None;
         self.back = None;
-        self.auth_method(LoginMethod::Qr);
+        self.clear_auth();
+        self.ui.clear_credentials();
+        self.auth_method = LoginMethod::default();
+        self.ui.account(self.auth_method, None);
+        self.refresh_qr();
         self.set_status("已退出本机的网易云账号。");
     }
 
@@ -2287,48 +2334,35 @@ impl App {
                     self.source_lyrics = lyrics;
                     self.update_lyrics(true);
                 }
-                Work::Qr(epoch, result) if epoch == self.auth_generation => {
-                    self.auth_busy = false;
-                    match result {
-                        Ok((key, matrix)) => {
-                            self.qr_key = Some(key);
-                            self.ui.qr(Some(&matrix));
-                            self.set_status("用网易云音乐 App 扫码并确认。");
-                            SetTimer(self.ui.window, QR_TIMER, 2300, None);
-                        }
-                        Err(error) => self.set_status(error),
-                    }
-                }
-                Work::QrState(epoch, result) if epoch == self.auth_generation => {
-                    self.auth_busy = false;
-                    match result {
-                        Ok(QrCheck::Waiting) => self.set_status("用网易云音乐 App 扫码并确认。"),
-                        Ok(QrCheck::Scanned) => self.set_status("已扫码，请在手机上确认。"),
-                        Ok(QrCheck::Expired) => {
-                            self.clear_auth();
-                            self.set_status("二维码已过期，请重新生成。");
-                        }
-                        Ok(QrCheck::Authenticated(session)) => self.signed_in(session),
-                        Err(error) => {
-                            self.clear_auth();
-                            self.set_status(error);
+                Work::Qr(epoch, result) if self.qr_request.complete(epoch) => match result {
+                    Ok((key, matrix)) => {
+                        self.qr_key = Some(key);
+                        self.ui.qr(Some(&matrix));
+                        self.ui.qr_status("用网易云音乐 App 扫码并确认。");
+                        if !self.suspended {
+                            SetTimer(self.ui.window, QR_TIMER, QR_POLL_MS, None);
                         }
                     }
-                }
-                Work::Login(epoch, result) if epoch == self.auth_generation => {
-                    self.auth_busy = false;
-                    match result {
-                        Ok(session) => self.signed_in(session),
-                        Err(error) => self.set_status(error),
+                    Err(error) => self.ui.qr_status(&error),
+                },
+                Work::QrState(epoch, result) if self.qr_request.complete(epoch) => match result {
+                    Ok(QrCheck::Waiting) => self.ui.qr_status("用网易云音乐 App 扫码并确认。"),
+                    Ok(QrCheck::Scanned) => self.ui.qr_status("已扫码，请在手机上确认。"),
+                    Ok(QrCheck::Expired) => {
+                        self.clear_qr();
+                        self.ui.qr_status("二维码已过期，请刷新。");
                     }
-                }
-                Work::Sms(epoch, result) if epoch == self.auth_generation => {
-                    self.auth_busy = false;
-                    match result {
-                        Ok(()) => self.set_status("验证码已发送。"),
-                        Err(error) => self.set_status(error),
-                    }
-                }
+                    Ok(QrCheck::Authenticated(session)) => self.signed_in(session),
+                    Err(_) => self.ui.qr_status("暂时无法查询，稍后自动重试。"),
+                },
+                Work::Login(epoch, result) if self.form_request.complete(epoch) => match result {
+                    Ok(session) => self.signed_in(session),
+                    Err(error) => self.ui.account_status(&error),
+                },
+                Work::Sms(epoch, result) if self.form_request.complete(epoch) => match result {
+                    Ok(()) => self.ui.account_status("验证码已发送。"),
+                    Err(error) => self.ui.account_status(&error),
+                },
                 Work::CloudLikes(epoch, result) if epoch == self.avatar_generation => {
                     self.likes_loading = false;
                     if let Ok(ids) = result {
@@ -2553,7 +2587,6 @@ impl App {
                 } else {
                     "登录后会加载歌单和封面。"
                 });
-                self.authenticate();
             }
             LIB_CLOUD | LIB_RECENT => {
                 let feed = match id {
@@ -2708,7 +2741,7 @@ impl App {
             LOCATE_TRACK => self.locate_track(),
             TRAY_RESTORE => self.restore(),
             TRAY_QUIT => self.quit(),
-            QR => self.auth_method(LoginMethod::Qr),
+            QR => self.refresh_qr(),
             PHONE => self.auth_method(LoginMethod::Phone),
             EMAIL => self.auth_method(LoginMethod::Email),
             AUTH_SUBMIT => self.authenticate(),
@@ -2734,6 +2767,21 @@ impl App {
             }
             Setting::Global => preferences.global_shortcuts = !preferences.global_shortcuts,
             Setting::CloseBehavior(to_tray) => preferences.close_to_tray = to_tray,
+            Setting::Animation(enabled) => {
+                preferences.animations = enabled;
+                native::set_animation_preference(enabled);
+                if !native::client_motion_enabled() {
+                    page_transition::cancel(self.ui.window);
+                    lyrics_transition::cancel(self.ui.window);
+                    cover_transition::cancel(self.ui.window);
+                    self.ui.stop_detail_reveal();
+                    native::stop_button_motion();
+                    native::account_menu::settle_motion();
+                    settings::settle_motion();
+                }
+                self.save();
+                return;
+            }
             Setting::ResetShortcuts => {
                 let current = music::Preferences::default();
                 preferences.local_keys = current.local_keys;
@@ -2967,8 +3015,8 @@ impl App {
         self.refresh_player();
         self.update_lyrics(true);
         self.request_search_art();
-        if self.qr_key.is_some() {
-            SetTimer(self.ui.window, QR_TIMER, 2300, None);
+        if self.screen == View::Account && self.session.is_none() && self.qr_key.is_some() {
+            SetTimer(self.ui.window, QR_TIMER, QR_POLL_MS, None);
         }
         if self.screen == View::Online && self.collection.is_some() {
             self.request_detail_cover();
@@ -3018,6 +3066,45 @@ fn get_online_audio(
 
 fn valid_phone(phone: &str) -> bool {
     phone.len() == 11 && phone.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn login_input(
+    method: LoginMethod,
+    name: String,
+    password: String,
+    code: String,
+) -> std::result::Result<Login, &'static str> {
+    let name = name.trim().to_owned();
+    match method {
+        LoginMethod::Email => {
+            if !name.split_once('@').is_some_and(|(user, domain)| {
+                !user.is_empty() && !domain.is_empty() && !domain.contains('@')
+            }) || name.chars().any(char::is_whitespace)
+            {
+                return Err("请输入网易云账号邮箱。");
+            }
+            if password.is_empty() {
+                return Err("请输入密码。");
+            }
+            Ok(Login::Email(name, password))
+        }
+        LoginMethod::Phone => {
+            if !valid_phone(&name) {
+                return Err("请输入 11 位中国大陆手机号。");
+            }
+            let code = code.trim();
+            if !code.is_empty() {
+                if !code.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("验证码须为数字。");
+                }
+                Ok(Login::PhoneCode(name, code.to_owned()))
+            } else if !password.is_empty() {
+                Ok(Login::PhonePassword(name, password))
+            } else {
+                Err("请输入密码或短信验证码。")
+            }
+        }
+    }
 }
 
 fn parse_shortcut(input: &str) -> Option<Shortcut> {
@@ -3083,8 +3170,8 @@ thread_local! {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match message {
-        WM_TIMER if wp == lyrics_transition::TIMER => {
-            lyrics_transition::tick(hwnd);
+        WM_TIMER if wp == cover_transition::TIMER => {
+            cover_transition::tick(hwnd);
             return 0;
         }
         WM_TIMER if wp == page_transition::TIMER => {
@@ -3096,19 +3183,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             if flags & (SWP_NOMOVE | SWP_NOSIZE) != (SWP_NOMOVE | SWP_NOSIZE) {
                 page_transition::cancel(hwnd);
                 lyrics_transition::cancel(hwnd);
+                cover_transition::cancel(hwnd);
             }
         }
         WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => {
             page_transition::cancel(hwnd);
             lyrics_transition::cancel(hwnd);
+            cover_transition::cancel(hwnd);
         }
         WM_SHOWWINDOW if wp == 0 => {
             page_transition::cancel(hwnd);
             lyrics_transition::cancel(hwnd);
+            cover_transition::cancel(hwnd);
         }
-        WM_SIZE | WM_DPICHANGED | WM_ENTERSIZEMOVE | WM_CLOSE | WM_NCDESTROY | WM_SETTINGCHANGE => {
+        WM_SIZE | WM_DPICHANGED | WM_ENTERSIZEMOVE | WM_CLOSE | WM_NCDESTROY | WM_SETTINGCHANGE
+        | WM_DISPLAYCHANGE => {
             page_transition::cancel(hwnd);
             lyrics_transition::cancel(hwnd);
+            cover_transition::cancel(hwnd);
         }
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
@@ -3348,18 +3440,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_MOUSEMOVE if app.screen.gallery() => app.ui.hover_tile(lp),
             WM_MOUSELEAVE if app.screen.gallery() => app.ui.leave_tiles(),
             WM_LBUTTONUP if app.screen.gallery() => {
-                if let Some((target, title, play)) = app.ui.tile_hit(lp) {
-                    app.tile_action(target, title, play);
+                if let Some((target, title, play, anchor)) = app.ui.tile_hit(lp) {
+                    app.tile_action(target, title, play, anchor);
                 }
             }
             WM_TIMER if wp == TIMER => app.tick(),
             WM_TIMER if wp == LYRICS_FOLLOW_TIMER => app.ui.follow_lyrics(),
             WM_TIMER if wp == QR_TIMER => app.check_qr(),
             WM_TIMER if wp == GALLERY_RETRY_TIMER => app.request_gallery_covers(),
+            WM_TIMER if wp == DETAIL_REVEAL_TIMER => app.ui.tick_detail_reveal(),
             WM_HOTKEY if (HOTKEY_BASE..HOTKEY_BASE + 7).contains(&(wp as i32)) => {
                 app.keyboard_action(wp - HOTKEY_BASE as usize)
             }
             WM_SETTINGCHANGE => {
+                if !native::client_motion_enabled() {
+                    native::stop_button_motion();
+                    native::account_menu::settle_motion();
+                    settings::settle_motion();
+                }
                 app.ui.theme(
                     app.library.preferences.appearance,
                     app.library.preferences.accent,
@@ -3483,7 +3581,7 @@ pub fn run() {
         UpdateWindow(hwnd);
         native::keyboard_focus(hwnd, false);
         let mut message: MSG = zeroed();
-        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+        while lyrics_transition::next_message(hwnd, &mut message) {
             page_transition::cancel_on_input(hwnd, message.message);
             if native::account_menu::dispatch(&message) {
                 continue;
@@ -3525,6 +3623,10 @@ pub fn run() {
                     FIND
                 } else if message.hwnd == list {
                     PLAY_ROW
+                } else if IsChild(hwnd, message.hwnd) != 0
+                    && matches!(GetDlgCtrlID(message.hwnd), ACCOUNT_NAME | PASSWORD | CODE)
+                {
+                    AUTH_SUBMIT
                 } else {
                     0
                 };
@@ -3596,6 +3698,37 @@ unsafe fn local_shortcut(message: &MSG) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unified_form_selects_the_requested_sign_in_route() {
+        assert!(matches!(
+            login_input(LoginMethod::Email, " user@example.test ".into(), "  test  ".into(), "".into()),
+            Ok(Login::Email(name, secret)) if name == "user@example.test" && secret == "  test  "
+        ));
+        assert!(matches!(
+            login_input(
+                LoginMethod::Phone,
+                "13800000000".into(),
+                "test".into(),
+                "".into()
+            ),
+            Ok(Login::PhonePassword(_, _))
+        ));
+        assert!(matches!(
+            login_input(LoginMethod::Phone, "13800000000".into(), "test".into(), "0123".into()),
+            Ok(Login::PhoneCode(_, code)) if code == "0123"
+        ));
+        assert!(login_input(LoginMethod::Email, "@".into(), "test".into(), "".into()).is_err());
+        assert!(
+            login_input(
+                LoginMethod::Phone,
+                "13800000000".into(),
+                "test".into(),
+                "ab".into()
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn end_of_queue_and_repeat_have_distinct_behaviors() {

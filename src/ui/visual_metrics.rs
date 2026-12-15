@@ -13,16 +13,10 @@ pub(crate) fn release(elapsed: Duration) -> f32 {
     (1.0 - elapsed.as_secs_f32() / 0.16).max(0.0).powi(3)
 }
 
-pub(crate) fn page_excursion(dpi: i32) -> i32 {
-    (8 * dpi + 48) / 96
-}
-
-/// The outgoing surface rises quickly, then settles as it fades away.
-pub(crate) fn page_motion(elapsed: Duration, dpi: i32) -> (u8, i32) {
+/// The outgoing surface crossfades without relocating any controls.
+pub(crate) fn page_opacity(elapsed: Duration) -> u8 {
     let t = (elapsed.as_secs_f32() / 0.210).clamp(0.0, 1.0);
-    let alpha = (255.0 * (1.0 - t * t * (3.0 - 2.0 * t))).round() as u8;
-    let offset = (page_excursion(dpi) as f32 * (1.0 - (1.0 - t).powi(3))).round() as i32;
-    (alpha, offset)
+    (255.0 * (1.0 - t * t * (3.0 - 2.0 * t))).round() as u8
 }
 
 #[cfg(test)]
@@ -30,22 +24,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn page_fade_and_glide_settle_monotonically_even_with_dropped_ticks() {
-        for dpi in [96, 120, 144, 192, 288] {
-            let (mut opacity, mut offset) = page_motion(Duration::ZERO, dpi);
-            assert_eq!((opacity, offset), (255, 0));
-            for tick in [16, 32, 49, 65, 105, 170, 200, 210, 213, 2000] {
-                let (next_opacity, next_offset) = page_motion(Duration::from_millis(tick), dpi);
-                assert!(next_opacity <= opacity);
-                assert!(next_offset >= offset && next_offset <= page_excursion(dpi));
-                opacity = next_opacity;
-                offset = next_offset;
-            }
-            assert_eq!((opacity, offset), (0, page_excursion(dpi)));
-            let (mid_opacity, mid_offset) = page_motion(Duration::from_millis(105), dpi);
-            assert_eq!(mid_opacity, 128);
-            assert!(mid_offset >= page_excursion(dpi) / 2);
+    fn page_fade_settles_monotonically_even_with_dropped_ticks() {
+        let mut opacity = page_opacity(Duration::ZERO);
+        assert_eq!(opacity, 255);
+        for tick in [16, 32, 49, 65, 105, 170, 200, 210, 213, 2000] {
+            let next = page_opacity(Duration::from_millis(tick));
+            assert!(next <= opacity);
+            opacity = next;
         }
+        assert_eq!(opacity, 0);
+        assert_eq!(page_opacity(Duration::from_millis(105)), 128);
     }
 
     #[test]

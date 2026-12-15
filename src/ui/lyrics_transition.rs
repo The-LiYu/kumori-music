@@ -4,7 +4,13 @@
 use super::*;
 use page_transition::{Snapshot, snapshot};
 
-pub(in crate::ui) const TIMER: usize = 8;
+use windows_sys::Win32::{
+    Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo},
+    System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+        TIMER_ALL_ACCESS,
+    },
+};
 const OPEN: Duration = Duration::from_millis(290);
 const CLOSE: Duration = Duration::from_millis(240);
 const MAX_PIXELS: i64 = 9_000_000;
@@ -67,7 +73,9 @@ impl Drop for Canvas {
 struct Motion {
     canvas: Canvas,
     after: Snapshot,
+    timer: FrameTimer,
     started: Instant,
+    interval: Duration,
     last_edge: i32,
 }
 
@@ -84,7 +92,6 @@ struct Sheet {
 impl Drop for Sheet {
     fn drop(&mut self) {
         unsafe {
-            KillTimer(self.owner, TIMER);
             DestroyWindow(self.window);
         }
     }
@@ -95,6 +102,125 @@ thread_local! {
     static REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
+struct FrameTimer(HANDLE);
+
+impl FrameTimer {
+    unsafe fn new() -> Option<Self> {
+        let mut timer = CreateWaitableTimerExW(
+            null(),
+            null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        );
+        if timer.is_null() {
+            // Older Windows builds may not support the high-resolution flag.
+            timer = CreateWaitableTimerExW(null(), null(), 0, TIMER_ALL_ACCESS);
+        }
+        (!timer.is_null()).then_some(Self(timer))
+    }
+
+    unsafe fn arm(&self, delay: Duration) -> bool {
+        // Positive Win32 values mean wall time. A negative 100ns interval
+        // keeps the clock relative and unaffected by wall-clock changes.
+        let due = -(delay.as_nanos().div_ceil(100).max(1) as i64);
+        SetWaitableTimer(self.0, &due, 0, None, null(), 0) != 0
+    }
+}
+
+impl Drop for FrameTimer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn frame_interval(monitor_hz: f64, compositor_hz: f64) -> Duration {
+    let valid = |hz: f64| (24.0..=480.0).contains(&hz);
+    let hz = if valid(compositor_hz)
+        && (!valid(monitor_hz) || (monitor_hz - compositor_hz).abs() <= 1.0)
+    {
+        // Prefer the DWM fractional refresh only when it agrees with this
+        // monitor. A secondary 165Hz screen can share a 60Hz desktop clock.
+        compositor_hz
+    } else if valid(monitor_hz) {
+        monitor_hz
+    } else {
+        60.0
+    };
+    Duration::from_secs_f64(1.0 / hz)
+}
+
+unsafe fn display_interval(owner: HWND) -> Duration {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+    let monitor_hz = if GetMonitorInfoW(monitor, &mut info.monitorInfo) != 0 {
+        let mut mode = DEVMODEW::default();
+        mode.dmSize = size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0 {
+            f64::from(mode.dmDisplayFrequency)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let mut timing = DWM_TIMING_INFO {
+        cbSize: size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    let compositor_hz = if DwmGetCompositionTimingInfo(null_mut(), &mut timing) >= 0 {
+        let rate = timing.rateRefresh;
+        f64::from(rate.uiNumerator) / f64::from(rate.uiDenominator)
+    } else {
+        0.0
+    };
+    frame_interval(monitor_hz, compositor_hz)
+}
+
+fn next_delay(elapsed: Duration, interval: Duration, total: Duration) -> Duration {
+    let now = elapsed.as_nanos();
+    let period = interval.as_nanos().max(1);
+    // One pending wake, not a chain of repeated timer messages. Schedule on
+    // an absolute elapsed-time grid so slow draws skip frames instead of
+    // creating a backlog or accumulating drift.
+    let deadline = ((now / period + 1) * period).min(total.as_nanos());
+    Duration::from_nanos(deadline.saturating_sub(now) as u64)
+}
+
+fn active_timer() -> Option<HANDLE> {
+    SHEET.with_borrow(|slot| {
+        slot.as_ref()
+            .and_then(|sheet| sheet.motion.as_ref().map(|motion| motion.timer.0))
+    })
+}
+
+pub(in crate::ui) unsafe fn next_message(owner: HWND, message: &mut MSG) -> bool {
+    loop {
+        let Some(timer) = active_timer() else {
+            // The ordinary UI stays on the normal blocking message pump when
+            // no lyric animation exists. No polling and no permanent timer.
+            return GetMessageW(message, null_mut(), 0, 0) > 0;
+        };
+        if PeekMessageW(message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            return message.message != WM_QUIT;
+        }
+        // PeekMessage may have dispatched a sent message (close, minimize,
+        // DPI change); reacquire the handle on the next iteration if lost.
+        if active_timer() != Some(timer) {
+            continue;
+        }
+        match MsgWaitForMultipleObjectsEx(1, &timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) {
+            WAIT_OBJECT_0 => tick(owner),
+            WAIT_FAILED => cancel(owner),
+            _ => {}
+        }
+    }
+}
+
 fn panel_edge(elapsed: Duration, extent: i32, opening: bool) -> i32 {
     let total = if opening { OPEN } else { CLOSE };
     let t = (elapsed.as_secs_f64() / total.as_secs_f64()).clamp(0.0, 1.0);
@@ -102,10 +228,29 @@ fn panel_edge(elapsed: Duration, extent: i32, opening: bool) -> i32 {
     (f64::from(extent) * if opening { 1.0 - ease } else { ease }).round() as i32
 }
 
-unsafe fn compose(canvas: &Canvas, size: SIZE, player: HDC, lyrics: HDC, edge: i32) -> bool {
-    // Keep the player stationary. The top row of the lyrics panel translates
-    // by `edge`; only its visible portion can enter the client rectangle.
-    (edge == 0 || BitBlt(canvas.dc, 0, 0, size.cx, edge, player, 0, 0, SRCCOPY) != 0)
+unsafe fn compose(
+    canvas: &Canvas,
+    size: SIZE,
+    player: HDC,
+    lyrics: HDC,
+    edge: i32,
+    previous: i32,
+) -> bool {
+    // The canvas starts with the previous complete endpoint. On open, the
+    // stationary player region above the sliding sheet is unchanged. On
+    // close only restore the newly exposed strip, not the whole background.
+    (edge <= previous
+        || BitBlt(
+            canvas.dc,
+            0,
+            previous,
+            size.cx,
+            edge - previous,
+            player,
+            0,
+            previous,
+            SRCCOPY,
+        ) != 0)
         && (edge == size.cy
             || BitBlt(
                 canvas.dc,
@@ -255,13 +400,34 @@ pub(in crate::ui) unsafe fn finish(owner: HWND) {
     let Some(canvas) = Canvas::new(after.dc, after.size) else {
         return;
     };
-    if SetTimer(owner, TIMER, 16, None) == 0 {
+    let size = sheet.before.size;
+    if BitBlt(
+        canvas.dc,
+        0,
+        0,
+        size.cx,
+        size.cy,
+        sheet.before.dc,
+        0,
+        0,
+        SRCCOPY,
+    ) == 0
+    {
+        return;
+    }
+    let Some(timer) = FrameTimer::new() else {
+        return;
+    };
+    let interval = display_interval(owner);
+    if !timer.arm(interval) {
         return;
     }
     sheet.motion = Some(Motion {
         canvas,
         after,
+        timer,
         started: Instant::now(),
+        interval,
         last_edge: if sheet.opening {
             sheet.before.size.cy
         } else {
@@ -271,7 +437,7 @@ pub(in crate::ui) unsafe fn finish(owner: HWND) {
     SHEET.with(|slot| *slot.borrow_mut() = Some(sheet));
 }
 
-pub(in crate::ui) unsafe fn tick(owner: HWND) {
+unsafe fn tick(owner: HWND) {
     let Some(mut sheet) = SHEET.with(RefCell::take) else {
         return;
     };
@@ -286,6 +452,7 @@ pub(in crate::ui) unsafe fn tick(owner: HWND) {
         return;
     };
     let size = sheet.before.size;
+    let total = if sheet.opening { OPEN } else { CLOSE };
     let edge = panel_edge(motion.started.elapsed(), size.cy, sheet.opening);
     if edge == if sheet.opening { 0 } else { size.cy } {
         // The live destination is already underneath the overlay, exact-sized
@@ -298,12 +465,18 @@ pub(in crate::ui) unsafe fn tick(owner: HWND) {
         } else {
             (motion.after.dc, sheet.before.dc)
         };
-        if !compose(&motion.canvas, size, player, lyrics, edge)
+        if !compose(&motion.canvas, size, player, lyrics, edge, motion.last_edge)
             || !upload(sheet.window, &sheet.origin, &size, motion.canvas.dc)
         {
             return;
         }
         motion.last_edge = edge;
+    }
+    if !motion
+        .timer
+        .arm(next_delay(motion.started.elapsed(), motion.interval, total))
+    {
+        return;
     }
     SHEET.with(|slot| *slot.borrow_mut() = Some(sheet));
 }
@@ -311,6 +484,40 @@ pub(in crate::ui) unsafe fn tick(owner: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_monitor_keeps_its_refresh_even_when_dwm_reports_the_primary_screen() {
+        for hz in [60.0, 90.0, 120.0, 144.0, 165.0, 240.0, 360.0] {
+            assert_eq!(frame_interval(hz, 60.0), Duration::from_secs_f64(1.0 / hz));
+        }
+        assert_eq!(
+            frame_interval(60.0, 59.94),
+            Duration::from_secs_f64(1.0 / 59.94)
+        );
+        assert_eq!(
+            frame_interval(0.0, 120.0),
+            Duration::from_secs_f64(1.0 / 120.0)
+        );
+        assert_eq!(
+            frame_interval(0.0, f64::NAN),
+            Duration::from_secs_f64(1.0 / 60.0)
+        );
+    }
+
+    #[test]
+    fn next_frame_skips_missed_slots_and_cannot_wait_past_the_end() {
+        for hz in [60.0, 120.0, 144.0, 165.0] {
+            let interval = frame_interval(hz, 0.0);
+            let now = interval * 10 + interval / 2;
+            let delay = next_delay(now, interval, OPEN);
+            assert_eq!(now + delay, interval * 11);
+            assert_eq!(
+                next_delay(OPEN - Duration::from_nanos(10), interval, OPEN),
+                Duration::from_nanos(10)
+            );
+            assert_eq!(next_delay(OPEN + interval, interval, OPEN), Duration::ZERO);
+        }
+    }
 
     #[test]
     fn the_whole_lyrics_sheet_moves_up_then_down_at_each_scale() {

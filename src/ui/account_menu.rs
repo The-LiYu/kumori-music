@@ -376,6 +376,34 @@ pub(in crate::ui) unsafe fn dispatch(message: &MSG) -> bool {
     true
 }
 
+pub(in crate::ui) unsafe fn settle_motion() {
+    let Some(mut menu) = POPUP.get() else {
+        return;
+    };
+    KillTimer(menu.hwnd, FRAME);
+    if menu.closing {
+        finish(menu);
+    } else {
+        menu.motion = false;
+        POPUP.set(Some(menu));
+        paint_frame(menu, 1.0);
+    }
+}
+
+unsafe fn paint_frame(menu: Popup, opacity: f64) {
+    SetLayeredWindowAttributes(menu.hwnd, 0, (opacity * 255.0).round() as u8, LWA_ALPHA);
+    let displacement = (f64::from(menu.px(5)) * (1.0 - opacity)).round() as i32;
+    SetWindowPos(
+        menu.hwnd,
+        null_mut(),
+        menu.left,
+        menu.top - displacement * menu.direction,
+        0,
+        0,
+        SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+    );
+}
+
 pub(in crate::ui) unsafe fn dismiss() {
     if let Some(menu) = POPUP.get() {
         DestroyWindow(menu.hwnd);
@@ -518,17 +546,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     return 0;
                 }
             }
-            SetLayeredWindowAttributes(hwnd, 0, (opacity * 255.0).round() as u8, LWA_ALPHA);
-            let displacement = (f64::from(menu.px(5)) * (1.0 - opacity)).round() as i32;
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                menu.left,
-                menu.top - displacement * menu.direction,
-                0,
-                0,
-                SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+            paint_frame(menu, opacity);
             0
         }
         WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => {

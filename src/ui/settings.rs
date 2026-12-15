@@ -294,9 +294,9 @@ impl Sheet {
                         ),
                     ],
                 );
-                s.label("强调色", 194);
+                s.label("强调色", 169);
                 s.choices(
-                    226,
+                    199,
                     [
                         (
                             "薄荷",
@@ -320,9 +320,17 @@ impl Sheet {
                         ),
                     ],
                 );
-                s.label("点击主窗口关闭按钮时", 302);
+                s.label("界面动画", 251);
                 s.choices(
-                    334,
+                    281,
+                    [
+                        ("开启（遵循系统）", Setting::Animation(true), p.animations),
+                        ("关闭", Setting::Animation(false), !p.animations),
+                    ],
+                );
+                s.label("点击主窗口关闭按钮时", 333);
+                s.choices(
+                    363,
                     [
                         (
                             "最小化到托盘",
@@ -332,7 +340,7 @@ impl Sheet {
                         ("直接退出", Setting::CloseBehavior(false), !p.close_to_tray),
                     ],
                 );
-                "设置即时生效，按 Esc 关闭此窗口。"
+                "动画开关即时生效；开启时仍遵循 Windows 的辅助功能设置。"
             }
             3 => {
                 s.label("日语歌词读音", 86);
@@ -1137,6 +1145,26 @@ unsafe fn clicked(app: &mut App, action: Action) {
     }
 }
 
+pub(in crate::ui) unsafe fn settle_motion() {
+    let hwnd = WINDOW.get();
+    if hwnd.is_null() {
+        return;
+    }
+    PAGE_START.set(None);
+    KillTimer(hwnd, PAGE_TIMER);
+    if PAGE_OFFSET.replace(0) != 0 {
+        place_page(hwnd);
+    }
+    if let Some(fade) = FADE.take() {
+        KillTimer(hwnd, FADE_TIMER);
+        if fade.to == 0 {
+            DestroyWindow(hwnd);
+        } else {
+            opaque(hwnd);
+        }
+    }
+}
+
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => paint(hwnd),
@@ -1154,21 +1182,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER if wp == PAGE_TIMER => tick_page(hwnd),
         WM_TIMER if wp == FADE_TIMER => tick_fade(hwnd),
         WM_NCHITTEST if closing() => return HTTRANSPARENT as LRESULT,
-        WM_SETTINGCHANGE if !client_motion_enabled() => {
-            PAGE_START.set(None);
-            KillTimer(hwnd, PAGE_TIMER);
-            if PAGE_OFFSET.replace(0) != 0 {
-                place_page(hwnd);
-            }
-            if let Some(fade) = FADE.take() {
-                KillTimer(hwnd, FADE_TIMER);
-                if fade.to == 0 {
-                    DestroyWindow(hwnd);
-                } else {
-                    opaque(hwnd);
-                }
-            }
-        }
+        WM_SETTINGCHANGE if !client_motion_enabled() => settle_motion(),
         WM_CLOSE | WM_TIMER if msg == WM_CLOSE || wp == SAVE_EQ => {
             if DIRTY.get() {
                 APP.with(|cell| {
