@@ -9,7 +9,7 @@ Kumori Music 是面向 Windows x64 的原生音乐播放器。项目采用 Rust 
 | 语言与工具链 | Rust stable、Cargo、Cargo.lock | 编译 Windows x64 可执行文件，锁定依赖和网易云 SDK 的 Git 修订 |
 | Windows 界面 | windows-sys 0.61、Win32、GDI、DWM | 窗口消息、布局、自绘按钮、双缓冲绘制、Win11 标题栏配色、托盘和每显示器 DPI |
 | 媒体集成 | windows 0.54、Windows Media Foundation、System Media Transport Controls | MV 播放窗口、系统媒体按键、曲目信息与播放状态 |
-| 音频 | Rodio 0.21、Symphonia、CPAL/WASAPI | 容器与音频解码、输出到 Windows 音频设备、暂停和进度定位 |
+| 音频 | Rodio 0.21、Symphonia、CPAL/WASAPI、可选 ASIO | 容器与音频解码、输出到 Windows 音频设备、暂停和进度定位 |
 | 元数据与封面 | Lofty 0.22、image 0.25 | 读取本地音频标签和嵌入封面，解码 JPEG、PNG、WebP，生成不同尺寸的缩略图 |
 | 网易云与 HTTP | ncm-api-rs、Tokio、ureq、url | 歌单、搜索、歌手、专辑、账号等接口，以及歌词、图片和音频请求 |
 | 歌词 | LRC、WanaKana 5 | 同步时间戳、译文与读音，日语罗马字转平假名 |
@@ -26,6 +26,10 @@ Windows 主线程处理消息循环、导航、播放状态和绘制。网络、
 | [src/main.rs](../src/main.rs) | 程序入口 |
 | [src/ui.rs](../src/ui.rs) | 消息循环、应用状态、歌单导航、播放队列、后台结果和托盘 |
 | [src/ui/native.rs](../src/ui/native.rs) | Win32 控件、DPI、主题、窗口标题栏、双缓冲绘制和浮动定位按钮 |
+| [src/ui/cover_motion.rs](../src/ui/cover_motion.rs) 和 [cover_transition.rs](../src/ui/cover_transition.rs) | 卡片裁切、容器缩放、原路返回与中途反转；普通页面淡化和卡片转场互斥 |
+| [src/ui/lyrics_transition.rs](../src/ui/lyrics_transition.rs) 和 [settings.rs](../src/ui/settings.rs) | 歌词页上下滑动、显示器计时与独立设置窗口 |
+| [src/music/output.rs](../src/music/output.rs) 和 [equalizer.rs](../src/music/equalizer.rs) | WASAPI 与可选 ASIO 设备路由、十段频率调节与旁路 |
+| [src/netease/intelligence.rs](../src/netease/intelligence.rs) | 心动模式歌单识别、种子选择和推荐曲目解析 |
 | [src/ui/pages.rs](../src/ui/pages.rs) | 歌单、专辑和歌手详情布局，歌曲行、歌词换行、注音布局与点击命中 |
 | [src/ui/search.rs](../src/ui/search.rs) 和 [src/ui/search_native.rs](../src/ui/search_native.rs) | 搜索分类与请求、分组结果、封面和自绘交互 |
 | [src/ui/seekbar.rs](../src/ui/seekbar.rs) | 播放和歌词页共用的进度条，进度、绘制与点击共用同一套坐标 |
@@ -60,7 +64,7 @@ Windows 主线程处理消息循环、导航、播放状态和绘制。网络、
 | lastfm.dat | 由 Windows DPAPI 加密的 Last.fm 授权状态 |
 | audio-cache/ | 本机可清理的音频磁盘缓存，按账号、歌曲和音质区分缓存项 |
 
-曲库与长期缓存通过目标目录中的临时文件写入，再提交为正式文件。发布包包括 Windows x64 程序、README、本文档、项目许可证和运行时第三方许可文件。账号数据、音频缓存和调试资料均保存在发布包之外。
+曲库与长期缓存通过目标目录中的临时文件写入，再提交为正式文件。自 v0.1.5 起，Windows x64 软件包只包含 Kumori Music.exe。可执行文件的 Windows RCDATA 资源 102–105 分别内嵌项目与上游 MIT 许可、Barlow 字体许可、WanaKana 许可、[默认版第三方许可清单](../assets/THIRD-PARTY-NOTICES.txt)。修改依赖时应同步复核清单。源码 ZIP 由对应提交直接打包，含 Cargo.lock、代码、资源和文档，不含可执行文件、账号资料、缓存、调试产物或 ASIO SDK。
 
 ## 构建和验证
 
