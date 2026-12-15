@@ -3,6 +3,9 @@
 use super::*;
 use music::equalizer::{BANDS, Equalizer, RANGE};
 use std::rc::Rc;
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 
 const WIDTH: i32 = 760;
 const HEIGHT: i32 = 484;
@@ -10,6 +13,13 @@ const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
 const BUTTON: i32 = 100;
 const FADER: i32 = 200;
 const SAVE_EQ: usize = 1;
+const PAGE_TIMER: usize = 2;
+const FADE_TIMER: usize = 3;
+const PAGE_TIME: f32 = 0.190;
+const FADE_TIME: f32 = 0.150;
+
+const CARD: [i32; 4] = [184, 12, 560, 460];
+const CORNER: i32 = 12;
 const TABS: [&str; 6] = [
     "播放与输出",
     "均衡器",
@@ -32,6 +42,10 @@ enum Action {
     Apply(Setting),
     Preset(usize),
     Bypass,
+    BrowseDevices,
+    DevicePage(usize),
+    SelectDevice(usize),
+    ReturnToPlayback,
 }
 
 struct Button {
@@ -44,6 +58,8 @@ struct Button {
 #[derive(Default)]
 struct Sheet {
     tab: usize,
+    devices: Option<Rc<Vec<String>>>,
+    device_page: usize,
     labels: Vec<(String, [i32; 4], u32)>,
     buttons: Vec<Button>,
     eq: Equalizer,
@@ -86,6 +102,80 @@ impl Sheet {
         );
     }
 
+    fn build_devices(
+        p: &music::Preferences,
+        devices: Rc<Vec<String>>,
+        requested_page: usize,
+    ) -> Self {
+        let mut sheet = Self::build(p, 0);
+        sheet.buttons.truncate(TABS.len());
+        sheet.labels.clear();
+        // Include the system default as row zero even with no attached endpoint.
+        const ROWS: usize = 6;
+        let last_page = devices.len() / ROWS;
+        let page = requested_page.min(last_page);
+        sheet.button(
+            "‹  返回",
+            [624, 26, 106, 36],
+            false,
+            Action::ReturnToPlayback,
+        );
+        sheet.label("选择输出设备", 75);
+        let names = std::iter::once("系统默认输出").chain(devices.iter().map(String::as_str));
+        for (row, name) in names.skip(page * ROWS).take(ROWS).enumerate() {
+            let index = page * ROWS + row;
+            let selected = if index == 0 {
+                p.output_device.is_none()
+            } else {
+                p.output_device.as_deref() == Some(name)
+            };
+            sheet.button(
+                name,
+                [210, 109 + row as i32 * 42, 520, 35],
+                selected,
+                Action::SelectDevice(index),
+            );
+        }
+        if page != 0 {
+            sheet.button(
+                "‹  上一页",
+                [498, 378, 106, 34],
+                false,
+                Action::DevicePage(page - 1),
+            );
+        }
+        if page < last_page {
+            sheet.button(
+                "下一页  ›",
+                [624, 378, 106, 34],
+                false,
+                Action::DevicePage(page + 1),
+            );
+        }
+        sheet.device_page = page;
+        sheet.devices = Some(devices);
+        sheet.note = if cfg!(all(windows, feature = "asio")) {
+            "ASIO 输出需安装对应驱动。切换失败时保留原设备选择。".into()
+        } else {
+            "当前构建使用 WASAPI。选择「系统默认输出」跟随 Windows。".into()
+        };
+        sheet
+    }
+
+    fn page_changed(&self, old: &Self) -> bool {
+        self.tab != old.tab
+            || self.devices.is_some() != old.devices.is_some()
+            || self.device_page != old.device_page
+    }
+
+    fn title(&self) -> &'static str {
+        if self.devices.is_some() {
+            "输出设备"
+        } else {
+            TABS[self.tab]
+        }
+    }
+
     fn build(p: &music::Preferences, tab: usize) -> Self {
         let mut s = Self {
             tab,
@@ -103,13 +193,14 @@ impl Sheet {
         s.note = match tab {
             0 => {
                 s.label("音频输出设备", 86);
-                s.choices(
-                    118,
-                    [(
-                        p.output_device.as_deref().unwrap_or("系统默认输出"),
-                        Setting::AudioDevice,
-                        false,
-                    )],
+                s.button(
+                    &format!(
+                        "{}  ›",
+                        p.output_device.as_deref().unwrap_or("系统默认输出")
+                    ),
+                    [210, 118, 520, 39],
+                    false,
+                    Action::BrowseDevices,
                 );
                 s.label(
                     if cfg!(all(windows, feature = "asio")) {
@@ -341,6 +432,170 @@ thread_local! {
     static FONTS: Cell<[HFONT; 3]> = const { Cell::new([null_mut(); 3]) };
     static SHEET: RefCell<Rc<Sheet>> = RefCell::new(Rc::default());
     static DIRTY: Cell<bool> = const { Cell::new(false) };
+    static PAGE_START: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PAGE_OFFSET: Cell<i32> = const { Cell::new(0) };
+    static FADE: Cell<Option<Fade>> = const { Cell::new(None) };
+    static OPACITY: Cell<u8> = const { Cell::new(255) };
+}
+
+#[derive(Clone, Copy)]
+struct Fade {
+    start: Instant,
+    from: u8,
+    to: u8,
+}
+
+fn eased(progress: f32) -> f32 {
+    1.0 - (1.0 - progress.clamp(0.0, 1.0)).powi(3)
+}
+
+fn tint(dark: u32, light: u32) -> u32 {
+    if PALETTE.get().0 { light } else { dark }
+}
+
+fn card_color() -> u32 {
+    tint(rgb(41, 41, 43), rgb(242, 243, 246))
+}
+
+fn rose() -> u32 {
+    tint(PINK, rgb(155, 37, 88))
+}
+
+fn page_rect([x, y, width, height]: [i32; 4]) -> RECT {
+    rect([x, y + PAGE_OFFSET.get(), width, height])
+}
+
+fn item_rect(item: &Button) -> RECT {
+    if matches!(item.action, Action::Tab(_)) {
+        rect(item.rect)
+    } else {
+        page_rect(item.rect)
+    }
+}
+
+fn fader_rect(index: usize) -> RECT {
+    page_rect([band_x(index) - 14, 174, 28, 208])
+}
+
+unsafe fn place(ctrl: HWND, r: RECT) {
+    SetWindowPos(
+        ctrl,
+        null_mut(),
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        SWP_NOREDRAW | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+    );
+}
+
+unsafe fn place_page(hwnd: HWND) {
+    let current = sheet();
+    for (i, item) in current.buttons.iter().enumerate().skip(TABS.len()) {
+        place(GetDlgItem(hwnd, BUTTON + i as i32), item_rect(item));
+    }
+    if current.tab == 1 {
+        for i in 0..BANDS.len() {
+            place(GetDlgItem(hwnd, FADER + i as i32), fader_rect(i));
+        }
+    }
+    let dirty = rect([183, 10, 563, HEIGHT - 10]);
+    RedrawWindow(hwnd, &dirty, null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+unsafe fn start_page(hwnd: HWND) {
+    if client_motion_enabled() && SetTimer(hwnd, PAGE_TIMER, 16, None) != 0 {
+        PAGE_START.set(Some(Instant::now()));
+        PAGE_OFFSET.set(9);
+    } else {
+        PAGE_START.set(None);
+        PAGE_OFFSET.set(0);
+        KillTimer(hwnd, PAGE_TIMER);
+    }
+}
+
+unsafe fn tick_page(hwnd: HWND) {
+    let Some(start) = PAGE_START.get() else {
+        return;
+    };
+    let progress = start.elapsed().as_secs_f32() / PAGE_TIME;
+    let offset = (9.0 * (1.0 - eased(progress))).round() as i32;
+    if PAGE_OFFSET.replace(offset) != offset {
+        place_page(hwnd);
+    }
+    if progress >= 1.0 {
+        PAGE_START.set(None);
+        KillTimer(hwnd, PAGE_TIMER);
+    }
+}
+
+unsafe fn opaque(hwnd: HWND) {
+    let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if style & WS_EX_LAYERED as isize != 0 {
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED as isize));
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        RedrawWindow(
+            hwnd,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME,
+        );
+    }
+    OPACITY.set(255);
+}
+
+unsafe fn fade(hwnd: HWND, from: u8, to: u8) -> bool {
+    if !client_motion_enabled() || from == to {
+        return false;
+    }
+    let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if style & WS_EX_LAYERED as isize == 0 {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED as isize);
+    }
+    if SetLayeredWindowAttributes(hwnd, 0, from, LWA_ALPHA) == 0
+        || SetTimer(hwnd, FADE_TIMER, 16, None) == 0
+    {
+        opaque(hwnd);
+        return false;
+    }
+    OPACITY.set(from);
+    FADE.set(Some(Fade {
+        start: Instant::now(),
+        from,
+        to,
+    }));
+    true
+}
+
+unsafe fn tick_fade(hwnd: HWND) {
+    let Some(fade) = FADE.get() else { return };
+    let progress = fade.start.elapsed().as_secs_f32() / FADE_TIME;
+    let alpha = (f32::from(fade.from)
+        + f32::from(i16::from(fade.to) - i16::from(fade.from)) * eased(progress))
+    .round() as u8;
+    OPACITY.set(alpha);
+    if SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA) == 0 || progress >= 1.0 {
+        KillTimer(hwnd, FADE_TIMER);
+        FADE.set(None);
+        if fade.to == 0 {
+            DestroyWindow(hwnd);
+        } else {
+            opaque(hwnd);
+        }
+    }
+}
+
+fn closing() -> bool {
+    FADE.get().is_some_and(|fade| fade.to == 0)
 }
 
 fn sheet() -> Rc<Sheet> {
@@ -400,9 +655,10 @@ unsafe fn layout(hwnd: HWND, previous: Option<&Sheet>) {
         if old.is_none_or(|old| old.name != item.name) {
             caption(ctrl, &item.name);
         }
-        if old.is_none_or(|old| old.rect != item.rect) {
-            let [x, y, w, h] = item.rect.map(px);
-            MoveWindow(ctrl, x, y, w, h, 0);
+        if old.is_none_or(|old| old.rect != item.rect)
+            || previous.is_some_and(|p| current.page_changed(p) && i >= TABS.len())
+        {
+            place(ctrl, item_rect(item));
             ShowWindow(ctrl, SW_SHOWNA);
         }
         if old.is_none_or(|old| {
@@ -439,7 +695,7 @@ unsafe fn layout(hwnd: HWND, previous: Option<&Sheet>) {
             SendMessageW(ctrl, TBM_SETPAGESIZE, 0, 3);
         }
         if previous.is_none_or(|p| p.tab != 1) {
-            MoveWindow(ctrl, px(band_x(i) - 14), px(174), px(28), px(208), 0);
+            place(ctrl, fader_rect(i));
             ShowWindow(ctrl, SW_SHOWNA);
         }
         let pos = isize::from(RANGE - current.eq.gains[i].clamp(-RANGE, RANGE));
@@ -450,7 +706,7 @@ unsafe fn layout(hwnd: HWND, previous: Option<&Sheet>) {
             InvalidateRect(ctrl, null(), 0);
         }
     }
-    InvalidateRect(hwnd, null(), 0);
+    RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 unsafe fn update(hwnd: HWND, contents: Sheet) {
@@ -508,6 +764,11 @@ unsafe fn resize(hwnd: HWND, target: RECT, dpi: i32) {
 pub(crate) unsafe fn open(owner: HWND, prefs: &music::Preferences) -> bool {
     let hwnd = WINDOW.get();
     if !hwnd.is_null() {
+        if closing() && !fade(hwnd, OPACITY.get(), 255) {
+            KillTimer(hwnd, FADE_TIMER);
+            FADE.set(None);
+            opaque(hwnd);
+        }
         SetForegroundWindow(hwnd);
         return true;
     }
@@ -550,7 +811,9 @@ pub(crate) unsafe fn open(owner: HWND, prefs: &music::Preferences) -> bool {
     SHEET.replace(Rc::new(Sheet::build(prefs, 0)));
     resize(hwnd, target, GetDpiForWindow(owner).max(96) as i32);
     theme();
+    fade(hwnd, 36, 255);
     ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
     SetFocus(GetDlgItem(hwnd, BUTTON));
     true
 }
@@ -562,8 +825,13 @@ pub(crate) unsafe fn theme() {
     }
     for (attr, color) in [
         (DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(!PALETTE.get().0)),
-        (DWMWA_CAPTION_COLOR, themed(BG)),
-        (DWMWA_TEXT_COLOR, themed(MUTED)),
+        (
+            DWMWA_CAPTION_COLOR,
+            tint(rgb(16, 16, 18), rgb(247, 248, 251)),
+        ),
+        (DWMWA_TEXT_COLOR, themed(TEXT)),
+        (DWMWA_BORDER_COLOR, themed(BORDER)),
+        (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND as u32),
     ] {
         DwmSetWindowAttribute(
             hwnd,
@@ -593,47 +861,18 @@ pub(super) unsafe fn dialog_owner(main: HWND) -> HWND {
     }
 }
 
-pub(crate) unsafe fn choose_output(
-    devices: &[String],
-    selected: &Option<String>,
-) -> Option<Option<String>> {
-    let hwnd = WINDOW.get();
-    let menu = CreatePopupMenu();
-    for (i, name) in std::iter::once("系统默认输出")
-        .chain(devices.iter().map(String::as_str))
-        .enumerate()
-    {
-        let active = if i == 0 {
-            selected.is_none()
-        } else {
-            selected.as_deref() == Some(name)
-        };
-        let flags = MF_STRING | if active { MF_CHECKED } else { 0 };
-        AppendMenuW(menu, flags, i + 1, wide(&name.replace('&', "&&")).as_ptr());
-    }
-    let mut anchor = RECT::default();
-    GetWindowRect(GetDlgItem(hwnd, BUTTON + TABS.len() as i32), &mut anchor);
-    let command = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | popup_motion(TPM_VERPOSANIMATION),
-        anchor.left,
-        anchor.bottom,
-        0,
-        hwnd,
-        null(),
-    );
-    DestroyMenu(menu);
-    match command {
-        0 => None,
-        1 => Some(None),
-        n => devices.get((n - 2) as usize).cloned().map(Some),
-    }
-}
-
 pub(crate) unsafe fn dispatch(message: &MSG) -> bool {
     let hwnd = WINDOW.get();
     if hwnd.is_null() || (message.hwnd != hwnd && IsChild(hwnd, message.hwnd) == 0) {
         return false;
+    }
+    if closing()
+        && matches!(
+            message.message,
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
+        )
+    {
+        return true;
     }
     if message.message == WM_KEYDOWN {
         if message.wParam == VK_ESCAPE as usize {
@@ -663,21 +902,20 @@ unsafe fn paint(hwnd: HWND) {
     let [body, title, small] = FONTS.get();
     buffer_paint(dc, ps.rcPaint, |dc| {
         fill(dc, &ps.rcPaint, BG);
-        fill(dc, &rect([0, 0, 178, HEIGHT]), SIDEBAR);
-        fill(dc, &rect([177, 0, 1, HEIGHT]), BORDER);
-        text(dc, "设置", rect([30, 21, 136, 44]), title, TEXT, 0);
+        rounded(dc, page_rect(CARD), px(CORNER * 2), card_color());
+        text(dc, "设置", rect([32, 21, 134, 44]), title, TEXT, 0);
         text(
             dc,
             "Kumori Music",
-            rect([30, 438, 144, 30]),
+            rect([32, 438, 137, 30]),
             small,
             MUTED,
             0,
         );
         text(
             dc,
-            TABS[current.tab],
-            rect([210, 21, 366, 44]),
+            current.title(),
+            page_rect([210, 21, 376, 44]),
             title,
             TEXT,
             0,
@@ -687,17 +925,17 @@ unsafe fn paint(hwnd: HWND) {
             text(
                 dc,
                 name,
-                rect(*r),
+                page_rect(*r),
                 if current.tab == 1 { small } else { body },
                 *color,
                 if center { DT_CENTER } else { 0 },
             );
         }
-        fill(dc, &rect([210, 433, 520, 1]), BORDER);
+        fill(dc, &page_rect([210, 433, 520, 1]), BORDER);
         text(
             dc,
             &current.note,
-            rect([210, 438, 520, 30]),
+            page_rect([210, 438, 520, 30]),
             small,
             MUTED,
             0,
@@ -712,41 +950,46 @@ unsafe fn paint_button(draw: &DRAWITEMSTRUCT) {
         return;
     };
     let nav = matches!(item.action, Action::Tab(_));
-    let base = if nav { SIDEBAR } else { BG };
+    let base = if nav { BG } else { card_color() };
     let pressed = draw.itemState & ODS_SELECTED != 0;
     let focused = draw.itemState & ODS_FOCUS != 0 && draw.itemState & ODS_NOFOCUSRECT == 0;
-    let bg = if item.active {
-        SELECTED
-    } else if pressed {
-        HOVER
+    let bg = if pressed {
+        tint(rgb(68, 63, 69), rgb(225, 214, 222))
+    } else if item.active {
+        tint(rgb(54, 45, 52), rgb(248, 225, 236))
     } else if nav {
-        SIDEBAR
+        BG
     } else {
         CONTROL
     };
     let r = draw.rcItem;
     buffer_paint(draw.hDC, r, |dc| {
         fill(dc, &r, base);
-        rounded(dc, r, px(14), bg);
-        if item.active {
-            rounded(dc, rect([5, (item.rect[3] - 16) / 2, 3, 16]), px(3), ACCENT);
-        }
         if focused {
-            let mut focus = r;
-            InflateRect(&mut focus, -px(3), -px(3));
-            DrawFocusRect(dc, &focus);
+            rounded(dc, r, px(CORNER * 2), rose());
+            let mut inner = r;
+            InflateRect(&mut inner, -px(2), -px(2));
+            rounded(dc, inner, px((CORNER - 2) * 2), bg);
+        } else {
+            rounded(dc, r, px(CORNER * 2), bg);
         }
         let mut area = r;
         InflateRect(&mut area, -px(10), 0);
         if nav {
-            area.left += px(8);
+            area.left += px(6);
         }
         text(
             dc,
             &item.name,
             area,
             FONTS.get()[0],
-            if nav && !item.active { MUTED } else { TEXT },
+            if item.active {
+                rose()
+            } else if nav {
+                MUTED
+            } else {
+                TEXT
+            },
             if nav { DT_LEFT } else { DT_CENTER },
         );
     });
@@ -764,9 +1007,9 @@ unsafe fn paint_fader(draw: &NMCUSTOMDRAW) -> LRESULT {
     let cx = r.right / 2;
     let y = (thumb.top + thumb.bottom) / 2;
     let half = r.bottom / 2;
-    let color = if sheet().eq.enabled { ACCENT } else { MUTED };
+    let color = if sheet().eq.enabled { rose() } else { MUTED };
     buffer_paint(draw.hdc, r, |dc| {
-        fill(dc, &r, BG);
+        fill(dc, &r, card_color());
         let rail = RECT {
             left: cx - px(2),
             right: cx + px(2),
@@ -794,10 +1037,16 @@ unsafe fn paint_fader(draw: &NMCUSTOMDRAW) -> LRESULT {
             color,
         );
         if GetFocus() == ctrl {
-            circle(dc, cx - px(11), y - px(11), px(22), SELECTED);
+            circle(
+                dc,
+                cx - px(11),
+                y - px(11),
+                px(22),
+                tint(rgb(80, 52, 65), rgb(247, 214, 231)),
+            );
         }
         circle(dc, cx - px(8), y - px(8), px(16), color);
-        circle(dc, cx - px(3), y - px(3), px(6), BG);
+        circle(dc, cx - px(3), y - px(3), px(6), card_color());
     });
     CDRF_SKIPDEFAULT as LRESULT
 }
@@ -819,11 +1068,42 @@ unsafe fn change_eq(app: &mut App, eq: Equalizer, dragging: bool) {
 }
 
 unsafe fn clicked(app: &mut App, action: Action) {
-    let mut tab = sheet().tab;
+    let current = sheet();
+    let mut tab = current.tab;
+    let hwnd = WINDOW.get();
+    let mut devices = current.devices.as_ref().map(Rc::clone);
+    let mut device_page = current.device_page;
     let mut eq = app.library.preferences.equalizer;
     let before = app.status.clone();
     match action {
-        Action::Tab(i) => tab = i,
+        Action::Tab(i) => {
+            tab = i;
+            devices = None;
+            device_page = 0;
+        }
+        Action::BrowseDevices => {
+            device_page = 0;
+            devices = Some(Rc::new(music::output_devices()));
+        }
+        Action::DevicePage(page) => device_page = page,
+        Action::ReturnToPlayback => {
+            devices = None;
+            device_page = 0;
+        }
+        Action::SelectDevice(index) => {
+            let choice = if index == 0 {
+                None
+            } else {
+                let Some(name) = devices.as_ref().and_then(|list| list.get(index - 1)) else {
+                    return;
+                };
+                Some(name.clone())
+            };
+            if app.settings_output(choice) {
+                devices = None;
+                device_page = 0;
+            }
+        }
         Action::Apply(setting) => {
             app.setting(setting);
             app.drain();
@@ -841,12 +1121,19 @@ unsafe fn clicked(app: &mut App, action: Action) {
             change_eq(app, eq, false);
         }
     }
-    let mut contents = Sheet::build(&app.library.preferences, tab);
+    let mut contents = if let Some(devices) = devices {
+        Sheet::build_devices(&app.library.preferences, devices, device_page)
+    } else {
+        Sheet::build(&app.library.preferences, tab)
+    };
     if app.status != before && !app.status.is_empty() {
         contents.note = app.status.clone();
     }
-    if !WINDOW.get().is_null() {
-        update(WINDOW.get(), contents);
+    if !hwnd.is_null() && hwnd == WINDOW.get() {
+        if contents.page_changed(&current) {
+            start_page(hwnd);
+        }
+        update(hwnd, contents);
     }
 }
 
@@ -864,6 +1151,24 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_DPICHANGED if lp != 0 && hwnd == WINDOW.get() => {
             resize(hwnd, *(lp as *const RECT), wp as u16 as i32);
         }
+        WM_TIMER if wp == PAGE_TIMER => tick_page(hwnd),
+        WM_TIMER if wp == FADE_TIMER => tick_fade(hwnd),
+        WM_NCHITTEST if closing() => return HTTRANSPARENT as LRESULT,
+        WM_SETTINGCHANGE if !client_motion_enabled() => {
+            PAGE_START.set(None);
+            KillTimer(hwnd, PAGE_TIMER);
+            if PAGE_OFFSET.replace(0) != 0 {
+                place_page(hwnd);
+            }
+            if let Some(fade) = FADE.take() {
+                KillTimer(hwnd, FADE_TIMER);
+                if fade.to == 0 {
+                    DestroyWindow(hwnd);
+                } else {
+                    opaque(hwnd);
+                }
+            }
+        }
         WM_CLOSE | WM_TIMER if msg == WM_CLOSE || wp == SAVE_EQ => {
             if DIRTY.get() {
                 APP.with(|cell| {
@@ -878,18 +1183,22 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if !DIRTY.get() {
                 KillTimer(hwnd, SAVE_EQ);
             }
-            if msg == WM_CLOSE {
+            if msg == WM_CLOSE && !closing() && !fade(hwnd, OPACITY.get(), 0) {
                 DestroyWindow(hwnd);
             }
         }
         WM_NCDESTROY => {
             WINDOW.set(null_mut());
             DIRTY.set(false);
+            PAGE_START.set(None);
+            PAGE_OFFSET.set(0);
+            FADE.set(None);
+            OPACITY.set(255);
             replace_fonts([null_mut(); 3]);
             SHEET.replace(Rc::default());
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
-        WM_COMMAND if lp != 0 && (wp >> 16) == BN_CLICKED as usize => {
+        WM_COMMAND if !closing() && lp != 0 && (wp >> 16) == BN_CLICKED as usize => {
             let id = wp as u16 as i32;
             let Some(action) = sheet()
                 .buttons
@@ -906,7 +1215,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
             });
         }
-        WM_VSCROLL if lp != 0 => {
+        WM_VSCROLL if !closing() && lp != 0 => {
             let index = (GetDlgCtrlID(lp as HWND) - FADER) as usize;
             if index >= BANDS.len() {
                 return 0;
@@ -935,19 +1244,63 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 mod tests {
     use super::*;
 
+    fn controls_fit(sheet: &Sheet) {
+        assert!(sheet.buttons.len() < (FADER - BUTTON) as usize);
+        for (i, item) in sheet.buttons.iter().enumerate() {
+            let [x, y, w, h] = item.rect;
+            let offset = if matches!(item.action, Action::Tab(_)) {
+                0
+            } else {
+                9
+            };
+            assert!(x >= 0 && y >= 0 && x + w <= WIDTH && y + h + offset <= HEIGHT);
+            for other in &sheet.buttons[..i] {
+                let [a, b, c, d] = other.rect;
+                assert!(x + w <= a || a + c <= x || y + h <= b || b + d <= y);
+            }
+        }
+    }
+
     #[test]
     fn controls_fit_at_every_page_without_overlap() {
+        let prefs = music::Preferences::default();
         for tab in 0..TABS.len() {
-            let sheet = Sheet::build(&music::Preferences::default(), tab);
-            assert!(sheet.buttons.len() < (FADER - BUTTON) as usize);
-            for (i, item) in sheet.buttons.iter().enumerate() {
-                let [x, y, w, h] = item.rect;
-                assert!(x >= 0 && y >= 0 && x + w <= WIDTH && y + h <= HEIGHT);
-                for other in &sheet.buttons[..i] {
-                    let [a, b, c, d] = other.rect;
-                    assert!(x + w <= a || a + c <= x || y + h <= b || b + d <= y);
+            controls_fit(&Sheet::build(&prefs, tab));
+        }
+        for count in [0, 5, 6, 13, 100] {
+            let labels = Rc::new((0..count).map(|i| format!("Device {i}")).collect());
+            for page in 0..=count / 6 {
+                controls_fit(&Sheet::build_devices(&prefs, Rc::clone(&labels), page));
+            }
+        }
+    }
+
+    #[test]
+    fn device_pages_are_exhaustive_and_preserve_the_check() {
+        let prefs = music::Preferences {
+            output_device: Some("Device 6".into()),
+            ..music::Preferences::default()
+        };
+        let labels = Rc::new((0..13).map(|i| format!("Device {i}")).collect());
+        let mut rows = Vec::new();
+        for page in 0..3 {
+            let sheet = Sheet::build_devices(&prefs, Rc::clone(&labels), page);
+            for item in &sheet.buttons {
+                if let Action::SelectDevice(index) = item.action {
+                    assert_eq!(item.active, index == 7);
+                    rows.push(index);
                 }
             }
+        }
+        assert!(rows.into_iter().eq(0..14));
+    }
+
+    #[test]
+    fn motion_is_monotonic_and_stops_at_the_actual_destination() {
+        assert_eq!(eased(-0.5), 0.0);
+        assert_eq!(eased(1.25), 1.0);
+        for i in 0..100 {
+            assert!(eased(i as f32 / 100.0) <= eased((i + 1) as f32 / 100.0));
         }
     }
 }

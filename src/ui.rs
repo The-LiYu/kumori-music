@@ -191,7 +191,6 @@ enum Setting {
     LastFmAuthorize,
     LastFmFinish,
     LastFmDisconnect,
-    AudioDevice,
 }
 
 const HOTKEY_BASE: i32 = 300;
@@ -634,6 +633,7 @@ impl App {
         if self.screen == screen {
             return;
         }
+        self.ui.begin_page_transition();
         if self.screen == View::Account {
             self.clear_auth();
             self.ui.clear_credentials();
@@ -914,6 +914,9 @@ impl App {
     }
 
     unsafe fn open_collection(&mut self, origin: Origin, title: String) {
+        if self.screen == View::Online {
+            self.ui.begin_page_transition();
+        }
         self.reset_collection_request();
         self.feed = None;
         self.playlist = match origin {
@@ -1154,6 +1157,11 @@ impl App {
                     self.view(View::Account);
                     self.set_status("登录后即可使用此功能。");
                     return;
+                }
+                if self.screen == View::Online
+                    && (self.feed != Some(feed) || self.collection.is_some())
+                {
+                    self.ui.begin_page_transition();
                 }
                 let session = self.session.clone();
                 self.back = None;
@@ -1657,6 +1665,9 @@ impl App {
     }
 
     unsafe fn auth_method(&mut self, method: LoginMethod) {
+        if self.auth_method != method {
+            self.ui.begin_page_transition();
+        }
         self.clear_auth();
         self.auth_method = method;
         self.ui.clear_credentials();
@@ -2490,11 +2501,7 @@ impl App {
             EXPLORE => self.view(View::Explore),
             NAV_BACK => self.step_navigation(false),
             NAV_FORWARD => self.step_navigation(true),
-            PROFILE => {
-                let command = self.ui.profile_menu(self.session.is_some());
-                self.command(command);
-                self.drain();
-            }
+            PROFILE => self.ui.profile_menu(self.session.is_some()),
             LOCAL => self.view(View::Library),
             LIB_LOCAL => self.view(View::Local),
             LIB_PLAYLISTS => {
@@ -2530,13 +2537,17 @@ impl App {
                 self.online_command(OnlineCommand::Feed(feed));
             }
             DISCOVER_RECOMMENDED | DISCOVER_CHARTS | DISCOVER_ARTISTS | DISCOVER_ALBUMS => {
-                self.gallery_retry.clear();
-                self.explore_feed = match id {
+                let category = match id {
                     DISCOVER_CHARTS => HomeFeed::Charts,
                     DISCOVER_ARTISTS => HomeFeed::Artists,
                     DISCOVER_ALBUMS => HomeFeed::Albums,
                     _ => HomeFeed::Recommended,
                 };
+                if self.explore_feed != category {
+                    self.ui.begin_page_transition();
+                    self.gallery_retry.clear();
+                    self.explore_feed = category;
+                }
                 self.render_sections();
             }
             CLOUD_UPLOAD => {
@@ -2588,6 +2599,7 @@ impl App {
             }
             BACK => {
                 if let Some((title, tracks, feed)) = self.back.take() {
+                    self.ui.begin_page_transition();
                     self.search_generation += 1;
                     self.clear_collection();
                     self.playlist = None;
@@ -2720,23 +2732,6 @@ impl App {
                 }
                 return;
             }
-            Setting::AudioDevice => {
-                let choices = music::output_devices();
-                if let Some(device) = settings::choose_output(&choices, &preferences.output_device)
-                {
-                    if let Some(player) = &mut self.player
-                        && let Err(error) = player.set_device(device.clone())
-                    {
-                        self.set_status(error);
-                        self.refresh_player();
-                        return;
-                    }
-                    preferences.output_device = device;
-                    self.refresh_player();
-                    self.save();
-                }
-                return;
-            }
             Setting::LastFmAuthorize => {
                 let Some(key) = self.ui.prompt("Last.fm API Key", "") else {
                     return;
@@ -2819,6 +2814,20 @@ impl App {
         self.update_lyrics(true);
         self.register_shortcuts();
         self.save();
+    }
+
+    unsafe fn settings_output(&mut self, device: Option<String>) -> bool {
+        if let Some(player) = &mut self.player
+            && let Err(error) = player.set_device(device.clone())
+        {
+            self.set_status(error);
+            self.refresh_player();
+            return false;
+        }
+        self.library.preferences.output_device = device;
+        self.refresh_player();
+        self.save();
+        true
     }
 
     unsafe fn register_shortcuts(&mut self) {
@@ -3034,6 +3043,21 @@ thread_local! {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match message {
+        WM_TIMER if wp == page_transition::TIMER => {
+            page_transition::tick(hwnd);
+            return 0;
+        }
+        WM_WINDOWPOSCHANGING if lp != 0 => {
+            let flags = (*(lp as *const WINDOWPOS)).flags;
+            if flags & (SWP_NOMOVE | SWP_NOSIZE) != (SWP_NOMOVE | SWP_NOSIZE) {
+                page_transition::cancel(hwnd);
+            }
+        }
+        WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => page_transition::cancel(hwnd),
+        WM_SHOWWINDOW if wp == 0 => page_transition::cancel(hwnd),
+        WM_SIZE | WM_DPICHANGED | WM_ENTERSIZEMOVE | WM_CLOSE | WM_NCDESTROY | WM_SETTINGCHANGE => {
+            page_transition::cancel(hwnd);
+        }
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
             paint(hwnd);
@@ -3073,7 +3097,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 native::animate_click(lp as HWND);
                 app.command(wp as u16 as i32)
             }
-            WM_COMMAND if wp == TRAY_QUIT as usize && lp == 0 => app.command(TRAY_QUIT),
+            WM_COMMAND
+                if lp == 0 && matches!(wp as i32, ACCOUNT | SETTINGS | AUTH_LOGOUT | TRAY_QUIT) =>
+            {
+                app.command(wp as i32)
+            }
             WM_COMMAND => return None,
             WM_NOTIFY if lp != 0 => {
                 let info = &*(lp as *const NMHDR);
@@ -3103,7 +3131,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     app.save();
                 }
             }
-            WM_SIZE if wp as u32 == SIZE_MINIMIZED => app.suspend_window(),
+            WM_MOVE | WM_ENTERSIZEMOVE => native::account_menu::dismiss(),
+            WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
+                native::account_menu::dismiss();
+                app.suspend_window();
+            }
             WM_SIZE if app.suspended => {
                 if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
                     app.resume_window();
@@ -3391,6 +3423,10 @@ pub fn run() {
         native::keyboard_focus(hwnd, false);
         let mut message: MSG = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            page_transition::cancel_on_input(hwnd, message.message);
+            if native::account_menu::dispatch(&message) {
+                continue;
+            }
             if settings::dispatch(&message) {
                 continue;
             }

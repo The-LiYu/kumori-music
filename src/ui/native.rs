@@ -1,5 +1,13 @@
+#[path = "account_card.rs"]
+mod account_card;
+#[path = "account_menu.rs"]
+pub(super) mod account_menu;
+#[path = "page_transition.rs"]
+pub(super) mod page_transition;
 #[path = "pages.rs"]
 mod pages;
+#[path = "rounded_art.rs"]
+mod rounded_art;
 #[path = "search_native.rs"]
 mod search_native;
 #[path = "seekbar.rs"]
@@ -789,31 +797,47 @@ impl Native {
             place(self.volume, end - 133, page.metadata_y() + 3, 58, 22);
         }
         self.layout_detail();
-        let form_width = (right - margin).min(400);
+        if account {
+            let card = account_card::Card::login(geometry, method, connected);
+            let inner = card.w - 56;
+            let step = (inner - 8) / 3;
+            for (i, id) in [QR, PHONE, EMAIL].into_iter().enumerate() {
+                button(id, card.x + 32 + i as i32 * step, card.y + 99, step, 35);
+            }
+            for (index, entry) in [self.user, self.password, self.code]
+                .into_iter()
+                .enumerate()
+            {
+                let (x, y, w) = card.field(index as i32);
+                let w = if index == 2 { w - 116 } else { w };
+                let top = (p(y) + p(y + 35) - query_height) / 2;
+                SetWindowPos(
+                    entry,
+                    null_mut(),
+                    p(x + 12),
+                    top,
+                    p(w - 24),
+                    query_height + 1,
+                    position_flags,
+                );
+            }
+            let (x, y, w) = card.field(2);
+            button(SEND_CODE, x + w - 105, y, 105, 35);
+            let (x, y, w) = card.submit(method);
+            button(AUTH_SUBMIT, x, y, w, 40);
+            button(AUTH_LOGOUT, card.x + 28, card.y + 159, 128, 35);
+        }
         let form = account && !connected;
         let text_fields = form && method != LoginMethod::Qr;
-        for (i, id) in [QR, PHONE, EMAIL].into_iter().enumerate() {
-            button(id, margin + i as i32 * 79, 148, 72, 33);
+        for id in [QR, PHONE, EMAIL, AUTH_SUBMIT] {
             show_button(id, form);
         }
-        place(self.user, margin, 211, form_width, 25);
-        place(self.password, margin, 264, form_width, 25);
-        place(self.code, margin, 317, form_width - 90, 25);
-        button(SEND_CODE, margin + form_width - 82, 310, 82, 34);
         for hwnd in [self.user, self.password] {
             show(hwnd, text_fields);
         }
         for hwnd in [self.code, self.button(SEND_CODE)] {
             show(hwnd, text_fields && method == LoginMethod::Phone);
         }
-        let submit_y = match method {
-            LoginMethod::Qr => 186,
-            LoginMethod::Email => 301,
-            LoginMethod::Phone => 352,
-        };
-        button(AUTH_SUBMIT, margin, submit_y, 118, 34);
-        show_button(AUTH_SUBMIT, form);
-        button(AUTH_LOGOUT, margin, 195, 100, 35);
         show_button(AUTH_LOGOUT, account && connected);
         self.repaint_layout(false);
     }
@@ -1059,37 +1083,8 @@ impl Native {
         InvalidateRect(self.button(SHUFFLE), null(), 0);
     }
 
-    pub unsafe fn profile_menu(&self, connected: bool) -> i32 {
-        let menu = CreatePopupMenu();
-        for (id, name) in [
-            (SETTINGS, "设置"),
-            (
-                ACCOUNT,
-                if connected {
-                    "网易云账号"
-                } else {
-                    "登录"
-                },
-            ),
-            (AUTH_LOGOUT, "退出登录"),
-        ] {
-            if id != AUTH_LOGOUT || connected {
-                AppendMenuW(menu, MF_STRING, id as usize, wide(name).as_ptr());
-            }
-        }
-        let mut rect: RECT = zeroed();
-        GetWindowRect(self.button(PROFILE), &mut rect);
-        let selected = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | popup_motion(TPM_VERPOSANIMATION),
-            rect.right,
-            rect.bottom + 6,
-            0,
-            self.window,
-            null(),
-        );
-        DestroyMenu(menu);
-        selected
+    pub unsafe fn profile_menu(&self, connected: bool) {
+        account_menu::open(self.window, self.button(PROFILE), connected);
     }
 
     pub unsafe fn credentials(&self) -> (String, String, String) {
@@ -1134,18 +1129,13 @@ impl Native {
     }
 
     pub unsafe fn avatar(&self, avatar: Option<Cover>) {
-        let repaint = VISUAL.with_borrow_mut(|state| {
+        let login_visible = VISUAL.with_borrow_mut(|state| {
             state.avatar = avatar;
-            (state.view == View::Account && !state.layout.lyrics).then(|| RECT {
-                left: state.layout.main * state.dpi / 96,
-                top: 143 * state.dpi / 96,
-                right: state.layout.right * state.dpi / 96,
-                bottom: 190 * state.dpi / 96,
-            })
+            state.view == View::Account && !state.layout.lyrics
         });
         InvalidateRect(self.button(PROFILE), null(), 0);
-        if let Some(rect) = repaint {
-            InvalidateRect(self.window, &rect, 0);
+        if login_visible {
+            InvalidateRect(self.window, null(), 0);
         }
     }
 
@@ -1163,6 +1153,7 @@ impl Native {
             });
         });
         InvalidateRect(self.window, null(), 0);
+        InvalidateRect(self.button(AUTH_SUBMIT), null(), 0);
     }
 
     pub unsafe fn back_available(&self, available: bool) {
@@ -1458,7 +1449,18 @@ impl Native {
         }
     }
 
+    pub unsafe fn begin_page_transition(&self) {
+        if !self.show_lyrics {
+            page_transition::begin(self.window, false);
+        }
+    }
+
     pub unsafe fn toggle_lyrics(&mut self) {
+        // A fullscreen exit also changes window geometry; skip blending across
+        // differently sized windows. Normal lyric open/close animates the layout.
+        if self.fullscreen.is_none() {
+            page_transition::begin(self.window, true);
+        }
         self.show_lyrics = !self.show_lyrics;
         if !self.show_lyrics {
             if self.lyrics_fullscreen() {
@@ -2524,7 +2526,7 @@ pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
 
 unsafe fn draw_button_contents(draw: &DRAWITEMSTRUCT, id: i32, hdc: HDC) {
     VISUAL.with_borrow(|state| {
-        if draw_main_button(hdc, draw, state, id) {
+        if account_card::draw_button(draw, state) || draw_main_button(hdc, draw, state, id) {
             return;
         }
         let mut rect = draw.rcItem;
@@ -3113,7 +3115,140 @@ fn find_tile(state: &Visual, lp: LPARAM) -> Option<(&covers::Tile, bool)> {
     None
 }
 
+struct ArtSurface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *mut u8,
+    width: i32,
+    height: i32,
+}
+
+impl ArtSurface {
+    unsafe fn new(hdc: HDC, width: i32, height: i32) -> Option<Self> {
+        let dc = CreateCompatibleDC(hdc);
+        if dc.is_null() {
+            return None;
+        }
+        let mut bits = null_mut();
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..zeroed()
+            },
+            ..zeroed()
+        };
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() || bits.is_null() {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
+            }
+            DeleteDC(dc);
+            return None;
+        }
+        let previous = SelectObject(dc, bitmap);
+        if previous.is_null() {
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            return None;
+        }
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, null_mut());
+        Some(Self {
+            dc,
+            bitmap,
+            previous,
+            bits: bits.cast(),
+            width,
+            height,
+        })
+    }
+}
+
+impl Drop for ArtSurface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+thread_local! {
+    static ART_SURFACE: RefCell<Option<ArtSurface>> = const { RefCell::new(None) };
+}
+
+unsafe fn antialiased_cover(
+    hdc: HDC,
+    cover: &Cover,
+    rect: RECT,
+    shape: &rounded_art::Shape,
+) -> bool {
+    ART_SURFACE.with_borrow_mut(|cache| {
+        let (w, h) = (shape.width, shape.height);
+        let (old_w, old_h) = cache
+            .as_ref()
+            .map(|c| (c.width, c.height))
+            .unwrap_or_default();
+        if w > old_w || h > old_h {
+            *cache = ArtSurface::new(hdc, w.max(old_w), h.max(old_h));
+        }
+        let Some(surface) = cache.as_mut() else {
+            return false;
+        };
+        if stretch_cover(surface.dc, cover, 0, 0, w, h) <= 0 || GdiFlush() == 0 {
+            return false;
+        }
+        // GDI writes BGRX. Supply premultiplied alpha derived from the geometric mask.
+        let stride = surface.width as usize * 4;
+        let surface_bytes =
+            std::slice::from_raw_parts_mut(surface.bits, stride * surface.height as usize);
+        shape.mask_bgra(surface_bytes, stride);
+        AlphaBlend(
+            hdc,
+            rect.left,
+            rect.top,
+            w,
+            h,
+            surface.dc,
+            0,
+            0,
+            w,
+            h,
+            BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            },
+        ) != 0
+    })
+}
+
 unsafe fn cover_image(hdc: HDC, cover: &Cover, rect: RECT, radius: i32) {
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    if radius <= 0 {
+        SetStretchBltMode(hdc, HALFTONE);
+        stretch_cover(hdc, cover, rect.left, rect.top, w, h);
+        return;
+    }
+    // Bound the reusable scratch DIB; the existing clipped path is a fallback.
+    if w <= 1536
+        && h <= 1536
+        && antialiased_cover(hdc, cover, rect, &rounded_art::Shape::new(w, h, radius))
+    {
+        return;
+    }
+
     let saved = SaveDC(hdc);
     let region = if radius >= (rect.right - rect.left).max(rect.bottom - rect.top) {
         CreateEllipticRgn(rect.left, rect.top, rect.right, rect.bottom)
@@ -3136,6 +3271,11 @@ unsafe fn cover_image(hdc: HDC, cover: &Cover, rect: RECT, radius: i32) {
     }
     DeleteObject(region);
     SetStretchBltMode(hdc, HALFTONE);
+    stretch_cover(hdc, cover, rect.left, rect.top, w, h);
+    RestoreDC(hdc, saved);
+}
+
+unsafe fn stretch_cover(hdc: HDC, cover: &Cover, x: i32, y: i32, w: i32, h: i32) -> i32 {
     let bitmap = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -3150,10 +3290,10 @@ unsafe fn cover_image(hdc: HDC, cover: &Cover, rect: RECT, radius: i32) {
     };
     StretchDIBits(
         hdc,
-        rect.left,
-        rect.top,
-        rect.right - rect.left,
-        rect.bottom - rect.top,
+        x,
+        y,
+        w,
+        h,
         0,
         0,
         cover.width,
@@ -3162,8 +3302,7 @@ unsafe fn cover_image(hdc: HDC, cover: &Cover, rect: RECT, radius: i32) {
         &bitmap,
         DIB_RGB_COLORS,
         SRCCOPY,
-    );
-    RestoreDC(hdc, saved);
+    )
 }
 
 unsafe fn triangle(hdc: HDC, x: i32, y: i32, size: i32, color: u32) {
@@ -3186,7 +3325,12 @@ unsafe fn triangle(hdc: HDC, x: i32, y: i32, size: i32, color: u32) {
 pub unsafe fn paint(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
-    buffer_paint(hdc, ps.rcPaint, |hdc| {
+    paint_to(hdc, ps.rcPaint, true);
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn paint_to(hdc: HDC, dirty: RECT, buffered: bool) {
+    let draw = |hdc| {
         VISUAL.with_borrow(|state| {
             let g = state.layout;
             let p = |px| px * state.dpi / 96;
@@ -3201,10 +3345,10 @@ pub unsafe fn paint(hwnd: HWND) {
             };
             let content_w = g.right - g.main;
             if g.lyrics {
-                pages::paint_lyrics(hdc, state, ps.rcPaint);
+                pages::paint_lyrics(hdc, state, dirty);
                 return;
             }
-            fill(hdc, &ps.rcPaint, BG);
+            fill(hdc, &dirty, BG);
             if state.view != View::Search {
                 rounded(hdc, rect(g.right - 240, 13, 201, 32), p(12), CONTROL);
             }
@@ -3329,129 +3473,20 @@ pub unsafe fn paint(hwnd: HWND) {
                 }
                 RestoreDC(hdc, clipped);
             } else {
-                write(
-                    &state.title,
-                    g.main,
-                    78,
-                    content_w - if state.view == View::Online { 144 } else { 0 },
-                    48,
-                    state.large,
-                    TEXT,
-                    0,
-                );
+                if state.view != View::Account {
+                    write(
+                        &state.title,
+                        g.main,
+                        78,
+                        content_w - if state.view == View::Online { 144 } else { 0 },
+                        48,
+                        state.large,
+                        TEXT,
+                        0,
+                    );
+                }
                 if state.view == View::Account {
-                    let form_width = content_w.min(400);
-                    if let Some(account) = &state.account {
-                        let offset = if let Some(cover) = &state.avatar {
-                            cover_image(hdc, cover, rect(g.main, 145, 42, 42), p(42));
-                            54
-                        } else {
-                            0
-                        };
-                        write(
-                            &format!("已登录 · {account}"),
-                            g.main + offset,
-                            150,
-                            content_w - offset,
-                            32,
-                            state.font,
-                            TEXT,
-                            0,
-                        );
-                    } else if state.auth_method == LoginMethod::Qr {
-                        if let Some((size, pixels)) = &state.qr {
-                            let size = *size;
-                            let square = (p((g.footer - 251).clamp(105, 176)) / (size + 8)).max(2);
-                            let x = p(g.main);
-                            let y = p(232);
-                            let extent = square * (size + 8);
-                            fill(
-                                hdc,
-                                &RECT {
-                                    left: x,
-                                    top: y,
-                                    right: x + extent,
-                                    bottom: y + extent,
-                                },
-                                rgb(254, 255, 255),
-                            );
-                            for (index, dark) in pixels.iter().enumerate() {
-                                if *dark {
-                                    let left = x + (4 + index as i32 % size) * square;
-                                    let top = y + (4 + index as i32 / size) * square;
-                                    fill(
-                                        hdc,
-                                        &RECT {
-                                            left,
-                                            top,
-                                            right: left + square,
-                                            bottom: top + square,
-                                        },
-                                        rgb(0, 0, 0),
-                                    );
-                                }
-                            }
-                        }
-                    } else {
-                        write(
-                            if state.auth_method == LoginMethod::Phone {
-                                "中国大陆手机号"
-                            } else {
-                                "网易云账号邮箱"
-                            },
-                            g.main,
-                            186,
-                            form_width,
-                            18,
-                            state.small,
-                            MUTED,
-                            0,
-                        );
-                        write(
-                            if state.auth_method == LoginMethod::Phone {
-                                "密码（使用验证码时可留空）"
-                            } else {
-                                "密码"
-                            },
-                            g.main,
-                            239,
-                            form_width,
-                            18,
-                            state.small,
-                            MUTED,
-                            0,
-                        );
-                        rounded(
-                            hdc,
-                            rect(g.main - 1, 205, form_width + 2, 36),
-                            p(10),
-                            CONTROL,
-                        );
-                        rounded(
-                            hdc,
-                            rect(g.main - 1, 258, form_width + 2, 36),
-                            p(10),
-                            CONTROL,
-                        );
-                        if state.auth_method == LoginMethod::Phone {
-                            write(
-                                "短信验证码",
-                                g.main,
-                                292,
-                                form_width,
-                                18,
-                                state.small,
-                                MUTED,
-                                0,
-                            );
-                            rounded(
-                                hdc,
-                                rect(g.main - 1, 311, form_width - 88, 36),
-                                p(10),
-                                CONTROL,
-                            );
-                        }
-                    }
+                    account_card::paint(hdc, state);
                 } else {
                     let local = state.view == View::Local;
                     let headings_y = if local { 203 } else { 174 };
@@ -3550,6 +3585,10 @@ pub unsafe fn paint(hwnd: HWND) {
                 TEXT,
             );
         })
-    });
-    EndPaint(hwnd, &ps);
+    };
+    if buffered {
+        buffer_paint(hdc, dirty, draw);
+    } else {
+        draw(hdc);
+    }
 }

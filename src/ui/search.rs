@@ -120,6 +120,9 @@ impl App {
     pub(super) unsafe fn choose_search_tab(&mut self, tab: Option<SearchType>) {
         let query = self.ui.query();
         let term = query.trim();
+        if tab != self.search.tab || term != self.search.term {
+            self.ui.begin_page_transition();
+        }
         if term != self.search.term {
             self.reset_search(term.to_owned());
         }
