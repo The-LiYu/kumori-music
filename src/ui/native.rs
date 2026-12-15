@@ -6,8 +6,12 @@ pub(super) mod account_menu;
 mod artist_cards;
 #[path = "cover_motion.rs"]
 pub(super) mod cover_motion;
+#[path = "cover_pixels.rs"]
+mod cover_pixels;
 #[path = "cover_transition.rs"]
 pub(super) mod cover_transition;
+#[path = "lyric_follow.rs"]
+pub(super) mod lyric_follow;
 #[path = "lyrics_transition.rs"]
 pub(super) mod lyrics_transition;
 #[path = "page_transition.rs"]
@@ -126,6 +130,7 @@ struct Visual {
     lyric_active: Option<usize>,
     lyric_hover: Option<usize>,
     lyric_scroll: Option<usize>,
+    lyric_wheel: i32,
     lyric_translation: bool,
     lyric_reading: LyricReading,
     other_lyric_reading: bool,
@@ -182,6 +187,7 @@ impl Default for Visual {
             lyric_active: None,
             lyric_hover: None,
             lyric_scroll: None,
+            lyric_wheel: 0,
             lyric_translation: true,
             lyric_reading: LyricReading::default(),
             other_lyric_reading: true,
@@ -220,7 +226,7 @@ thread_local! {
     static QUERY_COMPOSING: Cell<bool> = const { Cell::new(false) };
     static POINTER: Cell<HWND> = const { Cell::new(null_mut()) };
     static KEYBOARD_FOCUS: Cell<bool> = const { Cell::new(false) };
-    static APP_ANIMATIONS: Cell<bool> = const { Cell::new(true) };
+    static APP_ANIMATIONS: Cell<AnimationMode> = const { Cell::new(AnimationMode::System) };
     static RELEASE: Cell<Option<(HWND, Instant)>> = const { Cell::new(None) };
 }
 
@@ -1153,11 +1159,12 @@ impl Native {
                     scroll: state.scroll,
                     retained: tile.art.as_deref().and_then(|url| {
                         let (cached, cover) = state.covers.get(&tile.id)?;
-                        (cached == url).then(|| copied_cover(cover))
+                        (cached == url).then(|| cover.clone())
                     }),
                     clicked: None,
                 };
-                anchor.clicked = gallery_cover(state, &anchor, true).map(|(rect, _)| rect);
+                anchor.clicked =
+                    gallery_cover_frames(state, &anchor, true).map(|(frames, _)| frames);
                 Some(anchor)
             })
             .flatten();
@@ -1166,24 +1173,50 @@ impl Native {
     }
 
     pub unsafe fn begin_gallery_cover(&self, anchor: &cover_transition::Anchor) {
-        cover_transition::begin(self.window, anchor.clicked, cover_motion::Direction::Open);
+        if let Some(card) = anchor.clicked {
+            let hero = VISUAL.with_borrow(|state| {
+                pages::arriving_art_frame(state, matches!(anchor.origin, Origin::Artist(_)))
+            });
+            cover_transition::begin(
+                self.window,
+                card,
+                hero,
+                anchor.retained.clone(),
+                cover_motion::Direction::Open,
+            );
+        }
     }
 
     pub unsafe fn begin_return_cover(&self, anchor: &cover_transition::Anchor) {
-        let frame =
-            VISUAL.with_borrow(|state| gallery_cover(state, anchor, false).map(|(frame, _)| frame));
-        cover_transition::begin(self.window, frame, cover_motion::Direction::Close);
+        let go = VISUAL.with_borrow(|state| {
+            let (card, image) = gallery_cover_frames(state, anchor, false)?;
+            let (hero, detail) = pages::departing_art(state)?;
+            Some((
+                card,
+                hero,
+                detail
+                    .or_else(|| image.cloned())
+                    .or_else(|| anchor.retained.clone()),
+            ))
+        });
+        if let Some((card, hero, image)) = go {
+            cover_transition::begin(
+                self.window,
+                card,
+                hero,
+                image,
+                cover_motion::Direction::Close,
+            );
+        }
     }
 
     pub unsafe fn restore_gallery_cover_scroll(&self, anchor: &cover_transition::Anchor) {
         let actual = VISUAL.with_borrow_mut(|state| {
             state.scroll = anchor.scroll.clamp(0, max_scroll(state));
-            let (frame, cached) = gallery_cover(state, anchor, true)?;
+            let (frame, cached) = gallery_cover_frames(state, anchor, true)?;
             if cached.is_none() {
                 if let Some((url, cover)) = anchor.url.as_ref().zip(anchor.retained.as_ref()) {
-                    state
-                        .covers
-                        .insert(anchor.id, (url.clone(), copied_cover(cover)));
+                    state.covers.insert(anchor.id, (url.clone(), cover.clone()));
                 }
             }
             Some(frame)
@@ -1534,10 +1567,7 @@ impl Native {
     }
 
     pub unsafe fn lyrics(&self, source: &[LyricLine], current: Option<usize>) {
-        VISUAL.with_borrow_mut(|state| {
-            state.lyric_scroll = None;
-            state.lyric_hover = None;
-        });
+        self.reset_lyric_follow();
         self.update_lyrics(source, current, true, LyricReading::default(), true, true);
     }
 
@@ -1550,22 +1580,32 @@ impl Native {
         other_reading: bool,
         replace_source: bool,
     ) {
-        VISUAL.with_borrow_mut(|state| {
+        let (previous, reflow) = VISUAL.with_borrow_mut(|state| {
+            let previous = pages::lyric_anchor(state);
             if replace_source {
                 state.lyrics = source.to_vec();
             }
-            if replace_source
+            let reflow = replace_source
                 || state.lyric_translation != translation
                 || state.lyric_reading != reading
-                || state.other_lyric_reading != other_reading
-            {
+                || state.other_lyric_reading != other_reading;
+            if reflow {
                 state.lyric_layout.get_mut().clear();
             }
             state.lyric_active = current;
             state.lyric_translation = translation;
             state.lyric_reading = reading;
             state.other_lyric_reading = other_reading;
+            if reflow || previous != pages::lyric_anchor(state) {
+                state.lyric_hover = None;
+            }
+            (previous, reflow)
         });
+        if reflow || !self.show_lyrics {
+            lyric_follow::settle(self.window);
+        } else {
+            pages::animate_lyric_anchor(self.window, previous, Duration::from_millis(290));
+        }
         if self.show_lyrics {
             self.invalidate_lyrics_column();
         }
@@ -1600,7 +1640,7 @@ impl Native {
                 "打开歌词"
             },
         );
-        self.follow_lyrics();
+        self.reset_lyric_follow();
         self.update_caption_theme();
         self.layout();
         SetFocus(self.button(LYRICS));
@@ -2546,25 +2586,22 @@ unsafe fn button_focus(hdc: HDC, draw: &DRAWITEMSTRUCT, dpi: i32) {
     DeleteObject(pen);
 }
 
-pub(super) fn set_animation_preference(enabled: bool) {
-    APP_ANIMATIONS.set(enabled);
+pub(super) fn set_animation_preference(mode: AnimationMode) {
+    APP_ANIMATIONS.set(mode);
 }
 
-pub(super) unsafe fn client_motion_enabled() -> bool {
-    if !APP_ANIMATIONS.get() {
-        return false;
-    }
+unsafe fn system_client_animations_enabled() -> bool {
     let mut enabled = 0i32;
-    if SystemParametersInfoW(
+    (SystemParametersInfoW(
         SPI_GETCLIENTAREAANIMATION,
         0,
         (&mut enabled as *mut i32).cast(),
         0,
-    ) == 0
-        || enabled == 0
-    {
-        return false;
-    }
+    ) != 0)
+        && enabled != 0
+}
+
+unsafe fn high_contrast_enabled() -> bool {
     let mut contrast = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
         ..zeroed()
@@ -2575,7 +2612,33 @@ pub(super) unsafe fn client_motion_enabled() -> bool {
         (&mut contrast as *mut HIGHCONTRASTW).cast(),
         0,
     ) != 0;
-    !known || contrast.dwFlags & HCF_HIGHCONTRASTON == 0
+    known && contrast.dwFlags & HCF_HIGHCONTRASTON != 0
+}
+
+pub(super) unsafe fn client_motion_enabled() -> bool {
+    let mode = APP_ANIMATIONS.get();
+    mode != AnimationMode::Off
+        && mode.allows(
+            mode == AnimationMode::System && system_client_animations_enabled(),
+            high_contrast_enabled(),
+        )
+}
+
+fn animation_status(mode: AnimationMode) -> &'static str {
+    if mode == AnimationMode::Off {
+        return "动画已关闭。";
+    }
+    unsafe {
+        if high_contrast_enabled() {
+            "Windows 高对比度已开启，动画已暂停。"
+        } else if mode == AnimationMode::Always {
+            "只在 Kumori 内开启动画，不修改 Windows 设置。"
+        } else if system_client_animations_enabled() {
+            "Windows 动画已开启。"
+        } else {
+            "Windows 动画已关闭。想只给 Kumori 开启动画，请选「始终开启」。"
+        }
+    }
 }
 
 pub(super) unsafe fn stop_button_motion() {
@@ -3238,19 +3301,20 @@ fn find_tile(state: &Visual, lp: LPARAM) -> Option<(&covers::Tile, bool, &'stati
     None
 }
 
-fn copied_cover(art: &Cover) -> Cover {
-    Cover {
-        width: art.width,
-        height: art.height,
-        bgra: art.bgra.clone(),
-    }
-}
-
+#[cfg(test)]
 fn gallery_cover<'a>(
     state: &'a Visual,
     anchor: &cover_transition::Anchor,
     already_visible: bool,
 ) -> Option<(cover_motion::Frame, Option<&'a Cover>)> {
+    gallery_cover_frames(state, anchor, already_visible).map(|(f, art)| (f.visible, art))
+}
+
+fn gallery_cover_frames<'a>(
+    state: &'a Visual,
+    anchor: &cover_transition::Anchor,
+    already_visible: bool,
+) -> Option<(cover_motion::CoverFrames, Option<&'a Cover>)> {
     if state.layout.lyrics
         || state.explore_feed != anchor.category
         || (already_visible && state.view != anchor.view)
@@ -3304,7 +3368,15 @@ fn gallery_cover<'a>(
             p(state.layout.width),
             p(state.layout.footer),
         ])
-        .map(|frame| (frame, image))
+        .map(|visible| {
+            (
+                cover_motion::CoverFrames {
+                    visible,
+                    full: frame,
+                },
+                image,
+            )
+        })
 }
 
 #[test]
@@ -3342,7 +3414,7 @@ fn library_back_anchor_matches_the_selected_playlist_not_another_copy_of_its_art
             Cover {
                 width: 1,
                 height: 1,
-                bgra: vec![0, 0, 0, 255],
+                bgra: vec![0, 0, 0, 255].into(),
             },
         ),
     );
@@ -3368,7 +3440,7 @@ fn library_back_anchor_matches_the_selected_playlist_not_another_copy_of_its_art
     // The URL can be identical; collection identity must match as well.
     // The tile may be evicted while the detail sheet is open. Its identity
     // and return rectangle do not depend on the mutable image cache.
-    anchor.retained = state.covers.get(&7).map(|(_, art)| copied_cover(art));
+    anchor.retained = state.covers.get(&7).map(|(_, art)| art.clone());
     state.covers.clear();
     let (return_frame, live_image) = gallery_cover(&state, &anchor, false).unwrap();
     assert_eq!(return_frame, matched);
@@ -3412,7 +3484,7 @@ fn clicked_relax_playlist_uses_its_own_on_screen_artwork_not_the_play_badge() {
             Cover {
                 width: 1,
                 height: 1,
-                bgra: vec![0, 0, 0, 255],
+                bgra: vec![0, 0, 0, 255].into(),
             },
         ),
     );
@@ -3660,11 +3732,15 @@ unsafe fn triangle(hdc: HDC, x: i32, y: i32, size: i32, color: u32) {
 pub unsafe fn paint(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
-    paint_to(hdc, ps.rcPaint, true);
+    paint_view(hdc, ps.rcPaint, true, Some(hwnd), true);
     EndPaint(hwnd, &ps);
 }
 
 unsafe fn paint_to(hdc: HDC, dirty: RECT, buffered: bool) {
+    paint_view(hdc, dirty, buffered, None, true);
+}
+
+unsafe fn paint_view(hdc: HDC, dirty: RECT, buffered: bool, owner: Option<HWND>, detail_art: bool) {
     let draw = |hdc| {
         VISUAL.with_borrow(|state| {
             let g = state.layout;
@@ -3692,7 +3768,7 @@ unsafe fn paint_to(hdc: HDC, dirty: RECT, buffered: bool) {
             } else if artist_cards::active(state) {
                 artist_cards::paint(hdc, state);
             } else if pages::detail_visible(state) {
-                pages::paint_detail(hdc, state);
+                pages::paint_detail(hdc, state, detail_art);
             } else if state.view.gallery() {
                 if state.view == View::Library {
                     let title = state
@@ -3924,7 +4000,12 @@ unsafe fn paint_to(hdc: HDC, dirty: RECT, buffered: bool) {
         })
     };
     if buffered {
-        buffer_paint(hdc, dirty, draw);
+        buffer_paint(hdc, dirty, |memory| {
+            draw(memory);
+            if let Some(hwnd) = owner {
+                cover_transition::remember_gallery(hwnd, memory, dirty);
+            }
+        });
     } else {
         draw(hdc);
     }

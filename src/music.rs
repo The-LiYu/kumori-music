@@ -193,6 +193,26 @@ pub const SHORTCUTS: [Shortcut; 7] = [
     },
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationMode {
+    #[default]
+    System,
+    Always,
+    Off,
+}
+
+impl AnimationMode {
+    pub const fn allows(self, system_animations: bool, high_contrast: bool) -> bool {
+        !high_contrast
+            && match self {
+                Self::System => system_animations,
+                Self::Always => true,
+                Self::Off => false,
+            }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -204,7 +224,10 @@ pub struct Preferences {
     pub other_lyric_reading: Option<bool>,
     pub global_shortcuts: bool,
     pub close_to_tray: bool,
-    pub animations: bool,
+    // Retain the v0.1.5 Boolean so downgrading doesn't reset saved data.
+    animations: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    animation_mode: Option<AnimationMode>,
     pub local_keys: [Shortcut; 7],
     pub global_keys: [Shortcut; 7],
     pub cache_mib: u32,
@@ -224,6 +247,7 @@ impl Default for Preferences {
             global_shortcuts: false,
             close_to_tray: true,
             animations: true,
+            animation_mode: None,
             local_keys: SHORTCUTS,
             global_keys: SHORTCUTS.map(|key| Shortcut {
                 modifiers: key.modifiers | 1,
@@ -237,6 +261,19 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub fn animation_mode(&self) -> AnimationMode {
+        self.animation_mode.unwrap_or(if self.animations {
+            AnimationMode::System
+        } else {
+            AnimationMode::Off
+        })
+    }
+
+    pub fn set_animation_mode(&mut self, mode: AnimationMode) {
+        self.animation_mode = Some(mode);
+        self.animations = mode != AnimationMode::Off;
+    }
+
     pub fn show_other_lyric_reading(&self) -> bool {
         self.other_lyric_reading
             .unwrap_or(self.lyric_reading != LyricReading::Off)
@@ -996,16 +1033,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interface_animations_default_on_and_persist_both_choices() {
-        let mut library: Library = serde_json::from_str(r#"{"preferences": {}}"#).unwrap();
-        assert!(library.preferences.animations); // Existing libraries have no key.
+    fn interface_motion_migrates_legacy_boolean_and_persists_three_choices() {
+        for (json, expected) in [
+            (r#"{}"#, AnimationMode::System),
+            (r#"{"animations":true}"#, AnimationMode::System),
+            (r#"{"animations":false}"#, AnimationMode::Off),
+        ] {
+            let p: Preferences = serde_json::from_str(json).unwrap();
+            assert_eq!(p.animation_mode(), expected);
+        }
+
+        let mut library = Library::default();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("library.json");
-        for enabled in [false, true] {
-            library.preferences.animations = enabled;
+        for mode in [
+            AnimationMode::System,
+            AnimationMode::Always,
+            AnimationMode::Off,
+        ] {
+            library.preferences.set_animation_mode(mode);
             save(&path, &library).unwrap();
             let restored: Library = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
-            assert_eq!(restored.preferences.animations, enabled);
+            assert_eq!(restored.preferences.animation_mode(), mode);
+            let legacy: serde_json::Value =
+                serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+            assert_eq!(
+                legacy["preferences"]["animations"],
+                mode != AnimationMode::Off
+            );
+        }
+    }
+
+    #[test]
+    fn motion_policy_is_independent_of_system_only_when_explicitly_enabled() {
+        use AnimationMode::{Always, Off, System};
+        for system in [true, false] {
+            assert_eq!(System.allows(system, false), system);
+            assert!(Always.allows(system, false));
+            assert!(!Off.allows(system, false));
+            for mode in [System, Always, Off] {
+                assert!(!mode.allows(system, true));
+            }
         }
     }
 
@@ -1017,7 +1085,7 @@ mod tests {
         .unwrap();
         assert_eq!(library.preferences.accent, Accent::Mint);
         assert_eq!(library.volume, 37);
-        assert!(!library.preferences.animations);
+        assert_eq!(library.preferences.animation_mode(), AnimationMode::Off);
         assert_eq!(library.preferences.cache_mib, 128);
         assert_eq!(
             library.preferences.output_device.as_deref(),

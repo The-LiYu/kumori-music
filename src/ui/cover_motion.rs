@@ -131,66 +131,33 @@ pub(super) enum Shot {
     Detail,
 }
 
-fn smoothstep(value: f64, start: f64, end: f64) -> f64 {
-    let t = ((value - start) / (end - start)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CoverFrames {
+    pub visible: Frame,
+    pub full: Frame,
 }
 
-pub(super) fn shot(tile: Frame, body: Frame, openness: f64, dpi: i32) -> Shot {
+fn interpolate(a: Frame, b: Frame, t: f64) -> Frame {
+    let lerp = |a: i32, b: i32| (f64::from(a) + f64::from(b - a) * t).round() as i32;
+    Frame {
+        edges: std::array::from_fn(|i| lerp(a.edges[i], b.edges[i])),
+        diameter: lerp(a.diameter, b.diameter),
+    }
+}
+
+/// Scene reveal and shared image geometry are independent values of one clock.
+/// The destination screenshot doesn't stretch. The image moves, genuinely
+/// scales, and lands at the exact rectangle where the live page draws it.
+pub(super) fn shot(card: CoverFrames, body: Frame, hero: Frame, openness: f64) -> Shot {
     if openness <= 0.0 {
         return Shot::Gallery;
     }
     if openness >= 1.0 {
         return Shot::Detail;
     }
-    let radius = f64::from(tile.diameter);
-    let portrait = 35.0 * f64::from(dpi) / 96.0;
-    let diameter = (radius + (portrait - radius) * smoothstep(openness, 0.0, 0.52))
-        * (1.0 - smoothstep(openness, 0.72, 1.0));
-    let frame = Frame {
-        edges: std::array::from_fn(|i| {
-            (f64::from(tile.edges[i]) + f64::from(body.edges[i] - tile.edges[i]) * openness).round()
-                as i32
-        }),
-        diameter: diameter.round() as i32,
-    };
-
-    // A small, spatial (opaque) reveal on the moving panel. The real pixels
-    // from the clicked card give the first steps their identity. Reveal detail
-    // from its right edge as the container expands; no layer opacity ramps.
-    // Reverse follows the same geometry back to those exact card pixels.
-    let art_fraction = 1.0 - smoothstep(openness, 0.008, 0.34);
-    let artwork = Frame {
-        edges: [
-            0,
-            0,
-            (frame.width() as f64 * art_fraction).round() as i32,
-            frame.height(),
-        ],
-        diameter: 0,
-    };
-    if frame.edges == tile.edges {
-        return Shot::Gallery;
-    }
-    if frame.edges == body.edges && frame.diameter == 0 {
-        return Shot::Detail;
-    }
-    Shot::Panel { frame, artwork }
-}
-
-/// Centered source crop for a uniform (never horizontally squeezed) scale.
-pub(super) fn aspect_fill(source: [i32; 2], target: [i32; 2]) -> [i32; 4] {
-    let [sw, sh] = source;
-    let [w, h] = target;
-    let crop = |full: i32, a: i32, b: i32| {
-        (i64::from(full) * i64::from(a) / i64::from(b)).clamp(1, i64::from(i32::MAX)) as i32
-    };
-    if i64::from(sw) * i64::from(h) > i64::from(sh) * i64::from(w) {
-        let cw = crop(sh, w, h);
-        [(sw - cw) / 2, 0, cw, sh]
-    } else {
-        let ch = crop(sw, h, w);
-        [0, (sh - ch) / 2, sw, ch]
+    Shot::Panel {
+        frame: interpolate(card.visible, body, openness),
+        artwork: interpolate(card.full, hero, openness),
     }
 }
 
@@ -265,29 +232,40 @@ mod tests {
                 edges: [p(44), p(56), p(1104), p(630)],
                 diameter: 0,
             };
+            let card = CoverFrames {
+                visible: tile,
+                full: tile,
+            };
+            let hero = Frame {
+                edges: [p(62), p(67), p(288), p(293)],
+                diameter: p(22),
+            };
             let opening = Motion::new(Direction::Open);
             let closing = Motion::new(Direction::Close);
             assert_eq!(
-                shot(tile, body, opening.at(Duration::ZERO), dpi),
+                shot(card, body, hero, opening.at(Duration::ZERO)),
                 Shot::Gallery
             );
             assert_eq!(
-                shot(tile, body, opening.at(opening.duration()), dpi),
+                shot(card, body, hero, opening.at(opening.duration())),
                 Shot::Detail
             );
             assert_eq!(
-                shot(tile, body, closing.at(Duration::ZERO), dpi),
+                shot(card, body, hero, closing.at(Duration::ZERO)),
                 Shot::Detail
             );
             assert_eq!(
-                shot(tile, body, closing.at(closing.duration()), dpi),
+                shot(card, body, hero, closing.at(closing.duration())),
                 Shot::Gallery
             );
-            let width = |progress| match shot(tile, body, progress, dpi) {
+            let width = |progress| match shot(card, body, hero, progress) {
                 Shot::Panel { frame, artwork } => {
                     assert_eq!(frame.clipped_to(body.edges), Some(frame));
                     assert_eq!(tile.clipped_to(frame.edges), Some(tile));
-                    assert!(artwork.width() >= 0 && artwork.width() <= frame.width());
+                    assert!(artwork.width() >= tile.width() && artwork.width() <= hero.width());
+                    assert!((artwork.width() - artwork.height()).abs() <= 1);
+                    assert!(artwork.clipped_to(frame.edges).is_some());
+                    assert!(artwork.edges[0] <= tile.edges[0] && artwork.edges[1] <= tile.edges[1]);
                     frame.width()
                 }
                 Shot::Gallery => tile.width(),
@@ -316,9 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn crops_instead_of_squeezing_and_keeps_partially_visible_card_pixels() {
-        assert_eq!(aspect_fill([1060, 574], [1060, 574]), [0, 0, 1060, 574]);
-        assert_eq!(aspect_fill([1060, 574], [176, 176]), [243, 0, 574, 574]);
+    fn a_partly_clipped_card_keeps_its_full_square_source() {
         let cover = Frame {
             edges: [72, 109, 235, 272],
             diameter: 22,
@@ -326,5 +302,61 @@ mod tests {
         let partial = cover.clipped_to([0, 140, 800, 400]).unwrap();
         assert_eq!(partial.edges, [72, 140, 235, 272]);
         assert_eq!(cover.clipped_to([0, 272, 800, 400]), None);
+        let card = CoverFrames {
+            visible: partial,
+            full: cover,
+        };
+        let body = Frame {
+            edges: [0, 52, 800, 500],
+            diameter: 0,
+        };
+        let hero = Frame {
+            edges: [52, 64, 268, 280],
+            diameter: 22,
+        };
+        let Shot::Panel { frame, artwork } = shot(card, body, hero, 0.5) else {
+            panic!("must show the intermediate motion");
+        };
+        assert!((artwork.width() - artwork.height()).abs() <= 1);
+        assert!(artwork.edges[0] < cover.edges[0] && artwork.width() > cover.width());
+        assert!(
+            frame
+                .edges
+                .iter()
+                .enumerate()
+                .all(|(i, &edge)| edge != partial.edges[i])
+        );
+    }
+
+    #[test]
+    fn artwork_endpoint_and_all_four_clip_edges_share_the_finish_clock() {
+        let tile = Frame {
+            edges: [650, 200, 816, 366],
+            diameter: 22,
+        };
+        let hero = Frame {
+            edges: [62, 67, 288, 293],
+            diameter: 22,
+        };
+        let body = Frame {
+            edges: [44, 56, 1100, 672],
+            diameter: 0,
+        };
+        let card = CoverFrames {
+            visible: tile,
+            full: tile,
+        };
+        let Shot::Panel { frame, artwork } = shot(card, body, hero, 0.5) else {
+            panic!()
+        };
+        for i in 0..4 {
+            assert!((frame.edges[i] * 2 - tile.edges[i] - body.edges[i]).abs() <= 1);
+            assert!((artwork.edges[i] * 2 - tile.edges[i] - hero.edges[i]).abs() <= 1);
+        }
+        let Shot::Panel { frame, artwork } = shot(card, body, hero, 0.9999) else {
+            panic!()
+        };
+        assert_eq!(frame, body);
+        assert_eq!(artwork, hero);
     }
 }

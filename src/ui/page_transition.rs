@@ -240,6 +240,12 @@ pub(super) unsafe fn snapshot(owner: HWND, bounds: RECT) -> Option<Snapshot> {
     IntersectClipRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
     paint_to(dc, bounds, false);
 
+    paint_children(owner, dc, bounds);
+    SetViewportOrgEx(dc, 0, 0, null_mut());
+    Some(frame)
+}
+
+pub(super) unsafe fn paint_children(owner: HWND, dc: HDC, bounds: RECT) {
     // Paint children bottom-to-top into the same surface. This also captures
     // standard list controls and masked edit fields without moving or hiding them.
     let mut child = GetWindow(owner, GW_CHILD);
@@ -282,8 +288,6 @@ pub(super) unsafe fn snapshot(owner: HWND, bounds: RECT) -> Option<Snapshot> {
         }
         child = previous;
     }
-    SetViewportOrgEx(dc, 0, 0, null_mut());
-    Some(frame)
 }
 
 // The complete RGB result is opaque; no part of an incomplete destination

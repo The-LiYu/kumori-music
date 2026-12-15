@@ -82,6 +82,24 @@ cargo build --release --locked
 
 自动测试覆盖播放队列顺序、进度条几何、不同 DPI 下的定位图标、歌词时间戳和日语读音匹配、网易云喜欢列表的响应以及歌单首批次顺序。登录、设备输出和在线音源还受 Windows 配置、网络及账号权限影响。当前验证范围见 [README 功能核对](../README.md#功能核对)。
 
+### 动画策略验证
+
+Kumori 的「跟随系统」读取 Windows 动画偏好；「始终开启」只作用于播放器自绘动画，不影响 Windows 或其他进程。高对比度模式下停用自绘动画。旧版保存的关闭选择不会被升级打开。
+
+普通测试包含三档状态和旧配置迁移。要在 Windows 桌面额外验证真实分层窗口的歌单展开与收回，可运行：
+
+~~~powershell
+cargo test --locked explicit_motion_animates_real_cover_open_and_return -- --ignored --nocapture
+~~~
+
+这个测试使用隔离窗口，不更改系统动画开关，不登录网易云，也不读取本机曲库。Windows 动画已关闭时，测试会确认「跟随系统」不创建转场图层、「始终开启」产生连续的缩放画面、「关闭」不创建图层。
+
+### 封面转场
+
+有网格封面时，鼠标点击后使用已经绘制的底图。真实封面尺寸与位置插值到详情的封面矩形，页面四边在同一时间线上扩张；详情文字不被拉伸。快速回退从当前画面反转。动态更新的曲目列表在转场结束时由正常页面呈现。
+
+封面转场的几何与像素合成回归可以脱离 Win32 测试。Windows 测试可运行 cargo test --locked cover_pixels 检查构图，或运行带 --release、--ignored 和 --nocapture 的 time_actual_release_pixel_compositor_at_laptop_viewport_sizes 测量 CPU 合成耗时。它不包括 Windows 的上屏或显示器刷新率。
+
 ## 上游项目与许可证
 
 原项目由 qier222 和 YesPlayMusic 贡献者开发。此移植参照上游 v0.4.11，保留原项目的 MIT 许可声明。[YesPlayMusic v0.4.11](https://github.com/qier222/YesPlayMusic/releases/tag/v0.4.11) · [项目 MIT 许可证](../LICENSE) · [原项目版权文本](../assets/YesPlayMusic-LICENSE.txt)。

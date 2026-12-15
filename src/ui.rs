@@ -9,8 +9,8 @@ use crate::netease::{self, Feed, HomeFeed, Login, QrCheck, SearchType, Session};
 use crate::{
     lastfm,
     music::{
-        self, Accent, Appearance, Library, LyricLine, LyricReading, Origin, Player, Quality,
-        Shortcut, Track,
+        self, Accent, AnimationMode, Appearance, Library, LyricLine, LyricReading, Origin, Player,
+        Quality, Shortcut, Track,
     },
 };
 use native::*;
@@ -192,7 +192,7 @@ enum Setting {
     OtherReading,
     Global,
     CloseBehavior(bool),
-    Animation(bool),
+    Animation(AnimationMode),
     Shortcut(usize, bool),
     ResetShortcuts,
     CacheLimit,
@@ -413,7 +413,7 @@ impl App {
             Err(_) => (Library::default(), "无法打开保存的曲库。".into()),
         };
         library.volume = library.volume.clamp(0, 100);
-        native::set_animation_preference(library.preferences.animations);
+        native::set_animation_preference(library.preferences.animation_mode());
         let session = Session::read(&state_file);
         let lastfm = lastfm::Account::load(&state_file);
         let playback = library
@@ -1127,7 +1127,8 @@ impl App {
         self.online.clear();
         self.online_title.clone_from(&title);
         self.play_on_arrival = false;
-        self.ui.begin_detail(&title, art_id);
+        self.ui
+            .begin_detail(&title, art_id, matches!(origin, Origin::Artist(_)));
         if self.screen == View::Online {
             self.rebuild(None);
         } else {
@@ -2126,6 +2127,9 @@ impl App {
             self.play_row();
             return;
         }
+        if !self.player.as_ref().is_some_and(Player::playing) {
+            lyric_follow::settle(self.ui.window);
+        }
         self.refresh_player();
     }
 
@@ -2162,14 +2166,20 @@ impl App {
             controls.update(self.current(), self.player.as_ref());
         }
         self.refresh_timeline();
+        self.reset_playback_timer();
+    }
+
+    unsafe fn reset_playback_timer(&self) {
         KillTimer(self.ui.window, TIMER);
         if self.player.as_ref().is_some_and(Player::playing) {
-            SetTimer(
-                self.ui.window,
-                TIMER,
-                if self.suspended { 600 } else { 250 },
-                None,
-            );
+            let interval = if self.suspended {
+                600
+            } else if self.ui.lyrics_open() {
+                60
+            } else {
+                250
+            };
+            SetTimer(self.ui.window, TIMER, interval, None);
         }
     }
 
@@ -2191,7 +2201,9 @@ impl App {
         }
         if !self.suspended {
             self.refresh_timeline();
-            self.update_lyrics(false);
+            if !self.scrub {
+                self.update_lyrics(false);
+            }
         }
     }
 
@@ -2224,18 +2236,23 @@ impl App {
             return;
         }
         self.scrub = false;
+        let mut sought = false;
         if code != SEEK_CANCEL
             && let Some(player) = &mut self.player
         {
             let position = player
                 .duration
                 .mul_f64(f64::from(self.ui.seek_position()) / 10_000.0);
-            if let Err(error) = player.seek(position) {
-                self.set_status(error);
+            match player.seek(position) {
+                Ok(()) => {
+                    sought = true;
+                    self.ui.reset_lyric_follow();
+                }
+                Err(error) => self.set_status(error),
             }
         }
         self.refresh_timeline();
-        self.update_lyrics(false);
+        self.update_lyrics(sought);
     }
 
     unsafe fn seek_lyric(&mut self, milliseconds: u64) {
@@ -2245,7 +2262,7 @@ impl App {
                 self.set_status(error);
             }
         }
-        self.ui.follow_lyrics();
+        self.ui.reset_lyric_follow();
         self.refresh_timeline();
         self.update_lyrics(true);
     }
@@ -2338,19 +2355,16 @@ impl App {
                         }
                         Err(error) => self.ui.fail_detail(error),
                     }
-                    cover_transition::content_ready(self.ui.window);
                 }
                 Work::DetailCover(epoch, cover)
                     if epoch == self.search_generation && !self.suspended =>
                 {
                     if let Some(cover) = cover {
                         self.ui.detail_cover(cover);
-                        cover_transition::destination_changed(self.ui.window);
                     }
                 }
                 Work::ArtistAlbums(epoch, cards, status) if epoch == self.search_generation => {
                     self.ui.append_artist_albums(cards, status);
-                    cover_transition::destination_changed(self.ui.window);
                     if self.screen == View::Online {
                         if let Some(scroll) = self.saved_detail_scroll
                             && self.ui.restore_detail_scroll(scroll)
@@ -2364,7 +2378,6 @@ impl App {
                     self.detail_thumbnails_pending.remove(&key);
                     if !self.suspended {
                         self.ui.detail_thumbnail(key, cover);
-                        cover_transition::destination_changed(self.ui.window);
                         self.request_detail_thumbnails();
                     }
                 }
@@ -2377,7 +2390,6 @@ impl App {
                             let start = self.online.len();
                             self.online.extend_from_slice(&tracks);
                             self.ui.append_detail(&tracks);
-                            cover_transition::destination_changed(self.ui.window);
                             if self.screen == View::Online {
                                 self.visible_tracks.extend(start..self.online.len());
                                 self.resolve_track_location();
@@ -2728,7 +2740,6 @@ impl App {
                         if let Some(cover) = cover {
                             self.gallery_retry.remove(&key);
                             self.ui.cover(id, key.1, cover);
-                            cover_transition::destination_changed(self.ui.window);
                         } else {
                             let failure =
                                 self.gallery_retry.entry(key).or_insert((0, Instant::now()));
@@ -2927,6 +2938,7 @@ impl App {
                     && lyrics_transition::begin(self.ui.window, !self.ui.lyrics_open());
                 self.ui.toggle_lyrics();
                 self.update_lyrics(true);
+                self.reset_playback_timer();
                 if slide {
                     lyrics_transition::finish(self.ui.window);
                 }
@@ -2979,13 +2991,14 @@ impl App {
             }
             Setting::Global => preferences.global_shortcuts = !preferences.global_shortcuts,
             Setting::CloseBehavior(to_tray) => preferences.close_to_tray = to_tray,
-            Setting::Animation(enabled) => {
-                preferences.animations = enabled;
-                native::set_animation_preference(enabled);
+            Setting::Animation(mode) => {
+                preferences.set_animation_mode(mode);
+                native::set_animation_preference(mode);
                 if !native::client_motion_enabled() {
                     page_transition::cancel(self.ui.window);
                     lyrics_transition::cancel(self.ui.window);
                     cover_transition::cancel(self.ui.window);
+                    lyric_follow::settle(self.ui.window);
                     native::stop_button_motion();
                     native::account_menu::settle_motion();
                     settings::settle_motion();
@@ -3193,6 +3206,8 @@ impl App {
         self.suspended = true;
         KillTimer(self.ui.window, QR_TIMER);
         KillTimer(self.ui.window, LYRICS_FOLLOW_TIMER);
+        lyric_follow::settle(self.ui.window);
+        cover_transition::discard_prepared(self.ui.window);
         KillTimer(self.ui.window, GALLERY_RETRY_TIMER);
         self.ui.release_covers();
         self.refresh_player();
@@ -3381,12 +3396,23 @@ thread_local! {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match message {
+        WM_NCDESTROY => {
+            cover_transition::cancel(hwnd);
+            cover_transition::discard_prepared(hwnd);
+            page_transition::cancel(hwnd);
+            lyrics_transition::cancel(hwnd);
+            lyric_follow::settle(hwnd);
+        }
         WM_TIMER if wp == cover_transition::TIMER => {
             cover_transition::tick(hwnd);
             return 0;
         }
         WM_TIMER if wp == page_transition::TIMER => {
             page_transition::tick(hwnd);
+            return 0;
+        }
+        WM_TIMER if wp == lyric_follow::TIMER => {
+            lyric_follow::tick(hwnd);
             return 0;
         }
         WM_WINDOWPOSCHANGING if lp != 0 => {
@@ -3406,12 +3432,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             page_transition::cancel(hwnd);
             lyrics_transition::cancel(hwnd);
             cover_transition::cancel(hwnd);
+            lyric_follow::settle(hwnd);
         }
-        WM_SIZE | WM_DPICHANGED | WM_ENTERSIZEMOVE | WM_CLOSE | WM_NCDESTROY | WM_SETTINGCHANGE
+        WM_SIZE | WM_DPICHANGED | WM_ENTERSIZEMOVE | WM_CLOSE | WM_SETTINGCHANGE
         | WM_DISPLAYCHANGE => {
             page_transition::cancel(hwnd);
             lyrics_transition::cancel(hwnd);
             cover_transition::cancel(hwnd);
+            lyric_follow::settle(hwnd);
         }
         WM_ERASEBKGND => return 1,
         WM_PAINT => {

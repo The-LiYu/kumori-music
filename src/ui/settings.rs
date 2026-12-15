@@ -64,6 +64,7 @@ struct Sheet {
     buttons: Vec<Button>,
     eq: Equalizer,
     note: String,
+    motion_mode: Option<AnimationMode>,
 }
 
 impl Sheet {
@@ -321,11 +322,26 @@ impl Sheet {
                     ],
                 );
                 s.label("界面动画", 251);
+                let motion = p.animation_mode();
+                s.motion_mode = Some(motion);
                 s.choices(
                     281,
                     [
-                        ("开启（遵循系统）", Setting::Animation(true), p.animations),
-                        ("关闭", Setting::Animation(false), !p.animations),
+                        (
+                            "跟随系统",
+                            Setting::Animation(AnimationMode::System),
+                            motion == AnimationMode::System,
+                        ),
+                        (
+                            "始终开启",
+                            Setting::Animation(AnimationMode::Always),
+                            motion == AnimationMode::Always,
+                        ),
+                        (
+                            "关闭",
+                            Setting::Animation(AnimationMode::Off),
+                            motion == AnimationMode::Off,
+                        ),
                     ],
                 );
                 s.label("点击主窗口关闭按钮时", 333);
@@ -340,7 +356,7 @@ impl Sheet {
                         ("直接退出", Setting::CloseBehavior(false), !p.close_to_tray),
                     ],
                 );
-                "动画开关即时生效；开启时仍遵循 Windows 的辅助功能设置。"
+                ""
             }
             3 => {
                 s.label("日语歌词读音", 86);
@@ -940,14 +956,11 @@ unsafe fn paint(hwnd: HWND) {
             );
         }
         fill(dc, &page_rect([210, 433, 520, 1]), BORDER);
-        text(
-            dc,
-            &current.note,
-            page_rect([210, 438, 520, 30]),
-            small,
-            MUTED,
-            0,
-        );
+        let note = current
+            .motion_mode
+            .map(animation_status)
+            .unwrap_or(&current.note);
+        text(dc, note, page_rect([210, 438, 520, 30]), small, MUTED, 0);
     });
     EndPaint(hwnd, &ps);
 }
@@ -1182,7 +1195,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER if wp == PAGE_TIMER => tick_page(hwnd),
         WM_TIMER if wp == FADE_TIMER => tick_fade(hwnd),
         WM_NCHITTEST if closing() => return HTTRANSPARENT as LRESULT,
-        WM_SETTINGCHANGE if !client_motion_enabled() => settle_motion(),
+        WM_SETTINGCHANGE => {
+            if !client_motion_enabled() {
+                settle_motion();
+            }
+            InvalidateRect(hwnd, null(), 0);
+        }
         WM_CLOSE | WM_TIMER if msg == WM_CLOSE || wp == SAVE_EQ => {
             if DIRTY.get() {
                 APP.with(|cell| {
@@ -1291,10 +1309,8 @@ mod tests {
 
     #[test]
     fn device_pages_are_exhaustive_and_preserve_the_check() {
-        let prefs = music::Preferences {
-            output_device: Some("Device 6".into()),
-            ..music::Preferences::default()
-        };
+        let mut prefs = music::Preferences::default();
+        prefs.output_device = Some("Device 6".into());
         let labels = Rc::new((0..13).map(|i| format!("Device {i}")).collect());
         let mut rows = Vec::new();
         for page in 0..3 {
@@ -1307,6 +1323,37 @@ mod tests {
             }
         }
         assert!(rows.into_iter().eq(0..14));
+    }
+
+    #[test]
+    fn appearance_shows_only_the_persisted_animation_choice_as_active() {
+        for mode in [
+            AnimationMode::System,
+            AnimationMode::Always,
+            AnimationMode::Off,
+        ] {
+            let mut prefs = music::Preferences::default();
+            prefs.set_animation_mode(mode);
+            let sheet = Sheet::build(&prefs, 2);
+            assert_eq!(sheet.motion_mode, Some(mode));
+            let choices: Vec<_> = sheet
+                .buttons
+                .iter()
+                .filter_map(|button| match button.action {
+                    Action::Apply(Setting::Animation(mode)) => Some((mode, button.active)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                choices,
+                [
+                    AnimationMode::System,
+                    AnimationMode::Always,
+                    AnimationMode::Off
+                ]
+                .map(|option| (option, option == mode)),
+            );
+        }
     }
 
     #[test]

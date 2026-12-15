@@ -68,6 +68,7 @@ impl Shape {
         }
     }
     /// Large moving panels only need coverage calculations in four corners.
+    #[cfg(test)]
     pub(super) fn mask_panel_bgra(&self, surface: &mut [u8], stride: usize) {
         if self.ellipse {
             self.mask_bgra(surface, stride);

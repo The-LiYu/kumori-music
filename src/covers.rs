@@ -2,14 +2,15 @@ use crate::music::{Origin, Track};
 use lofty::{file::TaggedFileExt, probe::Probe};
 use std::{
     io::{Cursor, Read},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
+#[derive(Clone)]
 pub struct Cover {
     pub width: i32,
     pub height: i32,
-    pub bgra: Vec<u8>,
+    pub bgra: Arc<[u8]>,
 }
 
 #[derive(Clone)]
@@ -167,7 +168,7 @@ fn decode(bytes: &[u8], size: u32) -> Option<Cover> {
     Some(Cover {
         width: width as i32,
         height: height as i32,
-        bgra,
+        bgra: bgra.into(),
     })
 }
 

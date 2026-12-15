@@ -1047,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "kumori-music"
-version = "0.1.5"
+version = "0.1.8"
 dependencies = [
  "asio-sys",
  "chrono",

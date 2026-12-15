@@ -128,13 +128,7 @@ struct DetailLayout {
 impl DetailLayout {
     fn new(g: Geometry, detail: &Detail, library: bool) -> Self {
         let artist = detail.albums.is_some();
-        let cover = if artist {
-            let previous = ((g.right - g.main) * 3 / 10).clamp(155, 288);
-            (previous * 88 + 50) / 100
-        } else {
-            detail_cover_size(g)
-        };
-        let intro = TOP + 9 - detail.scroll;
+        let (cover, intro) = detail_cover_layout(g, artist, detail.scroll);
         let top = if detail.compact.is_some() {
             if library { 183 } else { 145 }
         } else {
@@ -173,6 +167,53 @@ impl DetailLayout {
         let end = ((g.footer - 25 - self.rows).div_euclid(ROW) + 1).max(0) as usize;
         start.saturating_sub(extra).min(count)..(end + extra).min(count)
     }
+}
+
+fn detail_cover_layout(g: Geometry, artist: bool, scroll: i32) -> (i32, i32) {
+    let size = if artist {
+        let previous = ((g.right - g.main) * 3 / 10).clamp(155, 288);
+        (previous * 88 + 50) / 100
+    } else {
+        detail_cover_size(g)
+    };
+    // Keep the compact default at ordinary sizes. On a wide window the
+    // grid can have a larger square than the old fixed 188 px detail cover.
+    // Grow just the hero enough to land larger, leaving room for song rows.
+    let columns = if artist { 6 } else { 5 };
+    let grid_edge = ((g.right - g.main - (columns - 1) * 24) / columns).max(26);
+    let y_limit = (g.height - (TOP + 9) - 28 - 64 - 25 - 3 * ROW).max(size);
+    let x_limit = (g.right - g.main - 282).max(size);
+    let responsive = (grid_edge + (grid_edge / 5).max(22))
+        .min(y_limit)
+        .min(x_limit);
+    (size.max(responsive), TOP + 9 - scroll)
+}
+
+pub(super) fn arriving_art_frame(state: &Visual, artist: bool) -> cover_motion::Frame {
+    art_frame(state, artist, 0)
+}
+
+fn art_frame(state: &Visual, artist: bool, scroll: i32) -> cover_motion::Frame {
+    let (edge, top) = detail_cover_layout(state.layout, artist, scroll);
+    let x = state.layout.main;
+    let p = |n| n * state.dpi / 96;
+    cover_motion::Frame {
+        edges: [p(x), p(top), p(x + edge), p(top + edge)],
+        diameter: p(22),
+    }
+}
+
+pub(super) fn departing_art(state: &Visual) -> Option<(cover_motion::Frame, Option<Cover>)> {
+    let detail = active_detail(state)?;
+    if detail.compact.is_some() || state.layout.lyrics {
+        return None;
+    }
+    let frame = art_frame(state, detail.albums.is_some(), detail.scroll);
+    let art = detail
+        .cover
+        .as_ref()
+        .or_else(|| state.covers.get(&detail.art_id).map(|(_, cover)| cover));
+    Some((frame, art.cloned()))
 }
 
 pub(super) fn library_navigation(state: &Visual) -> bool {
@@ -230,9 +271,9 @@ fn page_rect(state: &Visual, x: i32, y: i32, w: i32, h: i32) -> RECT {
 }
 
 impl Native {
-    pub unsafe fn begin_detail(&self, title: &str, art_id: u64) {
+    pub unsafe fn begin_detail(&self, title: &str, art_id: u64, artist: bool) {
         let info = music::Collection::from_payload(&serde_json::Value::Null, title, Vec::new());
-        self.show_detail(info, art_id, &[], DetailPhase::Loading, false);
+        self.show_detail(info, art_id, &[], DetailPhase::Loading, artist);
     }
 
     pub unsafe fn fail_detail(&self, message: String) {
@@ -871,26 +912,53 @@ impl Native {
     }
 
     pub unsafe fn scroll_lyrics(&self, delta: i32) {
-        VISUAL.with_borrow_mut(|state| {
-            if !state.lyrics.is_empty() {
-                let anchor = state.lyric_scroll.or(state.lyric_active).unwrap_or(0);
-                let offset = if delta > 0 { -3 } else { 3 };
-                state.lyric_scroll = Some(
-                    anchor
-                        .saturating_add_signed(offset)
-                        .min(state.lyrics.len() - 1),
-                );
-                state.lyric_hover = None;
+        let previous = VISUAL.with_borrow_mut(|state| {
+            let before = lyric_anchor(state)?;
+            let delta = state.lyric_wheel + delta;
+            let notches = (delta / WHEEL_DELTA as i32).clamp(-7, 7);
+            state.lyric_wheel = delta % WHEEL_DELTA as i32;
+            if notches == 0 {
+                return None;
             }
+            state.lyric_scroll = Some(
+                before
+                    .saturating_add_signed((-notches * 3) as isize)
+                    .min(state.lyrics.len() - 1),
+            );
+            state.lyric_hover = None;
+            Some(before)
         });
-        SetTimer(self.window, LYRICS_FOLLOW_TIMER, 4000, None);
-        self.invalidate_lyrics_column();
+        if previous.is_some() {
+            animate_lyric_anchor(self.window, previous, Duration::from_millis(255));
+            SetTimer(self.window, LYRICS_FOLLOW_TIMER, 4000, None);
+            self.invalidate_lyrics_column();
+        }
     }
 
     pub unsafe fn follow_lyrics(&self) {
         KillTimer(self.window, LYRICS_FOLLOW_TIMER);
-        VISUAL.with_borrow_mut(|state| state.lyric_scroll = None);
+        let previous = VISUAL.with_borrow_mut(|state| {
+            let before = lyric_anchor(state);
+            state.lyric_scroll = None;
+            state.lyric_wheel = 0;
+            state.lyric_hover = None;
+            before
+        });
+        animate_lyric_anchor(self.window, previous, Duration::from_millis(340));
         self.invalidate_lyrics_column();
+    }
+
+    pub unsafe fn reset_lyric_follow(&self) {
+        KillTimer(self.window, LYRICS_FOLLOW_TIMER);
+        VISUAL.with_borrow_mut(|state| {
+            state.lyric_scroll = None;
+            state.lyric_wheel = 0;
+            state.lyric_hover = None;
+        });
+        lyric_follow::settle(self.window);
+        if self.show_lyrics {
+            self.invalidate_lyrics_column();
+        }
     }
 
     pub unsafe fn lyric_hit(&self, lp: LPARAM) -> Option<u64> {
@@ -973,18 +1041,22 @@ impl Native {
     }
 
     pub(super) unsafe fn invalidate_lyrics_column(&self) {
-        let rect = VISUAL.with_borrow(|state| {
-            let x = LyricsLayout::new(state.layout).lyrics_x;
-            page_rect(
-                state,
-                x - 12,
-                50,
-                state.layout.width - x + 12,
-                state.layout.height - 50,
-            )
-        });
-        InvalidateRect(self.window, &rect, 0);
+        invalidate_lyrics_column(self.window);
     }
+}
+
+pub(super) unsafe fn invalidate_lyrics_column(owner: HWND) {
+    let rect = VISUAL.with_borrow(|state| {
+        let x = LyricsLayout::new(state.layout).lyrics_x;
+        page_rect(
+            state,
+            x - 12,
+            50,
+            state.layout.width - x + 12,
+            state.layout.height - 50,
+        )
+    });
+    InvalidateRect(owner, &rect, 0);
 }
 
 fn album_hit(state: &Visual, point: (i32, i32)) -> Option<usize> {
@@ -1022,7 +1094,7 @@ fn detail_links(state: &Visual, y: i32) -> (RECT, RECT) {
     )
 }
 
-pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
+pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual, show_art: bool) {
     let Some(detail) = active_detail(state) else {
         return;
     };
@@ -1049,24 +1121,26 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
         p(g.footer - 25),
     );
     if detail.compact.is_none() {
-        let art = rect(g.main, page.intro, page.cover, page.cover);
-        if let Some(cover) = detail
-            .cover
-            .as_ref()
-            .or_else(|| state.covers.get(&detail.art_id).map(|(_, cover)| cover))
-        {
-            cover_image(hdc, cover, art, p(22));
-        } else {
-            rounded(hdc, art, p(22), CONTROL);
-            draw_mark(
-                hdc,
-                g.main + page.cover / 2,
-                page.intro + page.cover / 2,
-                34,
-                state.dpi,
-                "\u{e8d6}",
-                MUTED,
-            );
+        if show_art {
+            let art = rect(g.main, page.intro, page.cover, page.cover);
+            if let Some(cover) = detail
+                .cover
+                .as_ref()
+                .or_else(|| state.covers.get(&detail.art_id).map(|(_, cover)| cover))
+            {
+                cover_image(hdc, cover, art, p(22));
+            } else {
+                rounded(hdc, art, p(22), CONTROL);
+                draw_mark(
+                    hdc,
+                    g.main + page.cover / 2,
+                    page.intro + page.cover / 2,
+                    34,
+                    state.dpi,
+                    "\u{e8d6}",
+                    MUTED,
+                );
+            }
         }
         let remaining = g.right - page.info_x;
         let artist = detail.albums.is_some();
@@ -1400,11 +1474,48 @@ pub(super) fn lyrics_color(cover: Option<&Cover>) -> u32 {
 pub(super) struct LyricCache {
     size: (i32, i32),
     rows: HashMap<usize, LyricRow>,
+    line_height: i32,
 }
 
 impl LyricCache {
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.line_height = 0;
+    }
+
+    unsafe fn measure(&mut self, hdc: HDC, state: &Visual) {
+        let column = LyricsLayout::new(state.layout);
+        let width = ((column.lyrics_w - 10) * state.dpi / 96).max(1);
+        let size = (width, state.dpi);
+        if self.size != size {
+            self.clear();
+            self.size = size;
+        }
+        if self.line_height == 0 {
+            self.line_height = wrapped_height(hdc, "あ", state.large, width).max(1);
+        }
+    }
+
+    unsafe fn row(&mut self, hdc: HDC, state: &Visual, index: usize) -> &LyricRow {
+        self.rows
+            .entry(index)
+            .or_insert_with(|| layout_lyric_row(hdc, state, &state.lyrics[index], self.size.0))
+    }
+
+    unsafe fn resting_top(&mut self, hdc: HDC, state: &Visual, index: usize) -> i32 {
+        let base_height = self.line_height;
+        let row = self.row(hdc, state, index);
+        let focus = if let Some(ruby) = &row.ruby {
+            ruby.reading_height + ruby.text_height / 2
+        } else {
+            row.blocks[0] + base_height.min(row.blocks[1]) / 2
+        };
+        lyric_follow::curve::resting_top(
+            52 * state.dpi / 96,
+            state.layout.height * state.dpi / 96,
+            base_height + row_gap(state),
+            focus,
+        )
     }
 }
 
@@ -1521,6 +1632,10 @@ unsafe fn ruby_layout(
     })
 }
 
+fn row_gap(state: &Visual) -> i32 {
+    (17 * state.dpi / 96).max(1)
+}
+
 unsafe fn layout_lyric_row(hdc: HDC, state: &Visual, line: &LyricLine, width: i32) -> LyricRow {
     let reading = lyric_reading(state, line);
     let ruby = if !reading.is_empty() && !line.spans.is_empty() {
@@ -1528,7 +1643,7 @@ unsafe fn layout_lyric_row(hdc: HDC, state: &Visual, line: &LyricLine, width: i3
     } else {
         None
     };
-    let gap = (17 * state.dpi / 96).max(1);
+    let gap = row_gap(state);
     let translation = if state.lyric_translation {
         wrapped_height(hdc, &line.translation, state.bold, width)
     } else {
@@ -1558,42 +1673,102 @@ unsafe fn layout_lyric_row(hdc: HDC, state: &Visual, line: &LyricLine, width: i3
     }
 }
 
-unsafe fn lyric_rows(hdc: HDC, state: &Visual, cache: &mut LyricCache) -> Vec<(usize, i32)> {
-    if state.lyrics.is_empty() {
-        return Vec::new();
+pub(super) fn lyric_anchor(state: &Visual) -> Option<usize> {
+    (!state.lyrics.is_empty()).then(|| {
+        state
+            .lyric_scroll
+            .or(state.lyric_active)
+            .unwrap_or(0)
+            .min(state.lyrics.len() - 1)
+    })
+}
+
+pub(super) unsafe fn animate_lyric_anchor(
+    owner: HWND,
+    previous: Option<usize>,
+    duration: Duration,
+) {
+    if !client_motion_enabled()
+        || IsWindowVisible(owner) == 0
+        || IsIconic(owner) != 0
+        || lyrics_transition::running(owner)
+    {
+        lyric_follow::settle(owner);
+        return;
     }
-    let p = |n| n * state.dpi / 96;
-    let column = LyricsLayout::new(state.layout);
-    let width = p(column.lyrics_w - 10).max(1);
-    let size = (width, state.dpi);
-    if cache.size != size {
-        cache.clear();
-        cache.size = size;
-    }
-    let anchor = state
-        .lyric_scroll
-        .or(state.lyric_active)
-        .unwrap_or(0)
-        .min(state.lyrics.len() - 1);
-    let mut height = |index: usize| {
-        cache
-            .rows
-            .entry(index)
-            .or_insert_with(|| layout_lyric_row(hdc, state, &state.lyrics[index], width))
-            .height()
+    let Some(previous) = previous else {
+        lyric_follow::settle(owner);
+        return;
     };
-    let bottom = p(state.layout.height);
-    let top = p(52);
+    let dc = GetDC(owner);
+    if dc.is_null() {
+        lyric_follow::settle(owner);
+        return;
+    }
+    let move_to = VISUAL.with_borrow(|state| {
+        if !state.layout.lyrics || previous >= state.lyrics.len() {
+            return Some(None);
+        }
+        let Some(target) = lyric_anchor(state) else {
+            return Some(None);
+        };
+        if target == previous {
+            // Updating a highlighted line while manually scrolled shouldn't
+            // interrupt the user's existing scroll or move the viewport.
+            return None;
+        }
+        let mut cache = state.lyric_layout.borrow_mut();
+        cache.measure(dc, state);
+        let from = cache.resting_top(dc, state, previous);
+        let to = cache.resting_top(dc, state, target);
+        let height = (state.layout.height - 52) * state.dpi / 96;
+        let pixels = lyric_follow::curve::rebase_offset(
+            lyric_follow::offset(),
+            from,
+            to,
+            previous,
+            target,
+            height,
+            |i| cache.row(dc, state, i).height(),
+        );
+        Some(pixels.map(|pixels| {
+            (
+                pixels,
+                SIZE {
+                    cx: cache.size.0,
+                    cy: height,
+                },
+            )
+        }))
+    });
+    ReleaseDC(owner, dc);
+    match move_to {
+        Some(Some((pixels, size))) => lyric_follow::start(owner, pixels, size, duration),
+        Some(None) => lyric_follow::settle(owner),
+        None => (),
+    }
+}
+
+unsafe fn lyric_rows(hdc: HDC, state: &Visual, cache: &mut LyricCache) -> Vec<(usize, i32)> {
+    let Some(anchor) = lyric_anchor(state) else {
+        return Vec::new();
+    };
+    let p = |n| n * state.dpi / 96;
+    cache.measure(hdc, state);
+    let mut y = cache.resting_top(hdc, state, anchor) + lyric_follow::offset();
     let mut start = anchor;
-    let mut y = (bottom * 56 / 100).min(bottom - height(anchor)).max(top);
+    let top = p(52);
+    let bottom = p(state.layout.height);
     while start > 0 && y > top {
         start -= 1;
-        y -= height(start);
+        y -= cache.row(hdc, state, start).height();
     }
     let mut rows = Vec::new();
     for index in start..state.lyrics.len() {
-        let h = height(index);
-        rows.push((index, y));
+        let h = cache.row(hdc, state, index).height();
+        if y + h > top && y < bottom {
+            rows.push((index, y));
+        }
         y += h;
         if y >= bottom {
             break;
@@ -1656,65 +1831,70 @@ pub(super) unsafe fn paint_lyrics(hdc: HDC, state: &Visual, dirty: RECT) {
             );
         }
     }
-    let metadata_y = geometry.metadata_y();
-    let seek_y = geometry.seek_y();
     let highlight = rgb(255, 254, 253);
     let soft = rgb(218, 214, 222);
-    text(
-        hdc,
-        &state.now,
-        rect(x, metadata_y, size - 154, 28),
-        state.bold,
-        highlight,
-        0,
-    );
-    let artist = if state.album.is_empty() {
-        state.artist.clone()
-    } else {
-        format!("{} - {}", state.artist, state.album)
-    };
-    text(
-        hdc,
-        &artist,
-        rect(x, metadata_y + 27, size, 20),
-        state.font,
-        soft,
-        0,
-    );
-    draw_mark(
-        hdc,
-        x + size - 146,
-        metadata_y + 14,
-        15,
-        state.dpi,
-        "\u{e767}",
-        highlight,
-    );
-    text(
-        hdc,
-        &state.position,
-        rect(x, seek_y, 34, 20),
-        state.small,
-        soft,
-        0,
-    );
-    text(
-        hdc,
-        &state.duration,
-        rect(x + size - 38, seek_y, 38, 20),
-        state.small,
-        soft,
-        DT_RIGHT,
-    );
-    if !state.status.is_empty() {
+    if dirty.left < p(lyrics_x - 12) {
+        let metadata_y = geometry.metadata_y();
+        let seek_y = geometry.seek_y();
         text(
             hdc,
-            &state.status,
-            rect(x, geometry.playback_y() + 38, size, 23),
+            &state.now,
+            rect(x, metadata_y, size - 154, 28),
+            state.bold,
+            highlight,
+            0,
+        );
+        let artist = if state.album.is_empty() {
+            state.artist.clone()
+        } else {
+            format!("{} - {}", state.artist, state.album)
+        };
+        text(
+            hdc,
+            &artist,
+            rect(x, metadata_y + 27, size, 20),
+            state.font,
+            soft,
+            0,
+        );
+        draw_mark(
+            hdc,
+            x + size - 146,
+            metadata_y + 14,
+            15,
+            state.dpi,
+            "\u{e767}",
+            highlight,
+        );
+        text(
+            hdc,
+            &state.position,
+            rect(x, seek_y, 34, 20),
             state.small,
             soft,
             0,
         );
+        text(
+            hdc,
+            &state.duration,
+            rect(x + size - 38, seek_y, 38, 20),
+            state.small,
+            soft,
+            DT_RIGHT,
+        );
+        if !state.status.is_empty() {
+            text(
+                hdc,
+                &state.status,
+                rect(x, geometry.playback_y() + 38, size, 23),
+                state.small,
+                soft,
+                0,
+            );
+        }
+    }
+    if dirty.right <= p(lyrics_x - 12) || dirty.bottom <= p(52) {
+        return;
     }
     let clip = SaveDC(hdc);
     IntersectClipRect(
@@ -1826,4 +2006,94 @@ pub(super) unsafe fn paint_lyrics(hdc: HDC, state: &Visual, dirty: RECT) {
         }
     }
     RestoreDC(hdc, clip);
+}
+
+#[cfg(test)]
+mod lyric_tests {
+    use super::*;
+
+    #[test]
+    fn measured_wrapping_ruby_and_translation_use_the_same_highlight_band() {
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            assert!(!dc.is_null());
+            let font = GetStockObject(DEFAULT_GUI_FONT) as HFONT;
+            for (dpi, width, height) in [(96, 1104, 690), (144, 1152, 750), (192, 1440, 910)] {
+                let lyrics = (0..9)
+                    .map(|i| LyricLine {
+                        milliseconds: i * 3000,
+                        text: (if i == 4 {
+                            "風の先へ、小さな灯りが見える。"
+                        } else {
+                            "This wide sample tests several wrapped screen lines without clipping the highlight. "
+                        })
+                        .repeat(if i == 4 { 1 } else { 5 }),
+                        translation: "这里是自行编写的多行翻译样例。".repeat(4),
+                        reading: String::new(),
+                        kana: if i == 4 { "かぜのさきへ".into() } else { String::new() },
+                        japanese: i == 4,
+                        spans: if i == 4 {
+                            vec![music::LyricReadingSpan {
+                                text: "風の先へ".into(),
+                                kana: "かぜのさきへ".into(),
+                                romaji: "kaze no saki e".into(),
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                    })
+                    .collect();
+                let mut state = Visual {
+                    dpi,
+                    font,
+                    large: font,
+                    bold: font,
+                    lyric_reading: LyricReading::Kana,
+                    lyric_translation: true,
+                    lyric_active: Some(4),
+                    lyrics,
+                    layout: Geometry {
+                        width,
+                        height,
+                        main: 62,
+                        right: width - 62,
+                        footer: height - 64,
+                        lyrics: true,
+                    },
+                    ..Visual::default()
+                };
+                let mut cache = LyricCache::default();
+                let mut expected_targets = Vec::new();
+                for active in [4, 5] {
+                    state.lyric_active = Some(active);
+                    for translated in [true, false] {
+                        state.lyric_translation = translated;
+                        cache.clear();
+                        let rows = lyric_rows(dc, &state, &mut cache);
+                        let top = rows
+                            .iter()
+                            .find_map(|&(id, y)| (id == active).then_some(y))
+                            .unwrap();
+                        let row = &cache.rows[&active];
+                        assert_eq!(row.blocks[2] > 0, translated);
+                        let center = row.ruby.as_ref().map_or(
+                            row.blocks[0] + cache.line_height.min(row.blocks[1]) / 2,
+                            |ruby| ruby.reading_height + ruby.text_height / 2,
+                        );
+                        let focus = top + center;
+                        let expected = (state.layout.height * dpi / 96) / 2
+                            - cache.line_height
+                            - row_gap(&state);
+                        assert_eq!(focus, expected);
+                        expected_targets.push(focus);
+                        assert!(rows.windows(2).all(|w| {
+                            w[1].0 == w[0].0 + 1 && w[1].1 - w[0].1 == cache.rows[&w[0].0].height()
+                        }));
+                    }
+                }
+                assert!(expected_targets.windows(2).all(|w| w[0] == w[1]));
+            }
+            DeleteDC(dc);
+        }
+    }
 }

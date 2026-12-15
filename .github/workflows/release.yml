@@ -57,17 +57,17 @@ jobs:
         with:
           name: windows-x64
           path: publish
-      - name: Verify the two independent ZIPs
+      - name: Verify the standalone Windows executable and independent source ZIP
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import hashlib, os, re, struct, subprocess, tomllib, zipfile
+          import hashlib, os, re, shutil, struct, subprocess, tomllib, zipfile
           from pathlib import Path
           version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
           assert re.fullmatch(r"\d+\.\d+\.\d+", version)
           tag = "v" + version
-          app = f"Kumori-Music-{tag}-Windows-x64.zip"
+          app = f"Kumori-Music-{tag}-Windows-x64.exe"
           src = f"Kumori-Music-{tag}-Source.zip"
           exe = Path("publish/Kumori Music.exe")
           data = exe.read_bytes()
@@ -76,10 +76,15 @@ jobs:
           assert struct.unpack_from("<H", data, offset + 92)[0] == 2
           assert version.encode("utf-16le") in data
           assert b"Kumori Music | Windows x64 | default features" in data
-          with zipfile.ZipFile(app, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-              z.write(exe, exe.name)
-          with zipfile.ZipFile(app) as z:
-              assert z.namelist() == [exe.name] and z.read(exe.name) == data
+          assert list(exe.parent.iterdir()) == [exe]
+          assert struct.pack("<IIIIII", 0xFEEF04BD, 0x10000,
+                             (a := [int(n) for n in version.split(".")])[0] << 16 | a[1],
+                             a[2] << 16, a[0] << 16 | a[1], a[2] << 16) in data
+          for license_path in ("assets/THIRD-PARTY-NOTICES.txt", "assets/WanaKana-LICENSE.txt",
+                               "assets/YesPlayMusic-LICENSE.txt", "assets/fonts/OFL.txt"):
+              assert Path(license_path).read_bytes() in data, license_path
+          shutil.copyfile(exe, app)
+          assert Path(app).read_bytes() == data
           prefix = f"kumori-music-{version}/"
           subprocess.run(["git", "archive", "--format=zip", f"--prefix={prefix}", "-o", src, "HEAD"], check=True)
           files = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "HEAD"]).decode().splitlines()

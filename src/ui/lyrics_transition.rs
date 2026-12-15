@@ -8,7 +8,7 @@ use windows_sys::Win32::{
     Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo},
     System::Threading::{
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
-        TIMER_ALL_ACCESS,
+        TIMER_ALL_ACCESS, WaitForMultipleObjects,
     },
 };
 const OPEN: Duration = Duration::from_millis(290);
@@ -191,6 +191,10 @@ fn next_delay(elapsed: Duration, interval: Duration, total: Duration) -> Duratio
     Duration::from_nanos(deadline.saturating_sub(now) as u64)
 }
 
+pub(super) fn running(owner: HWND) -> bool {
+    SHEET.with_borrow(|slot| slot.as_ref().is_some_and(|sheet| sheet.owner == owner))
+}
+
 fn active_timer() -> Option<HANDLE> {
     SHEET.with_borrow(|slot| {
         slot.as_ref()
@@ -204,13 +208,19 @@ pub(in crate::ui) unsafe fn next_message(owner: HWND, message: &mut MSG) -> bool
             active_timer(),
             page_transition::timer_handle(),
             cover_transition::timer_handle(),
+            lyric_follow::timer_handle(),
         ]
     };
-    let handlers: [unsafe fn(HWND); 3] = [tick, page_transition::tick, cover_transition::tick];
+    let handlers: [unsafe fn(HWND); 4] = [
+        tick,
+        page_transition::tick,
+        cover_transition::tick,
+        lyric_follow::tick,
+    ];
     loop {
         let current = timer_set();
-        let mut handles = [null_mut(); 3];
-        let mut jobs = [0usize; 3];
+        let mut handles = [null_mut(); 4];
+        let mut jobs = [0usize; 4];
         let mut count = 0;
         for (i, active) in current.into_iter().enumerate() {
             if let Some(handle) = active {
@@ -221,6 +231,17 @@ pub(in crate::ui) unsafe fn next_message(owner: HWND, message: &mut MSG) -> bool
         }
         if count == 0 {
             return GetMessageW(message, null_mut(), 0, 0) > 0;
+        }
+        // Coalesce overdue graphics work with one ready input/network message.
+        // A stream of cover image completions must not starve a signaled
+        // display timer; input still gets its turn after each frame.
+        let due = WaitForMultipleObjects(count as u32, handles.as_ptr(), 0, 0);
+        if due < WAIT_OBJECT_0 + count as u32 {
+            handlers[jobs[(due - WAIT_OBJECT_0) as usize]](owner);
+            if PeekMessageW(message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                return message.message != WM_QUIT;
+            }
+            continue;
         }
         if PeekMessageW(message, null_mut(), 0, 0, PM_REMOVE) != 0 {
             return message.message != WM_QUIT;
@@ -241,6 +262,7 @@ pub(in crate::ui) unsafe fn next_message(owner: HWND, message: &mut MSG) -> bool
                 cancel(owner);
                 page_transition::cancel(owner);
                 cover_transition::cancel(owner);
+                lyric_follow::settle(owner);
             }
             result if result < WAIT_OBJECT_0 + count as u32 => {
                 handlers[jobs[(result - WAIT_OBJECT_0) as usize]](owner);
