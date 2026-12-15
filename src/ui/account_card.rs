@@ -284,7 +284,7 @@ pub(super) unsafe fn draw_button(dc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual)
     }
     let rect = draw.rcItem;
     let p = |v| v * state.dpi / 96;
-    let hover = POINTER.get() == draw.hwndItem;
+    let hover = button_hovered(draw.hwndItem);
     let pressed = draw.itemState & ODS_SELECTED != 0;
     let disabled = draw.itemState & ODS_DISABLED != 0;
     let current = (id == PHONE && state.auth_method == LoginMethod::Phone)

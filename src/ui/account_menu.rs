@@ -497,7 +497,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let p = |v| menu.px(v);
             let focus = item.enabled && draw.itemState & ODS_FOCUS != 0 && menu.keyboard;
             let pressed = item.enabled && draw.itemState & ODS_SELECTED != 0;
-            let hover = item.enabled && POINTER.get() == draw.hwndItem;
+            let hover = item.enabled && button_hovered(draw.hwndItem);
             let mid = (r.bottom - r.top) / 2;
             VISUAL.with_borrow(|state| {
                 fill(draw.hDC, &r, PANEL);

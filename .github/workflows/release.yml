@@ -5,7 +5,7 @@ name: Windows release
 on:
   push:
     branches: [main]
-    paths: [Cargo.toml, .github/workflows/release.yml]
+    paths: [Cargo.toml, Cargo.lock, build.rs, "src/**", "assets/**", .github/workflows/release.yml]
 permissions:
   contents: read
 concurrency:

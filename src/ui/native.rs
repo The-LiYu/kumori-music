@@ -2622,6 +2622,29 @@ fn press_amount(draw: &DRAWITEMSTRUCT) -> f32 {
         .map_or(0.0, |(_, start)| visual_metrics::release(start.elapsed()))
 }
 
+fn button_hovered(hwnd: HWND) -> bool {
+    // A null pointer means "no hovered control", not a match for an
+    // offscreen owner-draw pass that has no associated window.
+    !hwnd.is_null() && POINTER.get() == hwnd
+}
+
+#[cfg(test)]
+#[test]
+fn hover_requires_a_live_target_and_resets_on_leave() {
+    let mut controls = [0u8; 2];
+    let first = std::ptr::from_mut(&mut controls[0]).cast();
+    let second = std::ptr::from_mut(&mut controls[1]).cast();
+    let previous = POINTER.replace(null_mut());
+    assert!(!button_hovered(null_mut()));
+    assert!(!button_hovered(first));
+    POINTER.set(first);
+    assert!(button_hovered(first));
+    assert!(!button_hovered(second));
+    POINTER.set(null_mut());
+    assert!(!button_hovered(first));
+    POINTER.set(previous);
+}
+
 pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
     let id = draw.CtlID as i32;
     if draw.CtlType != ODT_BUTTON {
@@ -2658,7 +2681,7 @@ unsafe fn draw_button_contents(draw: &DRAWITEMSTRUCT, id: i32, hdc: HDC) {
             matches!(id, TOGGLE | AUTH_SUBMIT) || (id == FIND && state.view == View::Online);
         let disabled = draw.itemState & ODS_DISABLED != 0;
         let pressed = draw.itemState & ODS_SELECTED != 0;
-        let hovering = POINTER.with(|slot| slot.get() == draw.hwndItem);
+        let hovering = button_hovered(draw.hwndItem);
         let surface = if nav {
             SIDEBAR
         } else if id >= PREVIOUS && id <= MODE {
@@ -2747,7 +2770,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
     if id == LOCATE_TRACK {
         let rect = draw.rcItem;
         let p = |n: i32| (n * state.dpi / 96).max(1);
-        let hovered = POINTER.with(|pointer| pointer.get() == draw.hwndItem);
+        let hovered = button_hovered(draw.hwndItem);
         let pressed = draw.itemState & ODS_SELECTED != 0;
         fill(hdc, &rect, BG);
         let surface = if pressed {
@@ -2773,7 +2796,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
     }
     if let Some(index) = SEARCH_TABS.iter().position(|&tab| tab == id) {
         let rect = draw.rcItem;
-        let hovered = POINTER.with(|pointer| pointer.get() == draw.hwndItem);
+        let hovered = button_hovered(draw.hwndItem);
         let kind = index.checked_sub(1).map(|i| crate::ui::search::KINDS[i]);
         let current = search_native::active_tab(state) == kind;
         fill(hdc, &rect, CONTROL);
@@ -2841,7 +2864,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
         BG
     };
     fill(hdc, &rect, surface);
-    let hovered = POINTER.with(|pointer| pointer.get() == draw.hwndItem);
+    let hovered = button_hovered(draw.hwndItem);
     if id == DETAIL_PLAY {
         let color = if PALETTE.with(|p| p.get().0) {
             rgb(255, 231, 242)
