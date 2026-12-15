@@ -13,6 +13,17 @@ pub(crate) fn release(elapsed: Duration) -> f32 {
     (1.0 - elapsed.as_secs_f32() / 0.16).max(0.0).powi(3)
 }
 
+/// Finite, zero-bounce critical response. Ease in the first few milliseconds
+/// to keep a long shared-element move visually anchored on a 60Hz display.
+pub(crate) fn spring(elapsed: Duration, duration: Duration) -> f64 {
+    if elapsed >= duration {
+        return 1.0;
+    }
+    let t = elapsed.as_secs_f64() / duration.as_secs_f64();
+    let response = |x: f64| 1.0 - (1.0 + x) * (-x).exp();
+    response(8.0 * t.powf(1.40)) / response(8.0)
+}
+
 /// The outgoing surface crossfades without relocating any controls.
 pub(crate) fn page_opacity(elapsed: Duration) -> u8 {
     let t = (elapsed.as_secs_f32() / 0.210).clamp(0.0, 1.0);
@@ -22,6 +33,21 @@ pub(crate) fn page_opacity(elapsed: Duration) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn critical_spring_starts_and_stops_without_overshoot() {
+        let total = Duration::from_millis(285);
+        assert_eq!(spring(Duration::ZERO, total), 0.0);
+        assert_eq!(spring(total, total), 1.0);
+        assert_eq!(spring(total * 2, total), 1.0);
+        let mut before = 0.0;
+        for ms in 0..=305 {
+            let next = spring(Duration::from_millis(ms), total);
+            assert!((before..=1.0).contains(&next));
+            before = next;
+        }
+        assert!(spring(Duration::from_millis(16), total) < 0.013);
+    }
 
     #[test]
     fn page_fade_settles_monotonically_even_with_dropped_ticks() {

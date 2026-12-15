@@ -37,10 +37,7 @@ pub(super) fn interpolate(from: Frame, to: Frame, elapsed: Duration) -> Frame {
     if elapsed >= DURATION {
         return to;
     }
-    // Zero starting and ending velocity keep a 600px move from looking like
-    // a jump on the first compositor tick (or snapping at the landing slot).
-    let t = elapsed.as_secs_f64() / DURATION.as_secs_f64();
-    let progress = t * t * (3.0 - 2.0 * t);
+    let progress = super::visual_metrics::spring(elapsed, DURATION);
     let lerp = |a, b| (f64::from(a) + f64::from(b - a) * progress).round() as i32;
     Frame {
         edges: std::array::from_fn(|i| lerp(from.edges[i], to.edges[i])),

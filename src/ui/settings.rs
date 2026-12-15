@@ -299,6 +299,11 @@ impl Sheet {
                     199,
                     [
                         (
+                            "玫红",
+                            Setting::Accent(Accent::Rose),
+                            p.accent == Accent::Rose,
+                        ),
+                        (
                             "薄荷",
                             Setting::Accent(Accent::Mint),
                             p.accent == Accent::Mint,
@@ -462,11 +467,11 @@ fn tint(dark: u32, light: u32) -> u32 {
 }
 
 fn card_color() -> u32 {
-    tint(rgb(41, 41, 43), rgb(242, 243, 246))
+    PANEL
 }
 
 fn rose() -> u32 {
-    tint(PINK, rgb(155, 37, 88))
+    ACCENT
 }
 
 fn page_rect([x, y, width, height]: [i32; 4]) -> RECT {
@@ -910,6 +915,8 @@ unsafe fn paint(hwnd: HWND) {
     let [body, title, small] = FONTS.get();
     buffer_paint(dc, ps.rcPaint, |dc| {
         fill(dc, &ps.rcPaint, BG);
+        fill(dc, &rect([0, 0, 178, HEIGHT]), SIDEBAR);
+        fill(dc, &rect([177, 0, 1, HEIGHT]), BORDER);
         rounded(dc, page_rect(CARD), px(CORNER * 2), card_color());
         text(dc, "设置", rect([32, 21, 134, 44]), title, TEXT, 0);
         text(
@@ -958,7 +965,7 @@ unsafe fn paint_button(draw: &DRAWITEMSTRUCT) {
         return;
     };
     let nav = matches!(item.action, Action::Tab(_));
-    let base = if nav { BG } else { card_color() };
+    let base = if nav { SIDEBAR } else { card_color() };
     let pressed = draw.itemState & ODS_SELECTED != 0;
     let focused = draw.itemState & ODS_FOCUS != 0 && draw.itemState & ODS_NOFOCUSRECT == 0;
     let bg = if pressed {

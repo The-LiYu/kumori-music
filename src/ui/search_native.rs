@@ -2,10 +2,8 @@ use super::*;
 use crate::ui::search::{self, Batch, SearchHit, SearchState};
 use std::collections::HashSet;
 
-const TOP: i32 = 226;
-pub(super) const FIELD_Y: i32 = 120;
-pub(super) const FIELD_H: i32 = 40;
-pub(super) const TABS_Y: i32 = 174;
+const TOP: i32 = 164;
+pub(super) const TABS_Y: i32 = 119;
 
 #[derive(Default)]
 pub(super) struct SearchVisual {
@@ -79,15 +77,18 @@ impl SearchVisual {
                     y += 60;
                 }
             } else {
-                let columns = 5;
-                let gap = 22;
-                let w = (room - 11 - gap * (columns as i32 - 1)) / columns as i32;
-                let art = match kind {
-                    SearchType::Artist => artist_cards::artwork_size(w),
-                    _ => w,
+                let artist = kind == SearchType::Artist;
+                let columns = if artist {
+                    let count = artist_cards::columns(room - 11);
+                    (if combined { count.min(5) } else { count }) as usize
+                } else {
+                    5
                 };
-                let h = if kind == SearchType::Artist {
-                    artist_cards::card_height(w)
+                let gap = artist_cards::GAP;
+                let w = ((room - 11 - gap * (columns as i32 - 1)) / columns as i32).max(1);
+                let art = w;
+                let h = if artist {
+                    artist_cards::card_height(w, true)
                 } else {
                     art + 53
                 };
@@ -400,12 +401,6 @@ pub(super) unsafe fn paint_search(hdc: HDC, state: &Visual) {
     );
     rounded(
         hdc,
-        rect(state, g.main, FIELD_Y, g.right - g.main, FIELD_H),
-        p(34),
-        CONTROL,
-    );
-    rounded(
-        hdc,
         rect(state, g.main, TABS_Y, g.right - g.main, 34),
         p(28),
         CONTROL,
@@ -594,7 +589,22 @@ unsafe fn paint_result(hdc: HDC, state: &Visual, item: Item) {
         return;
     }
     if kind == SearchType::Artist {
-        artist_cards::paint_card(hdc, state, &track.name, cover, [x, y, w], hovered);
+        let emphasis = if search.focus == Some(SearchHit::Track(kind, index, false)) {
+            artist_cards::Emphasis::Focus
+        } else if hovered {
+            artist_cards::Emphasis::Hover
+        } else {
+            artist_cards::Emphasis::None
+        };
+        artist_cards::paint_card(
+            hdc,
+            state,
+            &track.name,
+            cover,
+            [x, y, w],
+            Some("艺人"),
+            emphasis,
+        );
         return;
     }
     let artwork = rect(state, x, y, w, art);

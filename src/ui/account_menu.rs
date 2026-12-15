@@ -64,13 +64,17 @@ impl Popup {
 
     fn opacity(self) -> (f64, bool) {
         let target = if self.closing { 0.0 } else { 1.0 };
-        let duration = if self.closing { 0.12 } else { 0.18 } * (target - self.from).abs();
-        let time = self.started.elapsed().as_secs_f64();
+        let duration = Duration::from_secs_f64(
+            if self.closing { 0.15 } else { 0.23 } * (target - self.from).abs(),
+        );
+        let time = self.started.elapsed();
         if !self.motion || time >= duration {
             return (target, true);
         }
-        let eased = 1.0 - (1.0 - time / duration).powi(3);
-        (self.from + (target - self.from) * eased, false)
+        (
+            self.from + (target - self.from) * visual_metrics::spring(time, duration),
+            false,
+        )
     }
 }
 
@@ -172,7 +176,7 @@ pub(super) unsafe fn open(
         );
     }
     let motion = client_motion_enabled();
-    let start_y = if motion { top - direction * p(5) } else { top };
+    let start_y = if motion { top - direction * p(8) } else { top };
     let hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         CLASS,
@@ -246,23 +250,29 @@ pub(super) unsafe fn open(
         y += row_height;
     }
 
-    // Seed alpha before showing: no rectangle flashes when the popup opens.
-    SetLayeredWindowAttributes(hwnd, 0, if menu.motion { 12 } else { 255 }, LWA_ALPHA);
+    // Keep even the reduced-motion path transparent until every real child
+    // button has painted into the redirection surface.
+    if SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) == 0 {
+        DestroyWindow(hwnd);
+        return;
+    }
     ShowWindow(hwnd, SW_SHOW);
     if let Some(id) = first {
         SetFocus(GetDlgItem(hwnd, id));
     }
-    if menu.motion && SetTimer(hwnd, FRAME, 15, None) == 0 {
-        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-        SetWindowPos(
-            hwnd,
-            null_mut(),
-            left,
-            top,
-            0,
-            0,
-            SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+    RedrawWindow(
+        hwnd,
+        null(),
+        null_mut(),
+        RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+    );
+    let menu = Popup {
+        started: Instant::now(),
+        ..menu
+    };
+    POPUP.set(Some(menu));
+    if !menu.motion || SetTimer(hwnd, FRAME, 12, None) == 0 {
+        paint_frame(menu, 1.0);
     }
 }
 
@@ -279,7 +289,7 @@ unsafe fn close(mut menu: Popup, command: i32, restore: bool) {
     // Respect a setting change while the menu is still open.
     menu.motion &= client_motion_enabled();
     POPUP.set(Some(menu));
-    if !menu.motion || from < 0.05 || SetTimer(menu.hwnd, FRAME, 15, None) == 0 {
+    if !menu.motion || from < 0.05 || SetTimer(menu.hwnd, FRAME, 12, None) == 0 {
         finish(menu);
     }
 }
@@ -392,7 +402,7 @@ pub(in crate::ui) unsafe fn settle_motion() {
 
 unsafe fn paint_frame(menu: Popup, opacity: f64) {
     SetLayeredWindowAttributes(menu.hwnd, 0, (opacity * 255.0).round() as u8, LWA_ALPHA);
-    let displacement = (f64::from(menu.px(5)) * (1.0 - opacity)).round() as i32;
+    let displacement = (f64::from(menu.px(8)) * (1.0 - opacity)).round() as i32;
     SetWindowPos(
         menu.hwnd,
         null_mut(),
@@ -438,7 +448,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     right: client.right - 1,
                     bottom: client.bottom - 1,
                 };
-                rounded(dc, inner, p(19), PANEL);
+                rounded(dc, inner, p(19), MENU_SURFACE);
                 VISUAL.with_borrow(|state| {
                     text(
                         dc,
@@ -490,7 +500,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let hover = item.enabled && POINTER.get() == draw.hwndItem;
             let mid = (r.bottom - r.top) / 2;
             VISUAL.with_borrow(|state| {
-                fill(draw.hDC, &r, PANEL);
+                fill(draw.hDC, &r, MENU_SURFACE);
                 if focus || hover || pressed {
                     rounded(draw.hDC, r, p(12), if pressed { SELECTED } else { CONTROL });
                 }

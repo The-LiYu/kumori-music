@@ -131,6 +131,7 @@ pub enum Appearance {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Accent {
     #[default]
+    Rose,
     Mint,
     Sunset,
     Ocean,

@@ -53,7 +53,6 @@ const QR_TIMER: usize = 2;
 const QR_POLL_MS: u32 = 2300;
 const LYRICS_FOLLOW_TIMER: usize = 4;
 const GALLERY_RETRY_TIMER: usize = 5;
-const DETAIL_REVEAL_TIMER: usize = 10;
 const POPUP_ONLINE_FIRST: i32 = 400;
 const POPUP_DETAIL_FIRST: i32 = 430;
 // Home covers expose Daily and Radio. The Library bar already exposes
@@ -649,7 +648,8 @@ impl App {
         self.ui
             .rows(track_rows, selected, title, empty, self.screen);
         self.request_detail_thumbnails();
-        self.ui.back_available(self.back.is_some());
+        self.ui
+            .back_available(self.back.is_some() || self.gallery_cover_back.is_some());
         self.refresh_detail_likes();
         if self.screen.gallery() {
             self.render_sections();
@@ -744,7 +744,13 @@ impl App {
             let anchor = (!forward && self.screen == View::Online)
                 .then(|| self.gallery_cover_back.take())
                 .flatten()
-                .filter(|anchor| anchor.view == screen);
+                .filter(|anchor| {
+                    anchor.view == screen
+                        && self
+                            .collection
+                            .as_ref()
+                            .is_none_or(|origin| *origin == anchor.origin)
+                });
             if let Some(anchor) = &anchor {
                 self.ui.begin_return_cover(anchor);
             }
@@ -928,6 +934,7 @@ impl App {
             }
             self.open_collection(origin, title);
             self.gallery_cover_back = anchor;
+            self.ui.back_available(self.gallery_cover_back.is_some());
             self.play_on_arrival = play;
         } else {
             self.view(View::Online);
@@ -1010,7 +1017,6 @@ impl App {
         self.detail_cover_url = None;
         self.detail_thumbnails_pending.clear();
         self.saved_detail_scroll = None;
-        self.gallery_cover_back = None;
         self.collection_loading = false;
         self.locate_pending = None;
     }
@@ -1043,9 +1049,8 @@ impl App {
     }
 
     unsafe fn open_collection(&mut self, origin: Origin, title: String) {
-        if self.screen == View::Online {
-            self.ui.begin_page_transition();
-        }
+        self.ui.begin_page_transition();
+        page_transition::hold_for_content(self.ui.window);
         self.reset_collection_request();
         self.feed = None;
         self.playlist = match origin {
@@ -1059,7 +1064,8 @@ impl App {
         self.online.clear();
         self.online_title.clone_from(&title);
         self.play_on_arrival = false;
-        self.ui.begin_detail(&title, art_id);
+        self.ui
+            .begin_detail(&title, art_id, matches!(origin, Origin::Artist(_)));
         if self.screen == View::Online {
             self.rebuild(None);
         } else {
@@ -1297,13 +1303,11 @@ impl App {
                     self.set_status("登录后即可使用此功能。");
                     return;
                 }
-                if self.screen == View::Online
-                    && (self.feed != Some(feed) || self.collection.is_some())
-                {
-                    self.ui.begin_page_transition();
-                }
+                self.ui.begin_page_transition();
+                page_transition::hold_for_content(self.ui.window);
                 let session = self.session.clone();
                 self.back = None;
+                self.gallery_cover_back = None;
                 self.playlist = None;
                 self.feed = Some(feed);
                 self.online.clear();
@@ -2240,6 +2244,14 @@ impl App {
                 {
                     match result {
                         Ok(mut collection) => {
+                            if self.screen == View::Online
+                                && matches!(origin, Origin::Artist(_))
+                                && !page_transition::running(self.ui.window)
+                            {
+                                // A slow request may outlast the bounded loading hold.
+                                // Replace its placeholder through a complete frame too.
+                                self.ui.begin_page_transition();
+                            }
                             self.online = std::mem::take(&mut collection.tracks);
                             self.online_title.clone_from(&collection.title);
                             self.detail_cover_url.clone_from(&collection.art);
@@ -2272,6 +2284,8 @@ impl App {
                         }
                         Err(error) => self.ui.fail_detail(error),
                     }
+                    page_transition::content_ready(self.ui.window);
+                    cover_transition::content_ready(self.ui.window);
                 }
                 Work::DetailCover(epoch, cover)
                     if epoch == self.search_generation && !self.suspended =>
@@ -2343,6 +2357,9 @@ impl App {
                     }
                 }
                 Work::Search(generation, result) if generation == self.search_generation => {
+                    if self.followed_artist_view() && !page_transition::running(self.ui.window) {
+                        self.ui.begin_page_transition();
+                    }
                     match result {
                         Ok((title, tracks)) => {
                             self.online = tracks;
@@ -2372,6 +2389,7 @@ impl App {
                         }
                         Err(error) => self.set_status(error),
                     }
+                    page_transition::content_ready(self.ui.window);
                 }
                 Work::Audio(generation, result) if generation == self.generation => {
                     self.pending = None;
@@ -2824,6 +2842,8 @@ impl App {
                     self.online = tracks;
                     self.set_status("");
                     self.rebuild(None);
+                } else if self.gallery_cover_back.is_some() {
+                    self.step_navigation(false);
                 }
             }
             ADD_FILES => {
@@ -2924,7 +2944,6 @@ impl App {
                     page_transition::cancel(self.ui.window);
                     lyrics_transition::cancel(self.ui.window);
                     cover_transition::cancel(self.ui.window);
-                    self.ui.stop_detail_reveal();
                     native::stop_button_motion();
                     native::account_menu::settle_motion();
                     settings::settle_motion();
@@ -3398,7 +3417,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_COMMAND
                 if lp == 0
                     && matches!(
-                        wp as i32, ACCOUNT | SETTINGS | AUTH_LOGOUT | TRAY_QUIT
+                        wp as i32, ACCOUNT | SETTINGS | AUTH_LOGOUT | TRAY_QUIT | NAV_BACK | NAV_FORWARD
                             | POPUP_ONLINE_FIRST..=POPUP_CREATE_PLAYLIST
                             | POPUP_DETAIL_FIRST..=POPUP_DETAIL_LAST
                             | POPUP_HEART_MODE
@@ -3540,13 +3559,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         app.open_followed_artist(id);
                     }
                 } else {
-                    let step = match wp as u16 {
-                        VK_LEFT => -1,
-                        VK_RIGHT => 1,
-                        VK_UP => -5,
-                        _ => 5,
-                    };
-                    app.ui.artist_move_focus(step);
+                    app.ui.artist_move_focus(wp as u16);
                     app.request_gallery_covers();
                 }
             }
@@ -3650,7 +3663,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_TIMER if wp == LYRICS_FOLLOW_TIMER => app.ui.follow_lyrics(),
             WM_TIMER if wp == QR_TIMER => app.check_qr(),
             WM_TIMER if wp == GALLERY_RETRY_TIMER => app.request_gallery_covers(),
-            WM_TIMER if wp == DETAIL_REVEAL_TIMER => app.ui.tick_detail_reveal(),
             WM_HOTKEY if (HOTKEY_BASE..HOTKEY_BASE + 7).contains(&(wp as i32)) => {
                 app.keyboard_action(wp - HOTKEY_BASE as usize)
             }
@@ -3789,6 +3801,18 @@ pub fn run() {
                 continue;
             }
             if settings::dispatch(&message) {
+                continue;
+            }
+            if message.message == WM_SYSKEYDOWN
+                && message.lParam & (1 << 29) != 0
+                && matches!(message.wParam as u16, VK_LEFT | VK_RIGHT)
+            {
+                let id = if message.wParam as u16 == VK_LEFT {
+                    NAV_BACK
+                } else {
+                    NAV_FORWARD
+                };
+                SendMessageW(hwnd, WM_COMMAND, id as WPARAM, 0);
                 continue;
             }
             if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) && local_shortcut(&message) {

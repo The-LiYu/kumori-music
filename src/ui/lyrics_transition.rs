@@ -102,10 +102,10 @@ thread_local! {
     static REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
-struct FrameTimer(HANDLE);
+pub(super) struct FrameTimer(pub(super) HANDLE);
 
 impl FrameTimer {
-    unsafe fn new() -> Option<Self> {
+    pub(super) unsafe fn new() -> Option<Self> {
         let mut timer = CreateWaitableTimerExW(
             null(),
             null(),
@@ -119,7 +119,7 @@ impl FrameTimer {
         (!timer.is_null()).then_some(Self(timer))
     }
 
-    unsafe fn arm(&self, delay: Duration) -> bool {
+    pub(super) unsafe fn arm(&self, delay: Duration) -> bool {
         // Positive Win32 values mean wall time. A negative 100ns interval
         // keeps the clock relative and unaffected by wall-clock changes.
         let due = -(delay.as_nanos().div_ceil(100).max(1) as i64);
@@ -153,7 +153,7 @@ fn frame_interval(monitor_hz: f64, compositor_hz: f64) -> Duration {
     Duration::from_secs_f64(1.0 / hz)
 }
 
-unsafe fn display_interval(owner: HWND) -> Duration {
+pub(super) unsafe fn display_interval(owner: HWND) -> Duration {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     let monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
@@ -199,23 +199,52 @@ fn active_timer() -> Option<HANDLE> {
 }
 
 pub(in crate::ui) unsafe fn next_message(owner: HWND, message: &mut MSG) -> bool {
+    let timer_set = || {
+        [
+            active_timer(),
+            page_transition::timer_handle(),
+            cover_transition::timer_handle(),
+        ]
+    };
+    let handlers: [unsafe fn(HWND); 3] = [tick, page_transition::tick, cover_transition::tick];
     loop {
-        let Some(timer) = active_timer() else {
-            // The ordinary UI stays on the normal blocking message pump when
-            // no lyric animation exists. No polling and no permanent timer.
+        let current = timer_set();
+        let mut handles = [null_mut(); 3];
+        let mut jobs = [0usize; 3];
+        let mut count = 0;
+        for (i, active) in current.into_iter().enumerate() {
+            if let Some(handle) = active {
+                handles[count] = handle;
+                jobs[count] = i;
+                count += 1;
+            }
+        }
+        if count == 0 {
             return GetMessageW(message, null_mut(), 0, 0) > 0;
-        };
+        }
         if PeekMessageW(message, null_mut(), 0, 0, PM_REMOVE) != 0 {
             return message.message != WM_QUIT;
         }
-        // PeekMessage may have dispatched a sent message (close, minimize,
-        // DPI change); reacquire the handle on the next iteration if lost.
-        if active_timer() != Some(timer) {
+        // The peek also dispatches sent messages, which may retire a scene
+        // or change monitor. Never enter a wait with an obsolete handle.
+        if timer_set() != current {
             continue;
         }
-        match MsgWaitForMultipleObjectsEx(1, &timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) {
-            WAIT_OBJECT_0 => tick(owner),
-            WAIT_FAILED => cancel(owner),
+        match MsgWaitForMultipleObjectsEx(
+            count as u32,
+            handles.as_ptr(),
+            INFINITE,
+            QS_ALLINPUT,
+            MWMO_INPUTAVAILABLE,
+        ) {
+            WAIT_FAILED => {
+                cancel(owner);
+                page_transition::cancel(owner);
+                cover_transition::cancel(owner);
+            }
+            result if result < WAIT_OBJECT_0 + count as u32 => {
+                handlers[jobs[(result - WAIT_OBJECT_0) as usize]](owner);
+            }
             _ => {}
         }
     }
