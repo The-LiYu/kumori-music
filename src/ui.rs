@@ -78,7 +78,6 @@ const SAVE_ROW: i32 = 126;
 const ONLINE_MENU: i32 = 127;
 const SEARCH_CLEAR: i32 = 182;
 const SEARCH_TABS: [i32; 5] = [183, 184, 185, 186, 187];
-const BACK: i32 = 128;
 const PREVIOUS: i32 = 130;
 const TOGGLE: i32 = 131;
 const NEXT: i32 = 132;
@@ -395,6 +394,10 @@ struct App {
     auto_skip: usize,
 }
 
+fn can_navigate_back(online: bool, history: bool, linked: bool, previous_feed: bool) -> bool {
+    history || (online && (linked || previous_feed))
+}
+
 impl App {
     unsafe fn new(window: HWND) -> Self {
         let state_file = music::data_path();
@@ -648,8 +651,7 @@ impl App {
         self.ui
             .rows(track_rows, selected, title, empty, self.screen);
         self.request_detail_thumbnails();
-        self.ui
-            .back_available(self.back.is_some() || self.gallery_cover_back.is_some());
+        self.refresh_navigation();
         self.refresh_detail_likes();
         if self.screen.gallery() {
             self.render_sections();
@@ -694,8 +696,7 @@ impl App {
         self.locate_pending = None;
         self.gallery_retry.clear();
         KillTimer(self.ui.window, GALLERY_RETRY_TIMER);
-        self.ui
-            .navigation(!self.past.is_empty(), !self.forward.is_empty());
+        self.refresh_navigation();
         self.filter.clear();
         self.ui.clear_query();
         if screen == View::Search {
@@ -721,6 +722,18 @@ impl App {
         }
     }
 
+    unsafe fn refresh_navigation(&self) {
+        self.ui.navigation(
+            can_navigate_back(
+                self.screen == View::Online,
+                !self.past.is_empty(),
+                !self.linked_back.is_empty(),
+                self.back.is_some(),
+            ),
+            !self.forward.is_empty(),
+        );
+    }
+
     unsafe fn step_navigation(&mut self, forward: bool) {
         if !forward
             && self.screen == View::Online
@@ -730,8 +743,20 @@ impl App {
             self.saved_detail_scroll = Some(scroll);
             return;
         }
-        if !forward && self.screen == View::Online && self.back.is_some() {
-            self.command(BACK);
+        if !forward
+            && self.screen == View::Online
+            && let Some((title, tracks, feed)) = self.back.take()
+        {
+            self.ui.begin_page_transition();
+            self.search_generation += 1;
+            self.clear_collection();
+            self.playlist = None;
+            self.feed = feed;
+            self.ui.cloud_tools(feed == Some(Feed::Cloud));
+            self.online_title = title;
+            self.online = tracks;
+            self.set_status("");
+            self.rebuild(None);
             return;
         }
         let (from, to) = if forward {
@@ -934,7 +959,6 @@ impl App {
             }
             self.open_collection(origin, title);
             self.gallery_cover_back = anchor;
-            self.ui.back_available(self.gallery_cover_back.is_some());
             self.play_on_arrival = play;
         } else {
             self.view(View::Online);
@@ -2829,22 +2853,6 @@ impl App {
             POPUP_DETAIL_FIRST..=POPUP_DETAIL_LAST => {
                 self.detail_menu_action(id - POPUP_DETAIL_FIRST)
             }
-            BACK => {
-                if let Some((title, tracks, feed)) = self.back.take() {
-                    self.ui.begin_page_transition();
-                    self.search_generation += 1;
-                    self.clear_collection();
-                    self.playlist = None;
-                    self.feed = feed;
-                    self.ui.cloud_tools(feed == Some(Feed::Cloud));
-                    self.online_title = title;
-                    self.online = tracks;
-                    self.set_status("");
-                    self.rebuild(None);
-                } else if self.gallery_cover_back.is_some() {
-                    self.step_navigation(false);
-                }
-            }
             ADD_FILES => {
                 let paths = self.ui.pick_files();
                 self.add(paths, false);
@@ -3929,6 +3937,15 @@ unsafe fn local_shortcut(message: &MSG) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sole_toolbar_back_control_handles_both_page_and_collection_history() {
+        assert!(can_navigate_back(false, true, false, false));
+        assert!(can_navigate_back(true, false, true, false));
+        assert!(can_navigate_back(true, false, false, true));
+        assert!(!can_navigate_back(true, false, false, false));
+        assert!(!can_navigate_back(false, false, true, true));
+    }
 
     #[test]
     fn unified_form_selects_the_requested_sign_in_route() {

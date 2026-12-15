@@ -1,4 +1,4 @@
-//! Device-pixel geometry for the artwork shared between grid and detail.
+//! Shared container transform geometry, in device pixels.
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,81 +21,165 @@ impl Frame {
     }
 }
 
-pub(super) const DURATION: Duration = Duration::from_millis(285);
-
-pub(super) fn backdrop_alpha(elapsed: Duration) -> u8 {
-    if elapsed >= DURATION {
-        return 0;
-    }
-    const PAUSE: Duration = Duration::from_millis(25);
-    let t = (elapsed.saturating_sub(PAUSE).as_secs_f64() / (DURATION - PAUSE).as_secs_f64())
-        .clamp(0.0, 1.0);
-    (255.0 * (1.0 - t * t * (3.0 - 2.0 * t))).round().max(1.0) as u8
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Direction {
+    Open,
+    Close,
 }
 
-pub(super) fn interpolate(from: Frame, to: Frame, elapsed: Duration) -> Frame {
-    if elapsed >= DURATION {
-        return to;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Sample {
+    pub frame: Frame,
+    pub detail_alpha: u8,
+    pub blur_alpha: u8,
+}
+
+impl Direction {
+    pub fn duration(self) -> Duration {
+        Duration::from_millis(match self {
+            Self::Open => 335,
+            Self::Close => 310,
+        })
     }
-    let progress = super::visual_metrics::spring(elapsed, DURATION);
-    let lerp = |a, b| (f64::from(a) + f64::from(b - a) * progress).round() as i32;
-    Frame {
-        edges: std::array::from_fn(|i| lerp(from.edges[i], to.edges[i])),
-        diameter: lerp(from.diameter, to.diameter),
+}
+
+fn smoothstep(value: f64, start: f64, end: f64) -> f64 {
+    let t = ((value - start) / (end - start)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn grow(t: f64) -> f64 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    // A short acceleration shoulder preserves the exact clicked position
+    // without the long hesitation of a globally symmetric ease-in-out.
+    let lead = |t: f64| t - 0.038 * (1.0 - (-t / 0.038).exp());
+    let response = |x: f64| 1.0 - (1.0 + x) * (-x).exp();
+    response(14.0 * lead(t) / lead(1.0)) / response(14.0)
+}
+
+pub(super) fn sample(
+    tile: Frame,
+    body: Frame,
+    direction: Direction,
+    elapsed: Duration,
+    dpi: i32,
+) -> Sample {
+    let duration = direction.duration();
+    // The recording grows quickly, then coasts to full size. Use the same
+    // damped path backwards on close, not another front-loaded opening.
+    let clock = elapsed.as_secs_f64() / duration.as_secs_f64();
+    let phase = if direction == Direction::Open {
+        clock
+    } else {
+        1.0 - clock
+    };
+    let openness = grow(phase);
+    let as_u8 = |value: f64| (255.0 * value).round() as u8;
+    let radius = f64::from(tile.diameter);
+    let portrait = 40.0 * f64::from(dpi) / 96.0;
+    let diameter = (radius + (portrait - radius) * smoothstep(openness, 0.0, 0.52))
+        * (1.0 - smoothstep(openness, 0.78, 1.0));
+    Sample {
+        frame: Frame {
+            edges: std::array::from_fn(|i| {
+                (f64::from(tile.edges[i]) + f64::from(body.edges[i] - tile.edges[i]) * openness)
+                    .round() as i32
+            }),
+            diameter: diameter.round() as i32,
+        },
+        detail_alpha: as_u8(smoothstep(openness, 0.10, 0.72)),
+        blur_alpha: as_u8(0.78 * smoothstep(openness, 0.015, 0.50)),
+    }
+}
+
+/// Centered source crop for a uniform (never horizontally squeezed) scale.
+pub(super) fn aspect_fill(source: [i32; 2], target: [i32; 2]) -> [i32; 4] {
+    let [sw, sh] = source;
+    let [w, h] = target;
+    let crop = |full: i32, a: i32, b: i32| {
+        (i64::from(full) * i64::from(a) / i64::from(b)).clamp(1, i64::from(i32::MAX)) as i32
+    };
+    if i64::from(sw) * i64::from(h) > i64::from(sh) * i64::from(w) {
+        let cw = crop(sh, w, h);
+        [(sw - cw) / 2, 0, cw, sh]
+    } else {
+        let ch = crop(sw, h, w);
+        [0, (sh - ch) / 2, sw, ch]
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn body_and_artwork_share_the_same_handoff() {
-        let mut last = 255;
-        for ms in 0..=285 {
-            let elapsed = Duration::from_millis(ms);
-            let alpha = backdrop_alpha(elapsed);
-            assert!(alpha <= last);
-            if ms <= 25 {
-                assert_eq!(alpha, 255);
-            } else if elapsed < DURATION {
-                assert!(alpha > 0);
+    fn container_opens_and_closes_between_the_exact_icon_and_body() {
+        for dpi in [96, 120, 144, 168, 192, 288] {
+            let p = |v: i32| v * dpi / 96;
+            let tile = Frame {
+                edges: [p(662), p(222), p(838), p(398)],
+                diameter: p(22),
+            };
+            let body = Frame {
+                edges: [p(44), p(56), p(1104), p(630)],
+                diameter: 0,
+            };
+            let start = sample(tile, body, Direction::Open, Duration::ZERO, dpi);
+            let open = sample(tile, body, Direction::Open, Direction::Open.duration(), dpi);
+            assert_eq!(
+                start,
+                Sample {
+                    frame: tile,
+                    detail_alpha: 0,
+                    blur_alpha: 0
+                }
+            );
+            assert_eq!(open.frame, body);
+            assert_eq!(open.detail_alpha, 255);
+            assert_eq!(
+                sample(tile, body, Direction::Close, Duration::ZERO, dpi),
+                open
+            );
+            assert_eq!(
+                sample(
+                    tile,
+                    body,
+                    Direction::Close,
+                    Direction::Close.duration(),
+                    dpi
+                ),
+                start
+            );
+            for direction in [Direction::Open, Direction::Close] {
+                for elapsed in [16, 65, 100, 165, 225, 295] {
+                    let step = sample(tile, body, direction, Duration::from_millis(elapsed), dpi);
+                    assert!(step.frame.contained_in(body.edges));
+                    assert!(tile.contained_in(step.frame.edges));
+                }
             }
-            last = alpha;
+            let mid = sample(tile, body, Direction::Open, Duration::from_millis(55), dpi);
+            assert!(mid.frame.width() > p(400) && mid.frame.height() > p(300));
+            assert!(mid.frame.diameter > 0);
+            assert!((1..255).contains(&mid.detail_alpha) && mid.blur_alpha > 0);
+            let early_open = sample(tile, body, Direction::Open, Duration::from_millis(70), dpi);
+            let early_close = sample(tile, body, Direction::Close, Duration::from_millis(70), dpi);
+            // Opening is already expansive after ~70ms, while reverse still
+            // preserves most of the full page before pulling briskly inward.
+            assert!(early_open.frame.width() * 100 >= body.width() * 70);
+            assert!(early_close.frame.width() > early_open.frame.width());
         }
-        assert_eq!(backdrop_alpha(DURATION), 0);
     }
 
     #[test]
-    fn artwork_starts_and_ends_pixel_exact_on_the_original_slots() {
-        for dpi in [96, 120, 144, 168, 192, 288] {
-            let p = |px: i32| px * dpi / 96;
-            let tile = Frame {
-                edges: [p(663), p(222), p(839), p(398)],
-                diameter: p(22),
-            };
-            let detail = Frame {
-                edges: [p(62), p(75), p(250), p(263)],
-                diameter: p(28),
-            };
-            for (from, to) in [(tile, detail), (detail, tile)] {
-                assert_eq!(interpolate(from, to, Duration::ZERO), from);
-                assert_eq!(interpolate(from, to, DURATION), to);
-                assert_eq!(interpolate(from, to, DURATION * 2), to);
-                let first_display_tick = interpolate(from, to, Duration::from_millis(16));
-                assert!((first_display_tick.edges[0] - from.edges[0]).abs() <= p(7));
-                let middle = interpolate(from, to, Duration::from_millis(90));
-                assert_ne!(middle, from);
-                assert_ne!(middle, to);
-                assert!(middle.width().min(middle.height()) > 0);
-                assert!(middle.contained_in([0, 0, p(1104), p(640)]));
-                for n in 0..4 {
-                    assert!(
-                        (from.edges[n].min(to.edges[n])..=from.edges[n].max(to.edges[n]))
-                            .contains(&middle.edges[n])
-                    );
-                }
-            }
-        }
+    fn crops_instead_of_squeezing_text_and_reuses_a_full_frame_on_landing() {
+        assert_eq!(aspect_fill([1060, 574], [1060, 574]), [0, 0, 1060, 574]);
+        assert_eq!(aspect_fill([1060, 574], [176, 176]), [243, 0, 574, 574]);
+        assert_eq!(aspect_fill([176, 176], [96, 48]), [0, 44, 176, 88]);
     }
 
     #[test]

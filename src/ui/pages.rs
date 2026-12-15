@@ -10,51 +10,6 @@ fn detail_cover_size(g: Geometry) -> i32 {
     detail_compact::compact_cover_size(g.right - g.main)
 }
 
-fn detail_artwork(state: &Visual, intro: i32, size: i32) -> cover_motion::Frame {
-    artwork_frame(
-        page_rect(state, state.layout.main, intro, size, size),
-        22 * state.dpi / 96,
-    )
-}
-
-pub(super) fn cover_frame(state: &Visual, scroll: i32) -> Option<cover_motion::Frame> {
-    if state.layout.lyrics {
-        return None;
-    }
-    let g = state.layout;
-    let p = |n: i32| n * state.dpi / 96;
-    let frame = detail_artwork(state, TOP + 9 - scroll, detail_cover_size(g));
-    frame
-        .contained_in([p(g.main - 14), p(TOP), p(g.right + 6), p(g.footer - 25)])
-        .then_some(frame)
-}
-
-pub(super) fn current_cover(
-    state: &Visual,
-    id: u64,
-    retained: Option<&Cover>,
-) -> Option<(cover_motion::Frame, Cover, bool)> {
-    if state.layout.lyrics {
-        return None;
-    }
-    let detail = active_detail(state).filter(|d| d.compact.is_none() && d.art_id == id)?;
-    let image = detail
-        .cover
-        .as_ref()
-        .or_else(|| state.covers.get(&id).map(|(_, image)| image))
-        .or(retained)?;
-    if let Some(frame) = cover_frame(state, detail.scroll) {
-        return Some((frame, copied_cover(image), false));
-    }
-    // The hero has scrolled out of view. Seed a small contextual copy in the
-    // still-visible detail lane instead of jumping the entire view back to top.
-    let f = artwork_frame(
-        page_rect(state, state.layout.main + 8, TOP + 8, 56, 56),
-        13 * state.dpi / 96,
-    );
-    Some((f, copied_cover(image), true))
-}
-
 const ROW: i32 = 64;
 const ALBUM_COLUMNS: usize = 5;
 const ALBUM_GAP: i32 = 24;
@@ -1095,9 +1050,7 @@ pub(super) unsafe fn paint_detail(hdc: HDC, state: &Visual) {
     );
     if detail.compact.is_none() {
         let art = rect(g.main, page.intro, page.cover, page.cover);
-        if cover_transition::hiding(state.view, detail_artwork(state, page.intro, page.cover)) {
-            // Shared artwork is still travelling to this exact slot.
-        } else if let Some(cover) = detail
+        if let Some(cover) = detail
             .cover
             .as_ref()
             .or_else(|| state.covers.get(&detail.art_id).map(|(_, cover)| cover))

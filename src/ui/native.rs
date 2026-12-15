@@ -144,7 +144,6 @@ struct Visual {
     qr: Option<(i32, Vec<bool>)>,
     qr_status: String,
     account_status: String,
-    back: bool,
     home_sections: Vec<Section>,
     covers: HashMap<u64, (String, Cover)>,
     track_cover: Option<Cover>,
@@ -201,7 +200,6 @@ impl Default for Visual {
             qr: None,
             qr_status: String::new(),
             account_status: String::new(),
-            back: false,
             home_sections: Vec::new(),
             covers: HashMap::new(),
             track_cover: None,
@@ -368,7 +366,6 @@ impl Native {
             (PLAY_ROW, "播放所选"),
             (SAVE_ROW, "收藏"),
             (ONLINE_MENU, "更多"),
-            (BACK, "返回"),
             (PREVIOUS, "上一首"),
             (TOGGLE, "播放"),
             (NEXT, "下一首"),
@@ -597,7 +594,7 @@ impl Native {
             footer: height - 64,
             lyrics: self.show_lyrics,
         };
-        let (view, method, connected, back, count, cloud, query_height) =
+        let (view, method, connected, count, cloud, query_height) =
             VISUAL.with_borrow_mut(|state| {
                 state.layout = geometry;
                 artist_cards::fit(state);
@@ -605,7 +602,6 @@ impl Native {
                     state.view,
                     state.auth_method,
                     state.account.is_some(),
-                    state.back,
                     state.count,
                     state.cloud,
                     state.query_height,
@@ -767,8 +763,6 @@ impl Native {
             cloud && view == View::Online && !self.show_lyrics,
         );
         button(CLOUD_UPLOAD, right - 108, 129, 108, 31);
-        show_button(BACK, view == View::Online && back && !self.show_lyrics);
-        button(BACK, right - 254, 129, 66, 31);
         show_button(PLAY_ROW, list || compact);
         show_button(SAVE_ROW, list || compact);
         button(
@@ -1143,51 +1137,48 @@ impl Native {
     ) -> Option<(TileTarget, String, bool, Option<cover_transition::Anchor>)> {
         VISUAL.with_borrow(|state| {
             let (tile, play, section, index) = find_tile(state, lp)?;
-            let anchor = matches!(tile.target, TileTarget::Album(_) | TileTarget::Playlist(_))
-                .then(|| {
-                    Some(cover_transition::Anchor {
-                        view: state.view,
-                        category: state.explore_feed,
-                        section,
-                        index,
-                        id: tile.id,
-                        origin: tile.target.origin()?,
-                        url: tile.art.clone(),
-                        scroll: state.scroll,
-                        retained: tile.art.as_deref().and_then(|url| {
-                            let (cached, cover) = state.covers.get(&tile.id)?;
-                            (cached == url).then(|| copied_cover(cover))
-                        }),
-                    })
+            let anchor = matches!(
+                tile.target,
+                TileTarget::Album(_) | TileTarget::Playlist(_) | TileTarget::Artist(_)
+            )
+            .then(|| {
+                Some(cover_transition::Anchor {
+                    view: state.view,
+                    category: state.explore_feed,
+                    section,
+                    index,
+                    id: tile.id,
+                    origin: tile.target.origin()?,
+                    url: tile.art.clone(),
+                    scroll: state.scroll,
+                    retained: tile.art.as_deref().and_then(|url| {
+                        let (cached, cover) = state.covers.get(&tile.id)?;
+                        (cached == url).then(|| copied_cover(cover))
+                    }),
                 })
-                .flatten();
+            })
+            .flatten();
             Some((tile.target, tile.title.clone(), play, anchor))
         })
     }
 
     pub unsafe fn begin_gallery_cover(&self, anchor: &cover_transition::Anchor) {
         let animation = VISUAL.with_borrow(|state| {
-            let (from, image) = gallery_cover(state, anchor, true)?;
-            let to = pages::cover_frame(state, 0)?;
-            Some((from, copied_cover(image.or(anchor.retained.as_ref())?), to))
+            let (opening, cached) = gallery_cover(state, anchor, true)?;
+            Some((opening, copied_cover(cached.or(anchor.retained.as_ref())?)))
         });
-        if let Some((from, image, to)) = animation {
-            cover_transition::begin(self.window, image, from, to, View::Online, false);
+        if let Some((opening, image)) = animation {
+            cover_transition::begin(self.window, image, opening, cover_motion::Direction::Open);
         }
     }
 
     pub unsafe fn begin_return_cover(&self, anchor: &cover_transition::Anchor) {
         let animation = VISUAL.with_borrow(|state| {
-            let (to, cached) = gallery_cover(state, anchor, false)?;
-            if cached.is_none() && anchor.retained.is_none() {
-                return None;
-            }
-            let (from, image, contextual) =
-                pages::current_cover(state, anchor.id, anchor.retained.as_ref())?;
-            Some((from, image, to, contextual))
+            let (closing, cached) = gallery_cover(state, anchor, false)?;
+            Some((closing, copied_cover(cached.or(anchor.retained.as_ref())?)))
         });
-        if let Some((from, image, to, contextual)) = animation {
-            cover_transition::begin(self.window, image, from, to, anchor.view, contextual);
+        if let Some((closing, image)) = animation {
+            cover_transition::begin(self.window, image, closing, cover_motion::Direction::Close);
         }
     }
 
@@ -1301,21 +1292,6 @@ impl Native {
             });
         });
         InvalidateRect(self.window, null(), 0);
-    }
-
-    pub unsafe fn back_available(&self, available: bool) {
-        let online = VISUAL.with_borrow_mut(|state| {
-            state.back = available;
-            state.view == View::Online
-        });
-        ShowWindow(
-            self.button(BACK),
-            if available && online {
-                SW_SHOWNA
-            } else {
-                SW_HIDE
-            },
-        );
     }
 
     pub unsafe fn rows(
@@ -3242,13 +3218,6 @@ fn find_tile(state: &Visual, lp: LPARAM) -> Option<(&covers::Tile, bool, &'stati
     None
 }
 
-fn artwork_frame(rect: RECT, diameter: i32) -> cover_motion::Frame {
-    cover_motion::Frame {
-        edges: [rect.left, rect.top, rect.right, rect.bottom],
-        diameter,
-    }
-}
-
 fn copied_cover(art: &Cover) -> Cover {
     Cover {
         width: art.width,
@@ -3736,9 +3705,7 @@ unsafe fn paint_to(hdc: HDC, dirty: RECT, buffered: bool) {
                         let cover = state.covers.get(&tile.tile.id).and_then(|(url, image)| {
                             (tile.tile.art.as_deref() == Some(url.as_str())).then_some(image)
                         });
-                        if cover_transition::hiding(state.view, artwork_frame(r, corner)) {
-                            // The moving copy owns these pixels until it has landed.
-                        } else if let Some(cover) = cover {
+                        if let Some(cover) = cover {
                             cover_image(hdc, cover, r, corner);
                         } else {
                             rounded(
@@ -3792,10 +3759,7 @@ unsafe fn paint_to(hdc: HDC, dirty: RECT, buffered: bool) {
                                 MUTED,
                                 0,
                             );
-                            if state.tile_hover == Some(tile.tile.id)
-                                && band.columns != 6
-                                && !cover_transition::hiding(state.view, artwork_frame(r, corner))
-                            {
+                            if state.tile_hover == Some(tile.tile.id) && band.columns != 6 {
                                 let x = tile.x + tile.width / 2;
                                 let y = tile.y + tile.height / 2;
                                 circle(hdc, p(x - 25), p(y - 25), p(50), rgb(81, 64, 116));

@@ -67,11 +67,56 @@ impl Shape {
             }
         }
     }
+    /// Large moving panels only need coverage calculations in four corners.
+    pub(super) fn mask_panel_bgra(&self, surface: &mut [u8], stride: usize) {
+        if self.ellipse {
+            self.mask_bgra(surface, stride);
+            return;
+        }
+        let corner = (self.radius.ceil() as usize).min(self.width as usize / 2);
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let attenuate = |rgba: &mut [u8], alpha: u8| {
+            for c in &mut rgba[..3] {
+                *c = ((*c as u16 * alpha as u16 + 127) / 255) as u8;
+            }
+            rgba[3] = alpha;
+        };
+        for y in 0..h {
+            let row = &mut surface[y * stride..][..w * 4];
+            if y >= corner && y < h - corner {
+                row.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+            } else {
+                let (left, rest) = row.split_at_mut(corner * 4);
+                let (middle, right) = rest.split_at_mut((w - 2 * corner) * 4);
+                middle.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+                for (x, pixel) in left.chunks_exact_mut(4).enumerate() {
+                    attenuate(pixel, self.coverage(x as i32, y as i32));
+                }
+                for (x, pixel) in right.chunks_exact_mut(4).enumerate() {
+                    attenuate(pixel, self.coverage((w - corner + x) as i32, y as i32));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_panel_fast_mask_matches_full_pixel_coverage() {
+        for (w, h, d) in [(444, 287, 44), (31, 29, 21), (59, 42, 0), (38, 33, 38)] {
+            let s = Shape::new(w, h, d);
+            let stride = (w + 4) as usize * 4;
+            let mut slow = vec![119; h as usize * stride];
+            let mut fast = slow.clone();
+            s.mask_bgra(&mut slow, stride);
+            s.mask_panel_bgra(&mut fast, stride);
+            assert_eq!(fast, slow);
+        }
+    }
 
     #[test]
     fn thumbnails_preserve_center_and_have_soft_symmetric_edges() {
