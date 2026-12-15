@@ -108,12 +108,32 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a") as env:
               print("TAG="+tag, "APP="+app, "SRC="+src, sep="\n", file=env)
           PY
-      - name: Publish without replacing an existing tag or release
+      - name: Publish, or apply the explicit v0.1.8 About-page replacement
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if git show-ref --quiet --verify "refs/tags/$TAG"; then echo "Tag already exists"; exit 1; fi
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
-          gh release create "$TAG" "$APP" "$SRC" --target "$GITHUB_SHA" --title "Kumori Music $TAG for Windows x64" --notes-file notes.md
+          if git log -1 --format=%b | grep -Fxq 'Kumori-Replace-Existing: c348eec265db49286be5441e86fe58845d6ae350'; then
+            # Ensure all three approved public targets are actually compiled into this executable.
+            python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          settings = Path("src/ui/settings.rs").read_text()
+          binary = Path(os.environ["APP"]).read_bytes()
+          for constant, expected in (
+              ("DOUYIN_URL", "https://www.douyin.com/search/TheFlyFly?type=user"),
+              ("BILIBILI_URL", "https://space.bilibili.com/359772770"),
+              ("PROJECT_URL", "https://github.com/TheFlyFly/kumori-music"),
+          ):
+              value = re.search(rf'const {constant}: &str\s*=\s*"([^"]+)";', settings)
+              assert value is not None and value[1] == expected, constant
+              assert expected.encode("ascii") in binary, constant
+          PY
+            PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/test_replace-v018-about-release.py
+            python3 .github/scripts/replace-v018-about-release.py
+          else
+            if git show-ref --quiet --verify "refs/tags/$TAG"; then echo "Tag already exists"; exit 1; fi
+            gh release create "$TAG" "$APP" "$SRC" --target "$GITHUB_SHA" --title "Kumori Music $TAG for Windows x64" --notes-file notes.md
+          fi

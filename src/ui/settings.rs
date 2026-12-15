@@ -20,14 +20,76 @@ const FADE_TIME: f32 = 0.150;
 
 const CARD: [i32; 4] = [184, 12, 560, 460];
 const CORNER: i32 = 12;
-const TABS: [&str; 6] = [
+const ABOUT_TAB: usize = 6;
+const TABS: [&str; ABOUT_TAB + 1] = [
     "播放与输出",
     "均衡器",
     "外观与行为",
     "歌词",
     "快捷键",
     "缓存与服务",
+    "关于",
 ];
+const PROJECT_URL: &str = "https://github.com/TheFlyFly/kumori-music";
+const DOUYIN_URL: &str = "https://www.douyin.com/search/TheFlyFly?type=user";
+const BILIBILI_URL: &str = "https://space.bilibili.com/359772770";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AboutLink {
+    Douyin,
+    Bilibili,
+    Project,
+}
+
+impl AboutLink {
+    const ALL: [Self; 3] = [Self::Douyin, Self::Bilibili, Self::Project];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Douyin => "抖音：搜索 TheFlyFly",
+            Self::Bilibili => "B 站个人空间",
+            Self::Project => "项目地址（GitHub）",
+        }
+    }
+
+    fn url(self) -> Option<&'static str> {
+        let url = match self {
+            Self::Douyin => DOUYIN_URL,
+            Self::Bilibili => BILIBILI_URL,
+            Self::Project => PROJECT_URL,
+        };
+        self.allows(url).then_some(url)
+    }
+
+    // The viewer may need to log into Douyin. Keep search honest and never
+    // substitute an unverified same-name profile or a private account URL.
+    fn allows(self, url: &str) -> bool {
+        url == match self {
+            Self::Douyin => DOUYIN_URL,
+            Self::Bilibili => BILIBILI_URL,
+            Self::Project => PROJECT_URL,
+        }
+    }
+
+    fn open_with(self, open: impl FnOnce(&str) -> bool) -> bool {
+        self.url().is_some_and(open)
+    }
+
+    unsafe fn open(self, hwnd: HWND) -> bool {
+        self.open_with(|url| {
+            ShellExecuteW(
+                hwnd,
+                windows_sys::w!("open"),
+                wide(url).as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            ) as isize
+                > 32
+        })
+    }
+}
+
 const PRESETS: [(&str, [i8; 10]); 5] = [
     ("平直", [0; 10]),
     ("低音", [5, 4, 3, 1, 0, 0, 0, 0, 0, 0]),
@@ -46,6 +108,7 @@ enum Action {
     DevicePage(usize),
     SelectDevice(usize),
     ReturnToPlayback,
+    OpenAbout(AboutLink),
 }
 
 struct Button {
@@ -53,6 +116,15 @@ struct Button {
     rect: [i32; 4],
     active: bool,
     action: Action,
+}
+
+impl Button {
+    fn enabled(&self) -> bool {
+        match self.action {
+            Action::OpenAbout(link) => link.url().is_some(),
+            _ => true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -415,6 +487,23 @@ impl Sheet {
                 );
                 "点击组合键即可更改。全局快捷键在播放器失去焦点后仍然有效。"
             }
+            ABOUT_TAB => {
+                s.labels.push((
+                    format!("Kumori Music v{}", env!("CARGO_PKG_VERSION")),
+                    [210, 79, 520, 30],
+                    TEXT,
+                ));
+                s.label("用 Rust 和 Win32 编写的原生音乐播放器。", 110);
+                for (i, link) in AboutLink::ALL.into_iter().enumerate() {
+                    s.button(
+                        link.title(),
+                        [210, 165 + i as i32 * 57, 520, 44],
+                        false,
+                        Action::OpenAbout(link),
+                    );
+                }
+                "链接将在默认浏览器中打开。抖音网页搜索可能需要登录。"
+            }
             _ => {
                 s.label("本地音频缓存", 86);
                 s.choices(
@@ -679,6 +768,9 @@ unsafe fn layout(hwnd: HWND, previous: Option<&Sheet>) {
         if old.is_none_or(|old| old.name != item.name) {
             caption(ctrl, &item.name);
         }
+        if old.is_none_or(|old| old.enabled() != item.enabled()) {
+            EnableWindow(ctrl, i32::from(item.enabled()));
+        }
         if old.is_none_or(|old| old.rect != item.rect)
             || previous.is_some_and(|p| current.page_changed(p) && i >= TABS.len())
         {
@@ -686,7 +778,12 @@ unsafe fn layout(hwnd: HWND, previous: Option<&Sheet>) {
             ShowWindow(ctrl, SW_SHOWNA);
         }
         if old.is_none_or(|old| {
-            old.active != item.active || old.name != item.name || old.rect != item.rect
+            old.active != item.active
+                || old.name != item.name
+                || old.rect != item.rect
+                || old.enabled() != item.enabled()
+                || matches!(old.action, Action::OpenAbout(_))
+                    != matches!(item.action, Action::OpenAbout(_))
         }) {
             InvalidateRect(ctrl, null(), 0);
         }
@@ -971,6 +1068,7 @@ unsafe fn paint_button(draw: &DRAWITEMSTRUCT) {
         return;
     };
     let nav = matches!(item.action, Action::Tab(_));
+    let link = matches!(item.action, Action::OpenAbout(_));
     let base = if nav { BG } else { card_color() };
     let pressed = draw.itemState & ODS_SELECTED != 0;
     let focused = draw.itemState & ODS_FOCUS != 0 && draw.itemState & ODS_NOFOCUSRECT == 0;
@@ -996,8 +1094,16 @@ unsafe fn paint_button(draw: &DRAWITEMSTRUCT) {
         }
         let mut area = r;
         InflateRect(&mut area, -px(10), 0);
-        if nav {
+        if nav || link {
             area.left += px(6);
+        }
+        if link && item.enabled() {
+            let arrow = RECT {
+                left: area.right - px(24),
+                ..area
+            };
+            text(dc, "↗", arrow, FONTS.get()[0], rose(), DT_CENTER);
+            area.right = arrow.left;
         }
         text(
             dc,
@@ -1006,12 +1112,12 @@ unsafe fn paint_button(draw: &DRAWITEMSTRUCT) {
             FONTS.get()[0],
             if item.active {
                 rose()
-            } else if nav {
+            } else if nav || !item.enabled() {
                 MUTED
             } else {
                 TEXT
             },
-            if nav { DT_LEFT } else { DT_CENTER },
+            if nav || link { DT_LEFT } else { DT_CENTER },
         );
     });
 }
@@ -1101,6 +1207,14 @@ unsafe fn clicked(app: &mut App, action: Action) {
             tab = i;
             devices = None;
             device_page = 0;
+        }
+        Action::OpenAbout(link) => {
+            if !link.open(hwnd) && !hwnd.is_null() && hwnd == WINDOW.get() {
+                let mut contents = Sheet::build(&app.library.preferences, ABOUT_TAB);
+                contents.note = "无法打开链接，请检查 Windows 的默认浏览器。".into();
+                update(hwnd, contents);
+            }
+            return;
         }
         Action::BrowseDevices => {
             device_page = 0;
@@ -1352,6 +1466,80 @@ mod tests {
                     AnimationMode::Off
                 ]
                 .map(|option| (option, option == mode)),
+            );
+        }
+    }
+
+    #[test]
+    fn about_page_has_version_and_three_separate_actions() {
+        let prefs = music::Preferences::default();
+        let page = Sheet::build(&prefs, ABOUT_TAB);
+        assert_eq!(page.title(), "关于");
+        assert!(
+            page.labels
+                .iter()
+                .any(|(t, _, _)| { t == &format!("Kumori Music v{}", env!("CARGO_PKG_VERSION")) })
+        );
+        let actions = page
+            .buttons
+            .iter()
+            .filter_map(|button| match button.action {
+                Action::OpenAbout(link) => {
+                    assert_eq!(button.name, link.title());
+                    assert_eq!(button.enabled(), link.url().is_some());
+                    Some(link)
+                }
+                _ => None,
+            });
+        assert!(actions.eq(AboutLink::ALL));
+        controls_fit(&page);
+    }
+
+    #[test]
+    fn about_action_passes_the_selected_https_link_to_the_shell_once() {
+        for link in AboutLink::ALL {
+            let mut opened = None;
+            let result = link.open_with(|url| {
+                opened = Some(url.to_owned());
+                true
+            });
+            assert_eq!(opened.as_deref(), link.url());
+            assert_eq!(result, link.url().is_some());
+        }
+        assert!(!AboutLink::Project.open_with(|_| false));
+    }
+
+    #[test]
+    fn open_about_actions_accept_only_canonical_public_endpoints() {
+        assert_eq!(
+            AboutLink::Douyin.url(),
+            Some("https://www.douyin.com/search/TheFlyFly?type=user"),
+        );
+        assert_eq!(
+            AboutLink::Bilibili.url(),
+            Some("https://space.bilibili.com/359772770")
+        );
+        assert_eq!(AboutLink::Project.url(), Some(PROJECT_URL));
+        for url in [
+            "http://www.douyin.com/search/TheFlyFly?type=user",
+            "https://www.douyin.com/user/self",
+            "https://www.douyin.com/search/TheFlyFly?type=user&private=1",
+            "https://www.douyin.com/search/TheFlyFly?type=video",
+            "https://www.douyin.com/search/SomeoneElse?type=user",
+            "https://www.douyin.com.evil.test/search/TheFlyFly?type=user",
+            "https://www.douyin.com@evil.test/search/TheFlyFly?type=user",
+            "https://space.bilibili.com/359772771",
+            "https://space.bilibili.com/359772770?from=private",
+            "https://space.bilibili.com/359772770/anything",
+            "https://space.bilibili.com@evil.test/359772770",
+            "https://github.com/TheFlyFly/kumori-music?x=1",
+            "https://github.com/TheFlyFly/kumori-music#not-canonical",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                AboutLink::ALL.into_iter().all(|link| !link.allows(url)),
+                "{url}"
             );
         }
     }
