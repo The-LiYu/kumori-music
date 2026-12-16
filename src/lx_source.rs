@@ -25,7 +25,7 @@ fn verify_preview(bytes: &[u8]) -> bool {
     s.strip_prefix('\u{feff}')
         .unwrap_or(s)
         .replace("\r\n", "\n")
-        == DEMO
+        == DEMO.replace("\r\n", "\n")
 }
 
 pub(crate) struct ReviewedSource {

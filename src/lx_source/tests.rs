@@ -37,8 +37,10 @@ fn actual_quickjs_executes_lx_registration_request_and_promise_for_cc0() {
 
 #[test]
 fn worker_admits_only_exact_reviewed_source_and_never_executes_arbitrary_import() {
+    let lf = DEMO.replace("\r\n", "\n");
     assert!(verify_preview(DEMO.as_bytes()));
-    assert!(verify_preview(DEMO.replace('\n', "\r\n").as_bytes()));
+    assert!(verify_preview(lf.as_bytes()));
+    assert!(verify_preview(lf.replace('\n', "\r\n").as_bytes()));
     assert!(!verify_preview(b"fetch('https://example.com')"));
     assert!(!verify_preview(format!("{DEMO}\n").as_bytes()));
     let malformed = Launch {
