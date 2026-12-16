@@ -2770,17 +2770,22 @@ mod tests {
         java.set_nonblocking(true).unwrap();
         let backend = thread::spawn(move || {
             let mut con = None;
-            wait(|| {
-                if let Ok((stream, peer)) = java.accept() {
+            wait(|| match java.accept() {
+                Ok((stream, peer)) => {
                     assert!(peer.ip().is_loopback());
                     con = Some(stream);
                     true
-                } else {
-                    false
                 }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+                Err(e) => panic!("Java loopback fixture accept: {e}"),
             });
             let mut peer = con.unwrap();
+            // Windows accepted sockets inherit the listener's nonblocking mode.
+            // This fixture intentionally uses blocking reads with a finite timeout.
+            peer.set_nonblocking(false).unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            peer.set_write_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
             let mut received = vec![0; expected_initial.len()];
             peer.read_exact(&mut received).unwrap();
             assert_eq!(received, expected_initial);

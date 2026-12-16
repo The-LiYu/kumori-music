@@ -507,7 +507,9 @@ mod tests {
     }
 
     fn dial(config: Config) -> TcpStream {
-        let c = TcpStream::connect(addr(config.ingress_port)).unwrap();
+        let c =
+            TcpStream::connect_timeout(&addr(config.ingress_port).into(), Duration::from_secs(2))
+                .expect("isolated loopback fixture connect exceeded its budget");
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
         c
@@ -653,9 +655,21 @@ mod tests {
         let mut backend = accept(&k);
         let unfinished = dial(config);
         wait(|| split.snapshot().active == 2 && split.snapshot().kumori == 1);
+        let shutdown_started = Instant::now();
         split.stop();
+        let shutdown_elapsed = shutdown_started.elapsed();
+        assert!(
+            shutdown_elapsed < Duration::from_secs(8),
+            "stopping the port splitter took {shutdown_elapsed:?}"
+        );
         assert!(!split.snapshot().running && split.snapshot().active == 0);
+        let connect_probe_started = Instant::now();
         assert!(!try_dial(config));
+        let connect_probe_elapsed = connect_probe_started.elapsed();
+        assert!(
+            connect_probe_elapsed < Duration::from_secs(3),
+            "public-free loopback closed-listener probe took {connect_probe_elapsed:?}"
+        );
         let closed = |stream: &mut TcpStream| match stream.read(&mut [0_u8; 1]) {
             Ok(0) => true,
             Err(e) => matches!(
