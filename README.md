@@ -4,20 +4,16 @@
 
 **一款用 Rust 和 Win32 写的 Windows 原生音乐播放器。** 支持本地音乐、在线歌单、同步歌词和多人一起听。下载一个 EXE 即可运行。
 
-## v0.1.21 源码更新
+### Windows x64 下载
+
+**[下载 Windows x64 EXE](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.21/Kumori-Music-v0.1.21-Windows-x64.exe)** · [发布页与校验值](https://github.com/TheFlyFly/kumori-music/releases/tag/v0.1.21) · [源码 ZIP](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.21/Kumori-Music-v0.1.21-Source.zip) · [更新记录](CHANGELOG.md)
+
+v0.1.21 优化一起听分步开房与 LX 音源支持，并改进无损预载起播与登录提示。[本次更新](CHANGELOG.md#v0121--2026-12-16)
 
 - **一起听**新增统一的入房入口，开房时可分别配置局域网、虚拟组网和 TCP 转发。点击窗口外也可保留房间窗口。
 - **房间音源**可由房主通过 LX 取音。成员使用房主提供的播放地址，无需导入相同的脚本。LX 不可用时，各端改用自己的在线来源。
 - **单人播放**可在「设置 → 授权曲库」开启「单人播放优先使用 LX」。开关默认关闭，开启后优先使用 LX，不可用时回退至常用在线来源。
 - **无损起播**更早探测 FLAC。切歌可接续已经发出的预载请求，后台预载超时后正式播放会重试。
-
-详见[更新记录](CHANGELOG.md)。
-
-### Windows x64 下载
-
-**[下载 Windows x64 EXE](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.16/Kumori-Music-v0.1.16-Windows-x64.exe)** · [发布页与校验值](https://github.com/TheFlyFly/kumori-music/releases/tag/v0.1.16) · [源码 ZIP](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.16/Kumori-Music-v0.1.16-Source.zip) · [更新记录](CHANGELOG.md)
-
-v0.1.16 新增可选「端口分流」，并合入统一入房、虚拟组网自动端口和一起听通知。[本次更新](CHANGELOG.md#v0116--2026-12-16)
 
 ![Kumori Music v0.1.8 深色首页，显示两排演示歌单，以及底部封面、进度和音量控件](docs/media/home.png)
 
