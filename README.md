@@ -6,7 +6,7 @@
 
 **一款用 Rust 和 Win32 写的 Windows 音乐播放器。** 在一个窗口里听本地音乐、浏览网易云歌单、看同步歌词。下载一个 EXE 即可运行，不用安装 Electron、WebView2 或 Node.js。
 
-**[下载 Windows x64 EXE](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.8/Kumori-Music-v0.1.8-Windows-x64.exe)** · [发布页与校验值](https://github.com/TheFlyFly/kumori-music/releases/tag/v0.1.8) · [源码 ZIP](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.8/Kumori-Music-v0.1.8-Source.zip) · [更新记录](CHANGELOG.md)
+**[下载 Windows x64 EXE](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.12/Kumori-Music-v0.1.12-Windows-x64.exe)** · [发布页与校验值](https://github.com/TheFlyFly/kumori-music/releases/tag/v0.1.12) · [源码 ZIP](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.12/Kumori-Music-v0.1.12-Source.zip) · [更新记录](CHANGELOG.md)
 
 ![Kumori Music v0.1.8 深色首页，显示两排演示歌单，以及底部封面、进度和音量控件](docs/media/home.png)
 
@@ -23,6 +23,17 @@
 | 同步歌词 | 点击播放栏封面或上箭头打开，原文、译文和可用读音一起显示。高亮随播放滚动，点某句可跳转，按 F11 可全屏。 |
 | 输出与均衡器 | 下载版默认使用 WASAPI。「设置 → 播放与输出」可选设备；「均衡器」提供 31 Hz 至 16 kHz 十段调节、±12 dB 和五种预设。 |
 | 日常控制 | 支持 Windows 媒体键、可配置全局快捷键、托盘和 Last.fm 播放记录同步。设置可以单独打开，播放不用停。 |
+| 在线边下边播 | MP3、FLAC、WAV、Ogg 在已有可解码数据时开始；需要完整文件的音源会回退整曲加载。支持预取下一首，未下载完成的内容不当成完整缓存。 |
+| 本地响度均衡 | 「设置 → 播放与输出」可选使用本地文件的 ReplayGain 标签，默认关闭，保留原音频文件与 EQ。 |
+| 一起听 | 局域网或已有的异地 TCP 转发/虚拟组网。房主控制队列与进度，成员可聊天、点歌，房主可转让。 |
+
+## 一起听
+
+从「更多 → 一起听」开房。默认使用同一局域网；需要异地时，选择「异地联机」，使用已有的虚拟组网或 TCP 转发。本机监听地址右侧的 ▼ 有 **本机 IP** 和 **Sakura 配置** 两项：前者用于路由器转发，后者用于同机 Sakura/frpc 的 `127.0.0.1`。菜单只填 IP，不改已有的有效监听端口或对外入口。没有唯一合适的内网 IP 就手填。详见[异地连接指南](docs/REMOTE.zh-CN.md)。
+
+- **房间加密**：参与者与开房电脑上的房间服务之间用 Noise 认证加密。开房电脑负责解密并转发，所以不是房间成员之间的群组端到端加密。即使转让房主，连接服务仍在最初开房的电脑。中间的纯 TCP 转发可观察地址、包长和时序；完整邀请含入房密钥，请私下分享。
+- **不传歌曲或登录凭据**：各电脑按自己的网易云账号和权限取得音源。绿字 `ms` 是到当前房主的网络往返延迟，不是扬声器出声差。
+- **没有内置中继**：Kumori 不配置路由器、防火墙或公网端口。双方都没有可达入口时，仍需要已有的组网或由有权限的人管理的转发节点。
 
 ## 界面与动效
 

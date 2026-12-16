@@ -212,7 +212,11 @@ impl App {
         };
         match track.origin {
             Origin::NetEase(_) if favorite => self.favorite_track(track),
-            Origin::NetEase(_) => {
+            Origin::NetEase(id) => {
+                if self.lan_guest() {
+                    self.lan_request(id);
+                    return;
+                }
                 self.queue.radio = false;
                 self.queue.source_id = 0;
                 self.queue.collection = None;

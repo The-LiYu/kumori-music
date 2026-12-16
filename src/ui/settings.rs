@@ -305,6 +305,8 @@ impl Sheet {
                     ],
                 );
                 s.label("实际音质取决于歌曲音源和账号权限。", 311);
+                s.toggle(356, "自动响度均衡", p.replay_gain, Setting::ReplayGain);
+                s.label("仅使用本地歌曲已有的 ReplayGain 标签，不修改文件。", 408);
                 "切换设备时将尝试保留当前进度；音质选择从下一次加载生效。"
             }
             1 => {

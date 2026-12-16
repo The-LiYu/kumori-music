@@ -67,6 +67,15 @@ impl Session {
     pub fn id(&self) -> u64 {
         self.user_id
     }
+    // The room only receives a public CDN path, never account/session data.
+    pub(crate) fn room_avatar(&self) -> Option<String> {
+        crate::lan_adapters::public_avatar(self.avatar_url.as_deref()?)
+    }
+    pub(crate) fn cache_avatar_url(&mut self, raw: String) {
+        if let Some(url) = crate::lan_adapters::public_avatar(&raw) {
+            self.avatar_url = Some(url);
+        }
+    }
     pub fn read(library: &Path) -> Option<Self> {
         let mut bytes = std::fs::read(library.with_file_name("session.dat")).ok()?;
         let mut clear = dpapi(&mut bytes, false).ok()?;
@@ -204,9 +213,9 @@ fn avatar_url(profile: &Value, user_id: u64) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub fn profile_avatar(session: &Session) -> Option<covers::Cover> {
+pub fn profile_avatar(session: &Session) -> Option<(covers::Cover, String)> {
     let id = session.id();
-    let fetch = |url: &str| covers::fetch(url, 96);
+    let fetch = |url: &str| covers::fetch(url, 96).map(|cover| (cover, url.to_owned()));
     let public = execute(client(None).user_detail(&Query::new().param("uid", &id.to_string())))
         .and_then(body)
         .ok()

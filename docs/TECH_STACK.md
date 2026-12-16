@@ -14,6 +14,7 @@ Kumori Music 是面向 Windows x64 的原生音乐播放器。项目采用 Rust 
 | 网易云与 HTTP | ncm-api-rs、Tokio、ureq、url | 歌单、搜索、歌手、专辑、账号等接口，以及歌词、图片和音频请求 |
 | 歌词 | LRC、WanaKana 5 | 同步时间戳、译文与读音，日语罗马字转平假名 |
 | 数据与账号 | Serde、serde_json、tempfile、Windows DPAPI | 保存曲库和设置，写入临时音频与缓存，加密网易云和 Last.fm 登录状态 |
+| 局域网房间 | if-addrs、标准库 TCP、snow 0.10 | 私网接口与子网校验、固定开房端公钥与预共享密钥、逐连接 Noise 认证加密；与网易云音源独立 |
 | 登录与听歌记录 | qrcode、Last.fm API、md-5 | 生成网易云登录二维码、授权 Last.fm、签名请求和提交听歌记录 |
 | 构建与资源 | embed-resource 3、Windows SDK 或 MinGW | 编译资源脚本并嵌入清单、图标、对话框和许可文本 |
 
@@ -49,7 +50,7 @@ Windows 主线程处理消息循环、导航、播放状态和绘制。网络、
 ### 播放、定位和歌词
 
 1. 本地歌曲由文件路径标识，在线歌曲和歌单由网易云 ID 标识。播放队列保留曲目顺序、当前位置和已知的来源歌单。
-2. 本地音频直接交给 Rodio 解码。在线歌曲根据登录状态和音质查询可用地址，通过 HTTP 下载到临时文件，再交给同一套解码与输出流程。音源可用性取决于服务端和账号权限。
+2. 本地音频直接交给 Rodio 解码。在线歌曲根据登录状态和音质查询可用地址，通过 HTTP 写入临时文件。可渐进解码的容器先等待 32 KiB 数据，再由独立工作线程解码出有界 PCM 块；音频回调不读取网络或磁盘。短响应、其他封装和探测失败仍可走完整文件路径。临时欠载填充静音、冻结实际曲目位置，断流不会提交缓存。音源可用性取决于服务端和账号权限。
 3. 点击列表右下角的定位按钮时，先查找当前列表，再尝试加载所保存的来源歌单。大歌单会在后续批次到达时继续查找。来源无法找到时在播放队列定位。这个过程只改变浏览位置和歌曲高亮。
 4. 歌词的原文、翻译和读音按时间戳合并，并支持同一原文行的多个时间戳与 LRC 偏移。渲染器按实际列宽计算换行、字幕高度与点击区域。日语在可确认对应关系时把假名或罗马字放在词组上方，其他情况按整句显示已有读音。
 
@@ -64,7 +65,7 @@ Windows 主线程处理消息循环、导航、播放状态和绘制。网络、
 | lastfm.dat | 由 Windows DPAPI 加密的 Last.fm 授权状态 |
 | audio-cache/ | 本机可清理的音频磁盘缓存，按账号、歌曲和音质区分缓存项 |
 
-曲库与长期缓存通过目标目录中的临时文件写入，再提交为正式文件。自 v0.1.5 起，Windows x64 软件包只包含 Kumori Music.exe。可执行文件的 Windows RCDATA 资源 102–105 分别内嵌项目与上游 MIT 许可、Barlow 字体许可、WanaKana 许可、[默认版第三方许可清单](../assets/THIRD-PARTY-NOTICES.txt)。修改依赖时应同步复核清单。源码 ZIP 由对应提交直接打包，含 Cargo.lock、代码、资源和文档，不含可执行文件、账号资料、缓存、调试产物或 ASIO SDK。
+曲库与长期缓存通过目标目录中的临时文件写入，再提交为正式文件。Windows x64 软件以独立 EXE 交付，源码 ZIP 单独提供。可执行文件的 Windows RCDATA 资源 102–105 分别内嵌项目与上游 MIT 许可、Barlow 字体许可、WanaKana 许可、[默认版第三方许可清单](../assets/THIRD-PARTY-NOTICES.txt)。修改依赖时应同步复核清单。源码 ZIP 由对应提交直接打包，含 Cargo.lock、代码、资源和文档，不含可执行文件、账号资料、缓存、调试产物或 ASIO SDK。
 
 ## 构建和验证
 
@@ -99,6 +100,18 @@ cargo test --locked explicit_motion_animates_real_cover_open_and_return -- --ign
 有网格封面时，鼠标点击后使用已经绘制的底图。真实封面尺寸与位置插值到详情的封面矩形，页面四边在同一时间线上扩张；详情文字不被拉伸。快速回退从当前画面反转。动态更新的曲目列表在转场结束时由正常页面呈现。
 
 封面转场的几何与像素合成回归可以脱离 Win32 测试。Windows 测试可运行 cargo test --locked cover_pixels 检查构图，或运行带 --release、--ignored 和 --nocapture 的 time_actual_release_pixel_compositor_at_laptop_viewport_sizes 测量 CPU 合成耗时。它不包括 Windows 的上屏或显示器刷新率。
+
+### 渐进播放回归
+
+在 Windows 可运行下面的本机回环测试。样本由测试程序现场生成，只连接本机 HTTP 服务，不需要网易云账号和音频设备：
+
+~~~powershell
+cargo test --locked progressive -- --nocapture
+cargo test --locked prefetch
+cargo test --locked replay_gain
+~~~
+
+测试输出的首批 PCM 是解码器第一次提供非静音样本的时间，不是声卡首声或全局网络延迟。临时欠载的静音不计入曲目位置；未下载区间的定位由工作线程等待数据，不发额外 Range 请求。当没有范围定位或必须等待完整文件时，播放或跳转耗时取决于源站。
 
 ## 上游项目与许可证
 

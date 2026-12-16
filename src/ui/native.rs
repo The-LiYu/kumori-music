@@ -126,6 +126,7 @@ struct Visual {
     status: String,
     duration: String,
     position: String,
+    host_rtt: Option<u64>,
     lyrics: Vec<LyricLine>,
     lyric_active: Option<usize>,
     lyric_hover: Option<usize>,
@@ -183,6 +184,7 @@ impl Default for Visual {
             status: String::new(),
             duration: "0:00".into(),
             position: "0:00".into(),
+            host_rtt: None,
             lyrics: Vec::new(),
             lyric_active: None,
             lyric_hover: None,
@@ -1479,6 +1481,20 @@ impl Native {
         InvalidateRect(self.window, null(), 0);
     }
 
+    pub(super) unsafe fn host_rtt(&self, milliseconds: Option<u64>) {
+        let milliseconds = milliseconds.filter(|ms| (1..=9999).contains(ms));
+        let rect = VISUAL.with_borrow_mut(|state| {
+            if state.host_rtt == milliseconds {
+                return None;
+            }
+            state.host_rtt = milliseconds;
+            Some(room_rtt_rect(state.layout, state.dpi))
+        });
+        if let Some(rect) = rect {
+            InvalidateRect(self.window, &rect, 0);
+        }
+    }
+
     pub unsafe fn progress(&self, position: u64, duration: u64, scrubbing: bool) {
         if !scrubbing {
             let units = position
@@ -1651,6 +1667,10 @@ impl Native {
         InvalidateRect(self.volume, null(), 0);
     }
 
+    pub fn room_uses_dark_theme(&self) -> bool {
+        !PALETTE.with(|colors| colors.get().0)
+    }
+
     pub unsafe fn theme(&self, appearance: Appearance, accent: Accent) {
         let light = match appearance {
             Appearance::Auto => system_uses_light(),
@@ -1658,6 +1678,7 @@ impl Native {
             Appearance::Dark => false,
         };
         let old = PALETTE.with(|colors| colors.replace((light, accent)));
+        lan_room::update_theme(self.window, !light);
         if old != (light, accent) {
             EDIT_BRUSH.with(|slot| {
                 DeleteObject(slot.replace(CreateSolidBrush(themed(CONTROL))));
@@ -1901,6 +1922,7 @@ impl Native {
         heart_mode.divider = true;
         items.push(heart_mode);
         items.push(Item::new(POPUP_CREATE_PLAYLIST, "新建歌单…", "\u{e710}"));
+        items.push(Item::new(POPUP_LAN_ROOM, "一起听", "\u{e716}"));
         account_menu::open(
             self.window,
             self.button(ONLINE_MENU),
@@ -3638,7 +3660,7 @@ unsafe fn antialiased_cover(
     })
 }
 
-unsafe fn cover_image(hdc: HDC, cover: &Cover, rect: RECT, radius: i32) {
+pub(super) unsafe fn cover_image(hdc: HDC, cover: &Cover, rect: RECT, radius: i32) {
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
     if w <= 0 || h <= 0 {
         return;
@@ -3740,6 +3762,64 @@ unsafe fn paint_to(hdc: HDC, dirty: RECT, buffered: bool) {
     paint_view(hdc, dirty, buffered, None, true);
 }
 
+// Keep latency in the pre-existing status band, clear of the slider and native
+// buttons. In lyrics mode there is a reserved 23-DIP gap between artist and seek.
+fn room_rtt_box(g: Geometry) -> (i32, i32, i32, i32) {
+    if g.lyrics {
+        let page = pages::LyricsLayout::new(g);
+        (
+            page.artwork_x + page.artwork / 2 - 35,
+            page.seek_y() - 21,
+            70,
+            18,
+        )
+    } else {
+        (g.width / 2 - 35, g.footer - 28, 70, 18)
+    }
+}
+
+fn room_rtt_rect(g: Geometry, dpi: i32) -> RECT {
+    let (x, y, w, h) = room_rtt_box(g);
+    let p = |v| v * dpi / 96;
+    RECT {
+        left: p(x),
+        top: p(y),
+        right: p(x + w),
+        bottom: p(y + h),
+    }
+}
+
+unsafe fn paint_room_rtt(hdc: HDC, state: &Visual, dirty: RECT) {
+    let Some(ms) = state.host_rtt else { return };
+    let g = state.layout;
+    let bounds = room_rtt_rect(g, state.dpi);
+    if bounds.left >= dirty.right
+        || bounds.right <= dirty.left
+        || bounds.top >= dirty.bottom
+        || bounds.bottom <= dirty.top
+    {
+        return;
+    }
+    let foreground = if g.lyrics || !PALETTE.with(|slot| slot.get().0) {
+        rgb(143, 226, 165)
+    } else {
+        rgb(20, 112, 59)
+    };
+    if !g.lyrics {
+        // A low-contrast backing separates the number from any scrollable
+        // content behind the rail; keep it as small as the single datum.
+        rounded(hdc, bounds, 7 * state.dpi / 96, PANEL);
+    }
+    text(
+        hdc,
+        &format!("{ms} ms"),
+        bounds,
+        state.small,
+        foreground,
+        DT_CENTER,
+    );
+}
+
 unsafe fn paint_view(hdc: HDC, dirty: RECT, buffered: bool, owner: Option<HWND>, detail_art: bool) {
     let draw = |hdc| {
         VISUAL.with_borrow(|state| {
@@ -3757,6 +3837,7 @@ unsafe fn paint_view(hdc: HDC, dirty: RECT, buffered: bool, owner: Option<HWND>,
             let content_w = g.right - g.main;
             if g.lyrics {
                 pages::paint_lyrics(hdc, state, dirty);
+                paint_room_rtt(hdc, state, dirty);
                 return;
             }
             fill(hdc, &dirty, BG);
@@ -3941,17 +4022,23 @@ unsafe fn paint_view(hdc: HDC, dirty: RECT, buffered: bool, owner: Option<HWND>,
                 }
             }
             if !state.status.is_empty() {
+                let status_w = if state.host_rtt.is_some() {
+                    (room_rtt_box(g).0 - g.main - 12).max(0)
+                } else {
+                    content_w
+                };
                 write(
                     &state.status,
                     g.main,
                     g.footer - 27,
-                    content_w,
+                    status_w,
                     22,
                     state.small,
                     MUTED,
                     0,
                 );
             }
+            paint_room_rtt(hdc, state, dirty);
             fill(hdc, &rect(0, g.footer, g.width, 64), PANEL);
             let cover_rect = rect(g.main, g.footer + 10, 44, 44);
             if let Some(cover) = &state.track_cover {
@@ -4008,5 +4095,41 @@ unsafe fn paint_view(hdc: HDC, dirty: RECT, buffered: bool, owner: Option<HWND>,
         });
     } else {
         draw(hdc);
+    }
+}
+
+#[cfg(test)]
+mod room_latency_layout_tests {
+    use super::*;
+
+    #[test]
+    fn rtt_stays_over_the_rail_without_hitting_controls_across_dpi() {
+        for (w, h) in [(1080, 620), (1280, 720), (1920, 1080), (2560, 1600)] {
+            let regular = Geometry {
+                width: w,
+                height: h,
+                main: 62,
+                right: w - 62,
+                footer: h - 64,
+                lyrics: false,
+            };
+            for dpi in [96, 120, 144, 192] {
+                let p = |v| v * dpi / 96;
+                let r = room_rtt_rect(regular, dpi);
+                assert!(r.bottom <= p(regular.footer - 9));
+                assert!(r.left > p(regular.main + 140));
+                assert!(r.right < p(regular.right - 113));
+                let lyrics = Geometry {
+                    lyrics: true,
+                    ..regular
+                };
+                let page = pages::LyricsLayout::new(lyrics);
+                let r = room_rtt_rect(lyrics, dpi);
+                assert!(r.left >= p(page.artwork_x));
+                assert!(r.right <= p(page.artwork_x + page.artwork));
+                assert!(r.top >= p(page.metadata_y() + 47));
+                assert!(r.bottom <= p(page.seek_y()));
+            }
+        }
     }
 }

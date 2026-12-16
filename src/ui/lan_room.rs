@@ -1,0 +1,3282 @@
+//! Modeless Kumori listening room. Local-only unless the user chooses Remote. A room controller owns all network,
+//! queue and permission state; this window only reports explicit user actions.
+use crate::{
+    covers::{self, Cover},
+    lan_room::{ChatMessage, Member},
+};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    net::{Ipv4Addr, SocketAddrV4},
+    ptr::null_mut,
+    sync::{OnceLock, mpsc},
+    time::Instant,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::{Dwm::*, Gdi::*},
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX},
+    },
+    UI::{
+        Controls::*,
+        HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+        Input::KeyboardAndMouse::*,
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::*,
+    },
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Host {
+        bind: String,
+        nickname: String,
+        remote: bool,
+        endpoint: String,
+    },
+    Join {
+        invitation: String,
+        nickname: String,
+        remote: bool,
+    },
+    Submit {
+        track_id: u64,
+    },
+    Decide {
+        request_id: u64,
+        approve: bool,
+    },
+    Chat {
+        text: String,
+    },
+    Transfer {
+        member_id: u64,
+    },
+    Leave,
+    PlayApproved,
+    RenewInvite,
+    SubmitCurrent,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Role {
+    #[default]
+    Offline,
+    Host,
+    Guest,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub id: u64,
+    pub title: String,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Model {
+    pub role: Role,
+    pub remote: bool,
+    pub invitation: String,
+    pub status: String,
+    pub members: Vec<Member>, // controller always first, regardless of TCP relay ownership
+    pub self_id: u64,
+    pub messages: Vec<ChatMessage>,
+    pub default_nick: String,
+    pub bind_hint: String,
+    pub router_ip: Option<Ipv4Addr>,
+    pub can_invite: bool,
+    pub is_creator: bool,
+    pub queue: Vec<String>,
+    pub requests: Vec<Request>,
+}
+
+const WIDTH: i32 = 856;
+const HEIGHT: i32 = 616;
+const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+const HOST: i32 = 200;
+const JOIN: i32 = 201;
+const SUBMIT: i32 = 202;
+const APPROVE: i32 = 203;
+const REJECT: i32 = 204;
+const LEAVE: i32 = 205;
+const COPY: i32 = 206;
+const PLAY_APPROVED: i32 = 207;
+const SUBMIT_CURRENT: i32 = 208;
+const RENEW: i32 = 209;
+const SEND: i32 = 210;
+const LAN: i32 = 211;
+const REMOTE: i32 = 212;
+const VPN: i32 = 213;
+const TCP: i32 = 214;
+const LISTEN_CHOICES: i32 = 215;
+const NICK: i32 = 221;
+const ADDRESS: i32 = 222;
+const INVITE_INPUT: i32 = 223;
+const SONG: i32 = 224;
+const INVITE: i32 = 225;
+const MEMBERS: i32 = 226;
+const CHATS: i32 = 227;
+const MESSAGE: i32 = 228;
+const ONLINE_COUNT: i32 = 229;
+const REQUEST: i32 = 230;
+const STATUS: i32 = 231;
+const ROLE: i32 = 232;
+const HINT: i32 = 233;
+const LOBBY_TITLE: i32 = 234;
+const FOOTER: i32 = 235;
+const ENDPOINT: i32 = 236;
+const CONNECTION: i32 = 237;
+const SUBTITLE: i32 = 238;
+const BIND_NOTE: i32 = 239;
+const ENDPOINT_LABEL: i32 = 240;
+const JOIN_NOTE: i32 = 241;
+const SHARING_NOTE: i32 = 242;
+const HEADING: i32 = 243;
+const CREATE_TITLE: i32 = 244;
+const JOIN_TITLE: i32 = 245;
+const APPNAME: i32 = 246;
+const LOCAL_NOTE: i32 = 247;
+const BIND_LABEL: i32 = 248;
+const GUEST_NOTE: i32 = 249;
+const OPEN_TIMER: usize = 4;
+const CORNER: i32 = 12;
+const OFFLINE_CARD: [i32; 4] = [194, 14, 646, 544];
+const ONLINE_CARD: [i32; 4] = [236, 14, 604, 524];
+const ACTION_LIMIT: usize = 32;
+const MEMBER_HEIGHT: i32 = 60;
+const MAX_CHAT: usize = 256;
+const AVATAR_READY: u32 = WM_APP + 108;
+const TRAY_HIDE: u32 = WM_APP + 109;
+
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: u32,
+    panel: u32,
+    button: u32,
+    press: u32,
+    text: u32,
+    focus: u32,
+    muted: u32,
+    mine: u32,
+    avatar: u32,
+    alert: u32,
+    primary: u32,
+    hover: u32,
+    border: u32,
+    dark: bool,
+}
+const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+// Match Kumori Settings' 12px sheets, Control, rose(), pressed items,
+// default text and active-tab colours. Never borrow the system EDIT brush.
+impl Palette {
+    fn new(dark: bool) -> Self {
+        let tone = |night, day| if dark { night } else { day };
+        let rose = tone(rgb(255, 109, 159), rgb(155, 37, 88));
+        let active = tone(rgb(54, 45, 52), rgb(248, 225, 236));
+        Self {
+            bg: tone(rgb(34, 34, 34), rgb(250, 250, 251)),
+            panel: tone(rgb(41, 41, 43), rgb(242, 243, 246)),
+            button: tone(rgb(50, 50, 50), rgb(231, 233, 236)),
+            hover: tone(rgb(58, 58, 58), rgb(217, 221, 227)),
+            border: tone(rgb(65, 65, 65), rgb(207, 210, 215)),
+            press: tone(rgb(68, 63, 69), rgb(225, 214, 222)),
+            text: tone(rgb(255, 255, 255), rgb(31, 34, 37)),
+            focus: rose,
+            muted: tone(rgb(176, 176, 176), rgb(80, 86, 93)),
+            mine: active,
+            avatar: active,
+            alert: rose,
+            primary: active,
+            dark,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Route {
+    #[default]
+    Local,
+    Virtual,
+    Forward,
+}
+impl Route {
+    fn remote(self) -> bool {
+        self != Self::Local
+    }
+    fn active(self, id: i32) -> bool {
+        match id {
+            LAN => self == Self::Local,
+            REMOTE => self.remote(),
+            VPN => self == Self::Virtual,
+            TCP => self == Self::Forward,
+            _ => false,
+        }
+    }
+    fn select(self, id: i32) -> Self {
+        match id {
+            LAN => Self::Local,
+            REMOTE if !self.remote() => Self::Virtual,
+            VPN if self.remote() => Self::Virtual,
+            TCP if self.remote() => Self::Forward,
+            _ => self,
+        }
+    }
+    fn slot(self) -> usize {
+        match self {
+            Self::Local => 0,
+            Self::Virtual => 1,
+            Self::Forward => 2,
+        }
+    }
+    fn hint(self, local: &str) -> &str {
+        match self {
+            Self::Local => local,
+            Self::Virtual => "",
+            Self::Forward => "127.0.0.1:48370",
+        }
+    }
+    fn defaults(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self {
+            Self::Local => (
+                "局域网",
+                "连接同一局域网的朋友，无需额外的联机工具。",
+                "局域网地址",
+                "复制邀请后私发给朋友。只接受同一私有子网的连接。",
+            ),
+            Self::Virtual => (
+                "异地联机",
+                "使用已有的虚拟网络或 TCP 转发。只有房主需要设置地址。",
+                "虚拟网卡地址",
+                "大家先加入同一虚拟网络，再用房主的虚拟 IPv4 和端口开房。",
+            ),
+            Self::Forward => (
+                "异地联机",
+                "使用已有的虚拟网络或 TCP 转发。只有房主需要设置地址。",
+                "本机监听地址",
+                "同机 Sakura 用 127.0.0.1；路由器映射用本机 IP。对外入口填公网地址和外部端口。",
+            ),
+        }
+    }
+}
+
+struct Pane {
+    owner: HWND,
+    hwnd: HWND,
+    notify: u32,
+    objects: HashMap<i32, HWND>,
+    pending: Vec<Action>,
+    model: Option<Model>,
+    route: Route,
+    addresses: [String; 3],
+    opening: Option<Instant>,
+    hover: i32,
+    focused_edit: i32,
+    palette: Palette,
+    font: HFONT,
+    small: HFONT,
+    heading: HFONT,
+    bold: HFONT,
+    background: HBRUSH,
+    panel: HBRUSH,
+    control: HBRUSH,
+    dpi: u32,
+    menu: bool,
+    composing: bool,
+    cursor: usize,
+    bubbles: Vec<Bubble>,
+    avatars: HashMap<String, Option<Cover>>,
+    avatar_tx: mpsc::Sender<(String, Option<Cover>)>,
+    avatar_rx: mpsc::Receiver<(String, Option<Cover>)>,
+    active: usize,
+}
+impl Drop for Pane {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.font);
+            DeleteObject(self.small);
+            DeleteObject(self.heading);
+            DeleteObject(self.bold);
+            DeleteObject(self.panel);
+            DeleteObject(self.background);
+            DeleteObject(self.control);
+        }
+    }
+}
+thread_local! {
+    static ROOMS:RefCell<HashMap<usize,Pane>>=RefCell::new(HashMap::new());
+}
+fn read<T>(hwnd: HWND, f: impl FnOnce(&Pane) -> T) -> Option<T> {
+    ROOMS.with_borrow(|rooms| rooms.get(&(hwnd as usize)).map(f))
+}
+fn change<T>(hwnd: HWND, f: impl FnOnce(&mut Pane) -> T) -> Option<T> {
+    ROOMS.with_borrow_mut(|rooms| rooms.get_mut(&(hwnd as usize)).map(f))
+}
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn px(v: i32, dpi: u32) -> i32 {
+    ((v as i64 * dpi as i64 + 48) / 96) as i32
+}
+fn private_bind(s: &str) -> bool {
+    s.parse::<SocketAddrV4>().is_ok_and(|addr| {
+        addr.port() != 0 && addr.ip().is_private() && *addr.ip() != Ipv4Addr::UNSPECIFIED
+    })
+}
+// Syntax only. The transport owns address policy, interface checks,
+// DNS and authentication. Neither editing nor switching tabs opens a socket.
+fn concrete_bind(s: &str) -> bool {
+    s.parse::<SocketAddrV4>().is_ok_and(|a| {
+        let ip = *a.ip();
+        a.port() != 0
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !ip.is_broadcast()
+            && !ip.is_link_local()
+            && ip.octets()[0] != 0
+    })
+}
+fn endpoint_syntax(s: &str) -> bool {
+    let Some((name, port)) = s.rsplit_once(':') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|x| {
+            !x.is_empty()
+                && x.len() <= 63
+                && !x.starts_with('-')
+                && !x.ends_with('-')
+                && x.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListenChoice {
+    LocalIp,
+    Sakura,
+}
+impl ListenChoice {
+    const ITEMS: [(Self, &'static str); 2] =
+        [(Self::LocalIp, "本机 IP"), (Self::Sakura, "Sakura 配置")];
+    fn alias(self) -> &'static str {
+        Self::ITEMS
+            .iter()
+            .find(|(kind, _)| *kind == self)
+            .map_or("", |(_, label)| label)
+    }
+    fn from_command(command: u32) -> Option<Self> {
+        Self::ITEMS
+            .get(command.checked_sub(1)? as usize)
+            .map(|(kind, _)| *kind)
+    }
+}
+fn listen_choice(
+    choice: ListenChoice,
+    candidate: Option<Ipv4Addr>,
+    previous: &str,
+) -> Result<(String, bool), &'static str> {
+    let ip = match choice {
+        ListenChoice::LocalIp => candidate
+            .filter(Ipv4Addr::is_private)
+            .ok_or("未确认唯一的本机 IPv4，监听地址未改；你可以手动填写。")?,
+        ListenChoice::Sakura => Ipv4Addr::LOCALHOST,
+    };
+    let port = previous
+        .rsplit_once(':')
+        .map(|(_, port)| port.trim())
+        .filter(|port| {
+            !port.is_empty()
+                && port.bytes().all(|c| c.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|port| port != 0)
+        });
+    Ok((format!("{ip}:{}", port.unwrap_or_default()), port.is_some()))
+}
+fn host_request(
+    route: Route,
+    local: &str,
+    advertised: &str,
+    nickname: String,
+) -> Result<Action, &'static str> {
+    let bind = local.trim();
+    let endpoint = match route {
+        Route::Local if private_bind(bind) => "",
+        Route::Local => return Err("请填写本机的局域网 IPv4 和端口，例如 192.168.1.20:48370。"),
+        Route::Virtual
+            if concrete_bind(bind)
+                && bind
+                    .parse::<SocketAddrV4>()
+                    .is_ok_and(|a| !a.ip().is_loopback()) =>
+        {
+            bind
+        }
+        Route::Virtual => return Err("请使用本机虚拟网卡的 IPv4 和端口，不能使用通配或回环地址。"),
+        Route::Forward if !concrete_bind(bind) => {
+            return Err("请填写本机监听的 IPv4 和端口，例如 127.0.0.1:48370。");
+        }
+        Route::Forward if !endpoint_syntax(advertised.trim()) => {
+            return Err("请填写转发服务给出的域名或 IPv4 和端口，不要添加网址前缀。");
+        }
+        Route::Forward => advertised.trim(),
+    };
+    Ok(Action::Host {
+        bind: bind.into(),
+        nickname,
+        remote: route.remote(),
+        endpoint: endpoint.into(),
+    })
+}
+fn join_request(route: Route, raw: &str, nickname: String) -> Result<Action, &'static str> {
+    let invitation = raw.trim();
+    if invitation.is_empty() {
+        return Err("请粘贴房主复制的完整邀请。");
+    }
+    let is_remote = invitation.split_whitespace().next() == Some("KUMORI-REMOTE/1");
+    if is_remote && !route.remote() {
+        return Err("这是异地邀请。请先选择左侧「异地联机」，核对地址后再加入。");
+    }
+    if !is_remote && route.remote() {
+        return Err("请选择「局域网」加入本地房间，或粘贴完整的异地邀请。");
+    }
+    Ok(Action::Join {
+        invitation: invitation.into(),
+        nickname,
+        remote: route.remote(),
+    })
+}
+fn song_id(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>()
+        .ok()
+        .filter(|id| (1..=9_007_199_254_740_991).contains(id))
+}
+fn printable(s: &str, max: usize) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{2028}'|'\u{2029}')
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(max)
+        .collect()
+}
+
+fn chat_text(s: &str) -> Option<String> {
+    let s = s.trim();
+    (!s.is_empty() && s.chars().count() <= MAX_CHAT && printable(s, MAX_CHAT) == s)
+        .then(|| s.to_owned())
+}
+fn transfer_allowed(model: &Model, target: u64) -> bool {
+    model.role == Role::Host
+        && model.members.first().is_some_and(|m| m.id == model.self_id)
+        && target != model.self_id
+        && model.members.iter().skip(1).any(|m| m.id == target)
+}
+fn cdn_avatar(raw: &str) -> bool {
+    let Some((host, path)) = raw.strip_prefix("https://").and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    let Some(server) = host
+        .strip_suffix(".music.126.net")
+        .and_then(|h| h.strip_prefix('p'))
+    else {
+        return false;
+    };
+    let digits = server.strip_suffix(['a', 'b']).unwrap_or(server);
+    raw.len() <= 384
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !path.is_empty()
+        && !path.contains(['?', '#', '\\'])
+        && !path.contains("..")
+        && path
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/_-+=.%~".contains(&c))
+}
+fn member_at(y: i32, offset: i32, height: i32, count: usize) -> Option<usize> {
+    if y < 0 || offset < 0 || height <= 0 {
+        return None;
+    }
+    let idx = ((y + offset) / height) as usize;
+    (idx < count).then_some(idx)
+}
+fn display_name(m: &Member, me: u64) -> String {
+    let label = printable(&m.nick, 32);
+    if m.id == me {
+        format!("{label} · 我")
+    } else {
+        label
+    }
+}
+fn identity(m: &Member) -> String {
+    if let Some(id) = m.netease_id.filter(|v| *v > 0) {
+        format!("ID {id}")
+    } else {
+        format!("访客 · #{}", m.id)
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Show {
+    Static,
+    Offline,
+    Direct,
+    Remote,
+    Forwarded,
+    Online,
+    Host,
+    Guest,
+}
+#[derive(Clone, Copy)]
+enum Kind {
+    Label,
+    Input(u32),
+    List,
+    Button,
+}
+struct View {
+    id: i32,
+    text: &'static str,
+    rect: [i32; 4],
+    kind: Kind,
+    group: Show,
+}
+use Kind::*;
+use Show::*;
+const fn v(id: i32, text: &'static str, rect: [i32; 4], kind: Kind, group: Show) -> View {
+    View {
+        id,
+        text,
+        rect,
+        kind,
+        group,
+    }
+}
+// Input rectangles also include their padded, owner-painted surround.
+// The editable child is inset at layout time so IME, focus and Ctrl+V remain native.
+const VIEWS: &[View] = &[
+    v(LOBBY_TITLE, "一起听", [32, 24, 142, 42], Label, Offline),
+    v(LAN, "局域网", [16, 90, 162, 42], Button, Offline),
+    v(REMOTE, "异地联机", [16, 140, 162, 42], Button, Offline),
+    v(APPNAME, "Kumori Music", [32, 510, 142, 34], Label, Offline),
+    v(HEADING, "局域网", [220, 26, 586, 41], Label, Offline),
+    v(SUBTITLE, "", [220, 69, 594, 23], Label, Offline),
+    v(2, "我的昵称", [220, 110, 121, 38], Label, Offline),
+    v(
+        NICK,
+        "输入昵称，留空则显示访客",
+        [348, 110, 466, 38],
+        Input(40),
+        Offline,
+    ),
+    v(
+        3,
+        "已登录时，会在房间里展示你的网易云 ID 和头像。",
+        [348, 151, 466, 23],
+        Label,
+        Offline,
+    ),
+    v(
+        CREATE_TITLE,
+        "创建房间",
+        [220, 191, 200, 35],
+        Label,
+        Offline,
+    ),
+    v(VPN, "虚拟组网", [570, 191, 118, 34], Button, Remote),
+    v(TCP, "TCP 转发", [696, 191, 118, 34], Button, Remote),
+    v(
+        BIND_LABEL,
+        "局域网地址",
+        [220, 239, 116, 38],
+        Label,
+        Offline,
+    ),
+    v(
+        ADDRESS,
+        "IPv4:端口",
+        [348, 239, 324, 38],
+        Input(55),
+        Offline,
+    ),
+    v(
+        LISTEN_CHOICES,
+        "监听地址预设",
+        [631, 243, 37, 30],
+        Button,
+        Forwarded,
+    ),
+    v(HOST, "创建房间", [684, 239, 130, 38], Button, Offline),
+    v(
+        ENDPOINT_LABEL,
+        "对外入口",
+        [220, 287, 115, 38],
+        Label,
+        Forwarded,
+    ),
+    v(
+        ENDPOINT,
+        "转发域名或 IPv4:端口，例如 room.example.org:22001",
+        [348, 287, 466, 38],
+        Input(260),
+        Forwarded,
+    ),
+    v(LOCAL_NOTE, "", [220, 292, 594, 25], Label, Direct),
+    v(BIND_NOTE, "", [220, 333, 594, 23], Label, Offline),
+    v(JOIN_TITLE, "加入房间", [220, 374, 365, 36], Label, Offline),
+    v(
+        INVITE_INPUT,
+        "粘贴房主发来的完整邀请",
+        [220, 421, 452, 38],
+        Input(768),
+        Offline,
+    ),
+    v(JOIN, "加入房间", [684, 421, 130, 38], Button, Offline),
+    v(JOIN_NOTE, "", [220, 466, 594, 24], Label, Offline),
+    v(
+        SHARING_NOTE,
+        "各自用网易云账号播放。只与信任的人分享邀请，不会传输音频或登录凭据。",
+        [220, 512, 594, 27],
+        Label,
+        Offline,
+    ),
+    v(ONLINE_COUNT, "在线 0 人", [26, 21, 192, 38], Label, Online),
+    v(CONNECTION, "", [26, 62, 198, 26], Label, Online),
+    v(MEMBERS, "房间成员", [12, 95, 213, 438], List, Online),
+    v(ROLE, "房间聊天", [258, 20, 218, 46], Label, Online),
+    v(COPY, "复制邀请", [494, 25, 100, 36], Button, Host),
+    v(RENEW, "换邀请码", [604, 25, 100, 36], Button, Host),
+    v(LEAVE, "退出房间", [714, 25, 102, 36], Button, Online),
+    v(CHATS, "聊天记录", [248, 76, 580, 257], List, Online),
+    v(
+        MESSAGE,
+        "输入消息，按 Enter 发送",
+        [258, 343, 458, 38],
+        Input(512),
+        Online,
+    ),
+    v(SEND, "发送", [728, 343, 88, 38], Button, Online),
+    v(REQUEST, "暂无点歌申请", [258, 400, 558, 30], Label, Host),
+    v(APPROVE, "批准并加入队列", [258, 439, 154, 37], Button, Host),
+    v(REJECT, "拒绝", [424, 439, 88, 37], Button, Host),
+    v(
+        PLAY_APPROVED,
+        "立即播放点歌",
+        [664, 439, 152, 37],
+        Button,
+        Host,
+    ),
+    v(
+        GUEST_NOTE,
+        "选中一首网易云歌曲，或输入歌曲 ID 向房主点歌。",
+        [258, 400, 558, 30],
+        Label,
+        Guest,
+    ),
+    v(SONG, "网易云歌曲 ID", [258, 439, 234, 37], Input(18), Guest),
+    v(SUBMIT, "申请播放", [504, 439, 108, 37], Button, Guest),
+    v(
+        SUBMIT_CURRENT,
+        "申请选中的歌曲",
+        [664, 439, 152, 37],
+        Button,
+        Guest,
+    ),
+    v(HINT, "", [258, 488, 558, 30], Label, Online),
+    v(FOOTER, "", [24, 545, 809, 24], Label, Online),
+    v(STATUS, "", [24, 575, 809, 28], Label, Static),
+];
+fn shown(group: Show, role: Role, route: Route) -> bool {
+    match group {
+        Static => true,
+        Offline => role == Role::Offline,
+        Direct => role == Role::Offline && route != Route::Forward,
+        Remote => role == Role::Offline && route.remote(),
+        Forwarded => role == Role::Offline && route == Route::Forward,
+        Online => role != Role::Offline,
+        Host => role == Role::Host,
+        Guest => role == Role::Guest,
+    }
+}
+fn in_card(id: i32) -> bool {
+    !matches!(
+        id,
+        LAN | REMOTE
+            | APPNAME
+            | LOBBY_TITLE
+            | ONLINE_COUNT
+            | CONNECTION
+            | MEMBERS
+            | STATUS
+            | FOOTER
+    )
+}
+
+unsafe fn find(owner: HWND) -> Option<HWND> {
+    ROOMS.with(|rooms| {
+        rooms
+            .borrow()
+            .values()
+            .find(|p| p.owner == owner)
+            .map(|p| p.hwnd)
+    })
+}
+fn get_text(hwnd: HWND) -> String {
+    if hwnd.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut data = vec![0; (GetWindowTextLengthW(hwnd).clamp(0, 20000) + 1) as usize];
+        let count = GetWindowTextW(hwnd, data.as_mut_ptr(), data.len() as i32);
+        String::from_utf16_lossy(&data[..count.max(0) as usize])
+    }
+}
+fn set_text(hwnd: HWND, value: &str) {
+    if !hwnd.is_null() && get_text(hwnd) != value {
+        unsafe {
+            SetWindowTextW(hwnd, wide(value).as_ptr());
+        }
+    }
+}
+
+fn style_font(id: i32, p: &Pane) -> HFONT {
+    match id {
+        LOBBY_TITLE | HEADING | ONLINE_COUNT | ROLE => p.heading,
+        CREATE_TITLE | JOIN_TITLE => p.bold,
+        HINT | FOOTER | CONNECTION | SHARING_NOTE | BIND_NOTE | JOIN_NOTE | LOCAL_NOTE
+        | APPNAME | 3 => p.small,
+        _ => p.font,
+    }
+}
+fn layout_rect(view: &View, dpi: u32, route: Route) -> [i32; 4] {
+    let [x, y, w, h] = view.rect;
+    let [mut left, mut top, mut right, mut bottom] = [x, y, x + w, y + h].map(|n| px(n, dpi));
+    if let Input(_) = view.kind {
+        left += px(11, dpi);
+        right -= px(
+            if view.id == ADDRESS && route == Route::Forward {
+                46
+            } else {
+                11
+            },
+            dpi,
+        );
+        // Single-line EDIT won't centre its text vertically by itself.
+        let inner = px(20, dpi);
+        top += (bottom - top - inner) / 2;
+        bottom = top + inner;
+    }
+    [left, top, right - left, bottom - top]
+}
+unsafe fn caption_theme(hwnd: HWND, palette: Palette) {
+    let mode = i32::from(palette.dark);
+    let corner = DWMWCP_ROUND;
+    for (what, data) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, mode as u32),
+        (DWMWA_WINDOW_CORNER_PREFERENCE, corner as u32),
+        (DWMWA_CAPTION_COLOR, palette.bg),
+        (DWMWA_TEXT_COLOR, palette.text),
+    ] {
+        let _ = DwmSetWindowAttribute(hwnd, what as u32, (&data as *const u32).cast(), 4);
+    }
+    for id in [CHATS, MEMBERS] {
+        let child = GetDlgItem(hwnd, id);
+        if !child.is_null() {
+            let _ = SetWindowTheme(
+                child,
+                if palette.dark {
+                    windows_sys::w!("DarkMode_Explorer")
+                } else {
+                    windows_sys::w!("Explorer")
+                },
+                std::ptr::null(),
+            );
+        }
+    }
+}
+pub(super) fn update_theme(owner: HWND, dark: bool) {
+    let Some(hwnd) = (unsafe { find(owner) }) else {
+        return;
+    };
+    if read(hwnd, |p| p.palette.dark) == Some(dark) {
+        return;
+    }
+    let palette = Palette::new(dark);
+    unsafe {
+        change(hwnd, |p| {
+            for (brush, color) in [
+                (&mut p.background, palette.bg),
+                (&mut p.panel, palette.panel),
+                (&mut p.control, palette.button),
+            ] {
+                let next = CreateSolidBrush(color);
+                if !next.is_null() {
+                    DeleteObject(std::mem::replace(brush, next));
+                }
+            }
+            p.palette = palette;
+        });
+        caption_theme(hwnd, palette);
+        RedrawWindow(
+            hwnd,
+            std::ptr::null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+        );
+    }
+}
+fn opening_alpha(progress: f32) -> u8 {
+    (255.0 * (1.0 - (1.0 - progress.clamp(0., 1.)).powi(3))).round() as u8
+}
+unsafe fn end_open(hwnd: HWND) {
+    KillTimer(hwnd, OPEN_TIMER);
+    change(hwnd, |p| p.opening = None);
+    let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if style & WS_EX_LAYERED as isize != 0 {
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED as isize));
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        RedrawWindow(
+            hwnd,
+            std::ptr::null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+        );
+    }
+}
+unsafe fn reveal(hwnd: HWND) {
+    if IsWindowVisible(hwnd) == 0 && super::native::client_motion_enabled() {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED as isize);
+        if SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) != 0
+            && SetTimer(hwnd, OPEN_TIMER, 12, None) != 0
+        {
+            change(hwnd, |p| p.opening = Some(Instant::now()));
+        } else {
+            end_open(hwnd);
+        }
+    }
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    SetForegroundWindow(hwnd);
+}
+unsafe fn tick_open(hwnd: HWND) {
+    let Some(Some(start)) = read(hwnd, |p| p.opening) else {
+        end_open(hwnd);
+        return;
+    };
+    let progress = start.elapsed().as_secs_f32() / 0.150;
+    if progress >= 1.0
+        || !super::native::client_motion_enabled()
+        || SetLayeredWindowAttributes(hwnd, 0, opening_alpha(progress), LWA_ALPHA) == 0
+    {
+        end_open(hwnd);
+    }
+}
+fn make_font(size: i32, weight: i32, dpi: u32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -px(size, dpi),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            DEFAULT_PITCH as u32,
+            windows_sys::w!("Microsoft YaHei UI"),
+        )
+    }
+}
+unsafe fn resize_room(hwnd: HWND, suggested: RECT, dpi: u32) {
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(
+        MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST),
+        &mut monitor,
+    ) == 0
+    {
+        return;
+    }
+    let a = monitor.rcWork;
+    let mut bounds = RECT::default();
+    AdjustWindowRectExForDpi(&mut bounds, STYLE, 0, WS_EX_CONTROLPARENT, dpi);
+    let fw = bounds.right - bounds.left;
+    let fh = bounds.bottom - bounds.top;
+    let scale = (dpi as i32)
+        .min((a.right - a.left - fw) * 96 / WIDTH)
+        .min((a.bottom - a.top - fh) * 96 / HEIGHT)
+        .max(48) as u32;
+    let (w, h) = (px(WIDTH, scale) + fw, px(HEIGHT, scale) + fh);
+    let pos = (
+        suggested.left.max(a.left).min((a.right - w).max(a.left)),
+        suggested.top.max(a.top).min((a.bottom - h).max(a.top)),
+    );
+    let Some((objects, fonts, model, route)) = change(hwnd, |p| {
+        p.dpi = scale;
+        let old = [
+            std::mem::replace(&mut p.font, make_font(14, 400, scale)),
+            std::mem::replace(&mut p.small, make_font(12, 400, scale)),
+            std::mem::replace(&mut p.heading, make_font(22, 700, scale)),
+            std::mem::replace(&mut p.bold, make_font(16, 600, scale)),
+        ];
+        (
+            p.objects.clone(),
+            old,
+            p.model.clone().unwrap_or_default(),
+            p.route,
+        )
+    }) else {
+        return;
+    };
+    SetWindowPos(
+        hwnd,
+        null_mut(),
+        pos.0,
+        pos.1,
+        w,
+        h,
+        SWP_NOACTIVATE | SWP_NOZORDER,
+    );
+    for view in VIEWS {
+        let child = objects[&view.id];
+        let [x, y, width, height] = layout_rect(view, scale, route);
+        if let Some(font) = read(hwnd, |p| style_font(view.id, p)) {
+            SendMessageW(child, WM_SETFONT, font as usize, 0);
+        }
+        SetWindowPos(
+            child,
+            null_mut(),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOREDRAW | SWP_NOACTIVATE,
+        );
+    }
+    for f in fonts {
+        DeleteObject(f);
+    }
+    set_range(
+        objects[&MEMBERS],
+        px(MEMBER_HEIGHT, scale) * model.members.len() as i32,
+        0,
+    );
+    reset_bubbles(hwnd, objects[&CHATS], &model, false);
+    RedrawWindow(
+        hwnd,
+        std::ptr::null(),
+        null_mut(),
+        RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME,
+    );
+}
+/// Opens or reveals the room window without stealing the audio/message loop.
+/// The controller owns `notify_message`, normally an unused WM_APP value.
+pub(super) fn open(owner: HWND, dark: bool, notify_message: u32) -> bool {
+    if let Some(hwnd) = unsafe { find(owner) } {
+        update_theme(owner, dark);
+        unsafe {
+            reveal(hwnd);
+        }
+        return true;
+    }
+    unsafe {
+        static CLASS: OnceLock<bool> = OnceLock::new();
+        let class = wide("KumoriLanRoomWindow");
+        let instance = GetModuleHandleW(std::ptr::null());
+        let list_class = wide("KumoriLanList");
+        if !*CLASS.get_or_init(|| {
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = instance;
+            wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+            wc.lpszClassName = class.as_ptr();
+            if RegisterClassW(&wc) == 0 {
+                return false;
+            }
+            wc.lpfnWndProc = Some(list_proc);
+            wc.lpszClassName = list_class.as_ptr();
+            RegisterClassW(&wc) != 0
+        }) {
+            return false;
+        }
+        let native_dpi = GetDpiForWindow(owner).max(96);
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        AdjustWindowRectExForDpi(&mut frame, STYLE, 0, WS_EX_CONTROLPARENT, native_dpi);
+        let fw = frame.right - frame.left;
+        let fh = frame.bottom - frame.top;
+        let mut parent: RECT = std::mem::zeroed();
+        GetWindowRect(owner, &mut parent);
+        let mut monitor: MONITORINFO = std::mem::zeroed();
+        monitor.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let has_monitor = GetMonitorInfoW(
+            MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        ) != 0;
+        let area = monitor.rcWork;
+        let dpi = if has_monitor {
+            (native_dpi as i32)
+                .min((area.right - area.left - fw) * 96 / WIDTH)
+                .min((area.bottom - area.top - fh) * 96 / HEIGHT)
+                .max(48) as u32
+        } else {
+            native_dpi
+        };
+        let wr = px(WIDTH, dpi) + fw;
+        let hr = px(HEIGHT, dpi) + fh;
+        let mut x = (parent.left + parent.right - wr) / 2;
+        let mut y = (parent.top + parent.bottom - hr) / 2;
+        if has_monitor {
+            x = x.max(area.left).min((area.right - wr).max(area.left));
+            y = y.max(area.top).min((area.bottom - hr).max(area.top));
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            class.as_ptr(),
+            wide("一起听 · Kumori Music").as_ptr(),
+            STYLE,
+            x,
+            y,
+            wr,
+            hr,
+            owner,
+            null_mut(),
+            instance,
+            null_mut(),
+        );
+        if hwnd.is_null() {
+            return false;
+        }
+        let palette = Palette::new(dark);
+        let font = make_font(14, 400, dpi);
+        for size in [ICON_BIG, ICON_SMALL] {
+            let icon = SendMessageW(owner, WM_GETICON, size as usize, 0);
+            if icon != 0 {
+                SendMessageW(hwnd, WM_SETICON, size as usize, icon);
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut pane = Pane {
+            avatar_tx: tx,
+            avatar_rx: rx,
+            active: 0,
+            menu: false,
+            cursor: 0,
+            composing: false,
+            bubbles: Vec::new(),
+            avatars: HashMap::new(),
+            small: make_font(12, 400, dpi),
+            heading: make_font(22, 700, dpi),
+            bold: make_font(16, 600, dpi),
+            route: Route::Local,
+            addresses: Default::default(),
+            opening: None,
+            hover: 0,
+            focused_edit: 0,
+            owner,
+            hwnd,
+            notify: notify_message,
+            objects: HashMap::new(),
+            pending: Vec::new(),
+            model: None,
+            palette,
+            font,
+            background: CreateSolidBrush(palette.bg),
+            control: CreateSolidBrush(palette.button),
+            panel: CreateSolidBrush(palette.panel),
+            dpi,
+        };
+        for view in VIEWS {
+            let (class, style) = match view.kind {
+                Label => ("STATIC", SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX),
+                Input(_) => ("EDIT", WS_TABSTOP | ES_LEFT as u32 | ES_AUTOHSCROLL as u32),
+                List => ("KumoriLanList", WS_VSCROLL | WS_TABSTOP),
+                Button => ("BUTTON", WS_TABSTOP | BS_OWNERDRAW as u32),
+            };
+            let [x, y, w, h] = layout_rect(view, dpi, Route::Local);
+            let label = if matches!(view.kind, Input(_)) {
+                ""
+            } else {
+                view.text
+            };
+            let child = CreateWindowExW(
+                0,
+                wide(class).as_ptr(),
+                wide(label).as_ptr(),
+                WS_CHILD | style,
+                x,
+                y,
+                w,
+                h,
+                hwnd,
+                view.id as usize as HMENU,
+                instance,
+                null_mut(),
+            );
+            if child.is_null() {
+                DestroyWindow(hwnd);
+                return false;
+            }
+            let face = style_font(view.id, &pane);
+            if matches!(view.kind, Button) {
+                SetWindowSubclass(child, Some(button_proc), 1, 0);
+            }
+            SendMessageW(child, WM_SETFONT, face as usize, 0);
+            if let Input(cap) = view.kind {
+                SetWindowSubclass(child, Some(edit_proc), 1, 0);
+                SendMessageW(child, EM_SETLIMITTEXT, cap as usize, 0);
+                SendMessageW(child, EM_SETCUEBANNER, 1, wide(view.text).as_ptr() as isize);
+                SendMessageW(child, EM_SETMARGINS, 3, 0);
+                if view.id == INVITE_INPUT {
+                    // Protect the shared secret from shoulder surfing. A separate
+                    // label shows only the host and port before connecting.
+                    SendMessageW(child, EM_SETPASSWORDCHAR, 0x25cf, 0);
+                    SendMessageW(child, EM_EMPTYUNDOBUFFER, 0, 0);
+                }
+            }
+            pane.objects.insert(view.id, child);
+        }
+        // The invitation is never painted; copy only at the host's explicit request.
+        let copy_box = CreateWindowExW(
+            0,
+            windows_sys::w!("EDIT"),
+            std::ptr::null(),
+            WS_CHILD | ES_READONLY as u32,
+            0,
+            0,
+            0,
+            0,
+            hwnd,
+            INVITE as usize as HMENU,
+            instance,
+            null_mut(),
+        );
+        if copy_box.is_null() {
+            DestroyWindow(hwnd);
+            return false;
+        }
+        pane.objects.insert(INVITE, copy_box);
+        ROOMS.with(|rooms| rooms.borrow_mut().insert(hwnd as usize, pane));
+        caption_theme(hwnd, palette);
+        update(owner, &Model::default());
+        reveal(hwnd);
+        true
+    }
+}
+
+pub(super) fn close(owner: HWND) {
+    if let Some(hwnd) = unsafe { find(owner) } {
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn button_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    let parent = GetParent(hwnd);
+    let item = GetDlgCtrlID(hwnd);
+    match msg {
+        WM_MOUSEMOVE => {
+            let last = change(parent, |p| std::mem::replace(&mut p.hover, item)).unwrap_or(0);
+            if last != item {
+                if last != 0 {
+                    let old = GetDlgItem(parent, last);
+                    if !old.is_null() {
+                        InvalidateRect(old, std::ptr::null(), 0);
+                    }
+                }
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut track);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+        }
+        WM_MOUSELEAVE => {
+            change(parent, |p| {
+                if p.hover == item {
+                    p.hover = 0;
+                }
+            });
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        WM_UPDATEUISTATE => {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(button_proc), id);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+unsafe extern "system" fn edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    match msg {
+        WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION | WM_KILLFOCUS | WM_SETFOCUS => {
+            let parent = GetParent(hwnd);
+            let edit = GetDlgCtrlID(hwnd);
+            change(parent, |p| {
+                p.composing = msg == WM_IME_STARTCOMPOSITION;
+                if msg == WM_SETFOCUS {
+                    p.focused_edit = edit;
+                }
+                if msg == WM_KILLFOCUS && p.focused_edit == edit {
+                    p.focused_edit = 0;
+                }
+            });
+            if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS) {
+                if let Some(v) = VIEWS.iter().find(|v| v.id == edit) {
+                    let [x, y, w, h] = v.rect.map(|z| px(z, room_dpi(parent)));
+                    InvalidateRect(parent, &rect(x, y, w + 2, h + 2), 0);
+                }
+            }
+        }
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(edit_proc), id);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+/// Keep owner accelerators (especially Space, Esc and media hotkeys) from
+/// consuming room input. Dispatch non-dialog keys to their own controls.
+pub(super) fn dialog_message(owner: HWND, message: &MSG) -> bool {
+    let Some(hwnd) = (unsafe { find(owner) }) else {
+        return false;
+    };
+    unsafe {
+        if message.hwnd != hwnd && IsChild(hwnd, message.hwnd) == 0 {
+            if matches!(
+                message.message,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+            ) && (message.hwnd == owner || IsChild(owner, message.hwnd) != 0)
+                && IsWindowVisible(hwnd) != 0
+                && read(hwnd, |p| !p.menu) == Some(true)
+            {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            return false;
+        }
+        let id = GetDlgCtrlID(message.hwnd);
+        let preset = GetDlgItem(hwnd, LISTEN_CHOICES);
+        if message.message == WM_SYSKEYDOWN
+            && message.wParam as u16 == VK_DOWN
+            && id == ADDRESS
+            && IsWindowVisible(preset) != 0
+            && read(hwnd, |p| !p.composing) == Some(true)
+        {
+            if message.lParam & (1 << 30) == 0 {
+                SendMessageW(preset, BM_CLICK, 0, 0);
+            }
+            return true;
+        }
+        if message.message == WM_KEYDOWN {
+            let key = message.wParam as u16;
+            if read(hwnd, |p| p.composing) == Some(true) {
+                TranslateMessage(message);
+                DispatchMessageW(message);
+                return true;
+            }
+            if key == VK_ESCAPE {
+                ShowWindow(hwnd, SW_HIDE);
+                return true;
+            }
+            if id == LISTEN_CHOICES
+                && matches!(key, VK_RETURN | VK_DOWN)
+                && IsWindowVisible(preset) != 0
+            {
+                if message.lParam & (1 << 30) == 0 {
+                    SendMessageW(preset, BM_CLICK, 0, 0);
+                }
+                return true;
+            }
+            if key == VK_RETURN {
+                let button = match id {
+                    MESSAGE => SEND,
+                    SONG => SUBMIT,
+                    ADDRESS | ENDPOINT => HOST,
+                    INVITE_INPUT => JOIN,
+                    _ => 0,
+                };
+                if button != 0 && IsWindowVisible(GetDlgItem(hwnd, button)) != 0 {
+                    if message.lParam & (1 << 30) == 0 {
+                        SendMessageW(GetDlgItem(hwnd, button), BM_CLICK, 0, 0);
+                    }
+                    return true;
+                }
+            }
+        }
+        if IsDialogMessageW(hwnd, message) == 0 {
+            TranslateMessage(message);
+            DispatchMessageW(message);
+        }
+        true
+    }
+}
+
+pub(super) fn take_actions(owner: HWND) -> Vec<Action> {
+    ROOMS.with_borrow_mut(|rooms| {
+        rooms
+            .values_mut()
+            .find(|p| p.owner == owner)
+            .map(|p| std::mem::take(&mut p.pending))
+            .unwrap_or_default()
+    })
+}
+
+/// Avatar URLs are untrusted. The network layer also validates its own
+/// payloads. Never send a profile cookie, follow a redirect or fetch an
+/// arbitrary host. Keep at most two loads active and only retain this roster.
+fn load_avatars(hwnd: HWND) {
+    let Some(jobs) = change(hwnd, |p| {
+        let mut jobs = Vec::new();
+        let Some(m) = p.model.as_ref() else {
+            return jobs;
+        };
+        let keep = |key: &str| {
+            m.members
+                .iter()
+                .any(|u| u.netease_id.is_some() && u.avatar.as_deref() == Some(key))
+        };
+        p.avatars.retain(|key, _| keep(key));
+        while let Ok((url, avatar)) = p.avatar_rx.try_recv() {
+            p.active = p.active.saturating_sub(1);
+            if keep(&url) {
+                p.avatars.insert(url, avatar);
+            }
+        }
+        for member in &m.members {
+            if p.active >= 2 {
+                break;
+            }
+            if member.netease_id.is_none() {
+                continue;
+            }
+            let Some(url) = member.avatar.as_ref() else {
+                continue;
+            };
+            if !cdn_avatar(url) || p.avatars.contains_key(url) {
+                continue;
+            }
+            p.avatars.insert(url.clone(), None);
+            p.active += 1;
+            jobs.push((p.avatar_tx.clone(), url.clone()));
+        }
+        jobs
+    }) else {
+        return;
+    };
+    for (tx, url) in jobs {
+        let handle = hwnd as usize;
+        if std::thread::Builder::new()
+            .name("kumori-room-avatar".into())
+            .spawn(move || {
+                let avatar = covers::fetch(&url, 96);
+                if tx.send((url, avatar)).is_ok() {
+                    unsafe {
+                        PostMessageW(handle as HWND, AVATAR_READY, 0, 0);
+                    }
+                }
+            })
+            .is_err()
+        {
+            change(hwnd, |p| p.active = p.active.saturating_sub(1));
+        }
+    }
+}
+
+fn refresh_lists(hwnd: HWND) {
+    unsafe {
+        for id in [MEMBERS, CHATS] {
+            InvalidateRect(GetDlgItem(hwnd, id), std::ptr::null(), 0);
+        }
+    }
+}
+
+fn lobby_invite_note(route: Route, raw: &str) -> String {
+    let mut fields = raw.split_whitespace();
+    let first = fields.next();
+    if first.is_none() {
+        return if route.remote() {
+            "请核对对方发给你的入口地址。加入方不需要填写上方的开房参数。"
+        } else {
+            "邀请 30 分钟内有效。你和房主需在同一局域网。"
+        }
+        .into();
+    }
+    let remote = first == Some("KUMORI-REMOTE/1");
+    if remote != route.remote() {
+        return if remote {
+            "这是异地邀请。请手动选择左侧「异地联机」。"
+        } else {
+            "请检查异地邀请码，或手动切换到「局域网」。"
+        }
+        .into();
+    }
+    let addr = if remote { fields.next() } else { first };
+    if let Some(addr) = addr
+        && endpoint_syntax(addr)
+    {
+        format!("将连接：{addr}")
+    } else {
+        "请粘贴完整邀请，核对地址后再加入。".into()
+    }
+}
+fn invite_preview(hwnd: HWND) {
+    let Some(Some((route, input, note))) = read(hwnd, |p| {
+        p.model
+            .as_ref()
+            .filter(|m| m.role == Role::Offline)
+            .map(|_| (p.route, p.objects[&INVITE_INPUT], p.objects[&JOIN_NOTE]))
+    }) else {
+        return;
+    };
+    set_text(note, &lobby_invite_note(route, &get_text(input)));
+}
+fn apply_visibility(hwnd: HWND, objects: &HashMap<i32, HWND>, role: Role, route: Route) {
+    if let Some(view) = VIEWS.iter().find(|v| v.id == ADDRESS) {
+        let [x, y, w, h] = layout_rect(view, room_dpi(hwnd), route);
+        unsafe {
+            SetWindowPos(
+                objects[&ADDRESS],
+                null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    for view in VIEWS {
+        let child = objects[&view.id];
+        let show = shown(view.group, role, route);
+        unsafe {
+            if (GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE != 0) != show {
+                ShowWindow(child, if show { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+    }
+    unsafe {
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+fn lobby(hwnd: HWND, objects: &HashMap<i32, HWND>, route: Route) {
+    let (heading, subtitle, label, help) = route.defaults();
+    set_text(objects[&HEADING], heading);
+    set_text(objects[&SUBTITLE], subtitle);
+    set_text(objects[&BIND_LABEL], label);
+    set_text(objects[&BIND_NOTE], help);
+    set_text(
+        objects[&LOCAL_NOTE],
+        if route.remote() {
+            "监听和邀请都使用这个地址。不要填写网易云账号或路由器地址。"
+        } else {
+            "使用自动识别的本机地址即可。多网卡时，请核对连接朋友的那一张。"
+        },
+    );
+    let cue = match route {
+        Route::Local => "本机 IPv4:端口",
+        Route::Virtual => "例如 10.10.0.4:48370",
+        Route::Forward => "本机 IPv4:端口（右侧可选预设）",
+    };
+    unsafe {
+        SendMessageW(
+            objects[&ADDRESS],
+            EM_SETCUEBANNER,
+            1,
+            wide(cue).as_ptr() as isize,
+        );
+        for id in [LAN, REMOTE, VPN, TCP] {
+            InvalidateRect(objects[&id], std::ptr::null(), 0);
+        }
+    }
+    invite_preview(hwnd);
+}
+fn select_route(hwnd: HWND, objects: &HashMap<i32, HWND>, model: &Model, id: i32) {
+    if model.role != Role::Offline {
+        return;
+    }
+    let previous_bind = get_text(objects[&ADDRESS]);
+    let Some(Some((route, address))) = change(hwnd, |p| {
+        let next = p.route.select(id);
+        if next == p.route {
+            return None;
+        }
+        p.addresses[p.route.slot()] = previous_bind;
+        p.route = next;
+        let saved = &p.addresses[next.slot()];
+        let address = if saved.is_empty() {
+            next.hint(&model.bind_hint).to_owned()
+        } else {
+            saved.clone()
+        };
+        Some((next, address))
+    }) else {
+        return;
+    };
+    set_text(objects[&ADDRESS], &address);
+    set_text(objects[&STATUS], "");
+    apply_visibility(hwnd, objects, model.role, route);
+    lobby(hwnd, objects, route);
+    unsafe {
+        RedrawWindow(
+            hwnd,
+            std::ptr::null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ALLCHILDREN,
+        );
+    }
+}
+
+pub(super) fn update(owner: HWND, model: &Model) {
+    let Some(hwnd) = (unsafe { find(owner) }) else {
+        return;
+    };
+    let Some(Some((objects, prev))) = change(hwnd, |p| {
+        if p.model.as_ref() == Some(model) {
+            return None;
+        }
+        let prev = p.model.replace(model.clone());
+        Some((p.objects.clone(), prev))
+    }) else {
+        return;
+    };
+    let previous = prev.as_ref();
+    let switched = previous.is_none_or(|v| v.role != model.role);
+    let route = change(hwnd, |p| {
+        // A fresh room always starts local. Network permission never persists.
+        if switched && model.role == Role::Offline {
+            p.route = Route::Local;
+            p.addresses = Default::default();
+        }
+        p.route
+    })
+    .unwrap_or_default();
+    if switched {
+        apply_visibility(hwnd, &objects, model.role, route);
+    }
+    if model.role == Role::Offline {
+        if switched {
+            for id in [MESSAGE, SONG, INVITE, INVITE_INPUT, ENDPOINT, ADDRESS] {
+                set_text(objects[&id], "");
+            }
+            change(hwnd, |p| {
+                p.bubbles.clear();
+                p.avatars.clear();
+                p.cursor = 0;
+            });
+        }
+        if get_text(objects[&NICK]).trim().is_empty()
+            || previous.is_some_and(|m| m.default_nick != model.default_nick)
+        {
+            set_text(objects[&NICK], &printable(&model.default_nick, 20));
+        }
+        if get_text(objects[&ADDRESS]).trim().is_empty() && route == Route::Local {
+            set_text(objects[&ADDRESS], &model.bind_hint);
+        }
+        if switched {
+            lobby(hwnd, &objects, route);
+        }
+    } else {
+        if switched {
+            set_text(objects[&INVITE_INPUT], "");
+            unsafe {
+                SendMessageW(objects[&INVITE_INPUT], EM_EMPTYUNDOBUFFER, 0, 0);
+            }
+        }
+        set_text(
+            objects[&CONNECTION],
+            if model.remote {
+                "异地联机  ·  加密房间"
+            } else {
+                "局域网  ·  加密房间"
+            },
+        );
+        set_text(
+            objects[&ONLINE_COUNT],
+            &format!("在线 {} 人", model.members.len()),
+        );
+        set_text(
+            objects[&ROLE],
+            if model.role == Role::Host {
+                "聊天  ·  房主"
+            } else {
+                "聊天  ·  成员"
+            },
+        );
+        let first = model.requests.first().filter(|_| model.role == Role::Host);
+        let summary = first.map_or_else(
+            || "暂无点歌申请".into(),
+            |r| {
+                format!(
+                    "等待审批（{}）：{}",
+                    model.requests.len(),
+                    printable(&r.title, 70)
+                )
+            },
+        );
+        set_text(objects[&REQUEST], &summary);
+        let pending = match model.queue.first() {
+            Some(track) => format!(
+                "已批准 {} 首  ·  下一首：{}",
+                model.queue.len(),
+                printable(track, 55)
+            ),
+            None if model.role == Role::Guest && !model.requests.is_empty() => {
+                format!("我的点歌申请：{} 首待审核", model.requests.len())
+            }
+            None => "当前歌单和播放进度请看播放器底部。".to_owned(),
+        };
+        set_text(objects[&HINT], &pending);
+        let footer = match (model.role, model.is_creator) {
+            (Role::Host, true) => {
+                "右键成员转让房主。点窗口外只收起；本机托管房间，请保持播放器运行。"
+            }
+            (Role::Guest, true) => "本机仍在托管。退出房间不影响其余成员，关闭播放器会解散房间。",
+            (Role::Host, false) => "右键成员可转让房主。请用主播放器控制进度，点窗口外只收起。",
+            _ => "点窗口外只收起，音乐继续同步。退出请点右上角「退出房间」。",
+        };
+        set_text(objects[&FOOTER], footer);
+        unsafe {
+            EnableWindow(objects[&APPROVE], i32::from(first.is_some()));
+            EnableWindow(objects[&REJECT], i32::from(first.is_some()));
+            EnableWindow(objects[&PLAY_APPROVED], i32::from(!model.queue.is_empty()));
+            EnableWindow(
+                objects[&COPY],
+                i32::from(model.can_invite && !model.invitation.is_empty()),
+            );
+            EnableWindow(objects[&RENEW], i32::from(model.can_invite));
+        }
+        if previous.is_none_or(|old| {
+            old.members != model.members || old.self_id != model.self_id || switched
+        }) {
+            change(hwnd, |p| p.cursor = 0);
+            load_avatars(hwnd);
+            unsafe {
+                let list = objects[&MEMBERS];
+                set_range(
+                    list,
+                    px(MEMBER_HEIGHT, room_dpi(hwnd)) * model.members.len() as i32,
+                    if switched { 0 } else { scroll_info(list).nPos },
+                );
+            }
+            refresh_lists(hwnd);
+        }
+        if previous.is_none_or(|old| old.messages != model.messages || switched) {
+            unsafe {
+                reset_bubbles(
+                    hwnd,
+                    objects[&CHATS],
+                    model,
+                    previous.is_none_or(|m| m.role == Role::Offline),
+                );
+            }
+        }
+    }
+    set_text(objects[&STATUS], &printable(&model.status, 160));
+    if switched {
+        unsafe {
+            RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+    unsafe {
+        if switched && IsWindowVisible(hwnd) != 0 && GetActiveWindow() == hwnd {
+            SetFocus(
+                objects[&if model.role == Role::Offline {
+                    NICK
+                } else {
+                    MESSAGE
+                }],
+            );
+        }
+    }
+}
+
+fn post(hwnd: HWND, action: Action) -> bool {
+    let Some(Some((parent, msg))) = change(hwnd, |p| {
+        if p.pending.len() >= ACTION_LIMIT {
+            return None;
+        }
+        p.pending.push(action);
+        Some((p.owner, p.notify))
+    }) else {
+        return false;
+    };
+    if unsafe { PostMessageW(parent, msg, 0, 0) } == 0 {
+        change(hwnd, |p| p.pending.pop());
+        return false;
+    }
+    true
+}
+
+unsafe fn listen_choices(hwnd: HWND, anchor: HWND, address: HWND, status: HWND) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    for (i, (_, label)) in ListenChoice::ITEMS.iter().enumerate() {
+        if AppendMenuW(menu, MF_STRING, i + 1, wide(label).as_ptr()) == 0 {
+            DestroyMenu(menu);
+            return;
+        }
+    }
+    let mut pos = RECT::default();
+    if GetWindowRect(anchor, &mut pos) == 0 {
+        DestroyMenu(menu);
+        return;
+    }
+    change(hwnd, |p| p.menu = true);
+    let command = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_TOPALIGN,
+        pos.right,
+        pos.bottom,
+        0,
+        hwnd,
+        std::ptr::null(),
+    ) as u32;
+    DestroyMenu(menu);
+    change(hwnd, |p| p.menu = false);
+    // The native popup processes messages; re-check mode, form and latest model.
+    if let Some(choice) = ListenChoice::from_command(command) {
+        if let Some(Some(ip)) = read(hwnd, |p| {
+            p.model
+                .as_ref()
+                .filter(|m| m.role == Role::Offline && p.route == Route::Forward)
+                .map(|m| m.router_ip)
+        }) {
+            match listen_choice(choice, ip, &get_text(address)) {
+                Ok((value, valid_port)) => {
+                    set_text(address, &value);
+                    let note = if valid_port {
+                        format!("已选择 {}。原监听端口和对外入口未改。", choice.alias())
+                    } else {
+                        format!(
+                            "已选择 {}。请填写有效监听端口（1–65535）；对外入口未改。",
+                            choice.alias()
+                        )
+                    };
+                    set_text(status, &note);
+                    if GetActiveWindow() == hwnd {
+                        SetFocus(address);
+                        SendMessageW(address, EM_SETSEL, value.len(), value.len() as LPARAM);
+                    }
+                }
+                Err(note) => set_text(status, note),
+            }
+        }
+    }
+    if GetActiveWindow() != hwnd {
+        PostMessageW(hwnd, TRAY_HIDE, 0, 0);
+    }
+}
+
+fn clicked(hwnd: HWND, id: i32, source: HWND) {
+    let Some(Some((objects, model))) = read(hwnd, |p| {
+        (p.objects.get(&id) == Some(&source))
+            .then(|| (p.objects.clone(), p.model.clone().unwrap_or_default()))
+    }) else {
+        return;
+    };
+    let invalid = |info| set_text(objects[&STATUS], info);
+    let command = match (model.role, id) {
+        (Role::Offline, LAN | REMOTE | VPN | TCP) => {
+            select_route(hwnd, &objects, &model, id);
+            return;
+        }
+        (Role::Offline, LISTEN_CHOICES) if read(hwnd, |p| p.route) == Some(Route::Forward) => {
+            unsafe {
+                listen_choices(hwnd, source, objects[&ADDRESS], objects[&STATUS]);
+            }
+            return;
+        }
+        (Role::Offline, HOST | JOIN) => {
+            let nickname = get_text(objects[&NICK]).trim().to_owned();
+            if nickname.chars().count() > 20 || printable(&nickname, 20) != nickname {
+                invalid("昵称最多 20 字，不能包含控制符。");
+                return;
+            }
+            let nickname = if nickname.is_empty() {
+                "访客".to_owned()
+            } else {
+                nickname
+            };
+            let route = read(hwnd, |p| p.route).unwrap_or_default();
+            let result = if id == HOST {
+                host_request(
+                    route,
+                    &get_text(objects[&ADDRESS]),
+                    &get_text(objects[&ENDPOINT]),
+                    nickname,
+                )
+            } else {
+                join_request(route, &get_text(objects[&INVITE_INPUT]), nickname)
+            };
+            match result {
+                Ok(action) => action,
+                Err(note) => {
+                    invalid(note);
+                    return;
+                }
+            }
+        }
+        (Role::Guest, SUBMIT) => {
+            let Some(track_id) = song_id(&get_text(objects[&SONG])) else {
+                invalid("请填写有效的网易云歌曲数字 ID。");
+                return;
+            };
+            Action::Submit { track_id }
+        }
+        (Role::Guest, SUBMIT_CURRENT) => Action::SubmitCurrent,
+        (Role::Host, PLAY_APPROVED) => Action::PlayApproved,
+        (Role::Host, RENEW) if model.can_invite => Action::RenewInvite,
+        (Role::Host, APPROVE | REJECT) => {
+            let Some(req) = model.requests.first() else {
+                return;
+            };
+            Action::Decide {
+                request_id: req.id,
+                approve: id == APPROVE,
+            }
+        }
+        (Role::Host, COPY) if model.can_invite && !model.invitation.is_empty() => {
+            let field = objects[&INVITE];
+            set_text(field, &model.invitation);
+            unsafe {
+                SendMessageW(field, EM_SETSEL, 0, -1);
+                SendMessageW(field, WM_COPY, 0, 0);
+            }
+            set_text(field, "");
+            invalid(if model.remote {
+                "异地邀请已复制，请私发给可信好友，加入时选择「异地联机」。"
+            } else {
+                "局域网邀请已复制，请只发给同一局域网内的可信好友。"
+            });
+            return;
+        }
+        (Role::Host | Role::Guest, SEND) => {
+            let Some(text) = chat_text(&get_text(objects[&MESSAGE])) else {
+                invalid("请输入 1 到 256 个字符，消息不能包含换行或控制符。");
+                return;
+            };
+            Action::Chat { text }
+        }
+        (Role::Host | Role::Guest, LEAVE) => Action::Leave,
+        _ => return,
+    };
+    if post(hwnd, command) {
+        if id == SEND {
+            set_text(objects[&MESSAGE], "");
+            unsafe {
+                SetFocus(objects[&MESSAGE]);
+            }
+        }
+    } else {
+        invalid("正在处理之前的操作，请稍后再试。");
+    }
+}
+
+fn room_dpi(hwnd: HWND) -> u32 {
+    read(hwnd, |p| p.dpi).unwrap_or(96)
+}
+fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+unsafe fn client(hwnd: HWND) -> RECT {
+    let mut r = RECT::default();
+    GetClientRect(hwnd, &mut r);
+    r
+}
+unsafe fn scroll_info(hwnd: HWND) -> SCROLLINFO {
+    let mut s = SCROLLINFO {
+        cbSize: size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_ALL,
+        ..Default::default()
+    };
+    GetScrollInfo(hwnd, SB_VERT, &mut s);
+    s
+}
+fn max_pos(s: &SCROLLINFO) -> i32 {
+    (s.nMax + 1 - s.nPage as i32).max(0)
+}
+unsafe fn set_range(hwnd: HWND, height: i32, offset: i32) {
+    let page = client(hwnd).bottom.max(1);
+    let s = SCROLLINFO {
+        cbSize: size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+        nMin: 0,
+        nMax: height.max(1) - 1,
+        nPage: page as u32,
+        nPos: offset.clamp(0, (height - page).max(0)),
+        ..Default::default()
+    };
+    SetScrollInfo(hwnd, SB_VERT, &s, 1);
+    InvalidateRect(hwnd, std::ptr::null(), 0);
+}
+unsafe fn scroll(hwnd: HWND, pos: i32) {
+    let mut s = scroll_info(hwnd);
+    let new = pos.clamp(0, max_pos(&s));
+    if s.nPos != new {
+        s.nPos = new;
+        s.fMask = SIF_POS;
+        SetScrollInfo(hwnd, SB_VERT, &s, 1);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
+struct Bubble {
+    id: u64,
+    top: i32,
+    height: i32,
+    width: i32,
+    lines: Vec<Vec<u16>>,
+}
+
+// GetTextExtentExPoint measures UTF-16 code units, so a width boundary
+// must be backed up when it would divide a surrogate pair.
+fn split_len(units: &[u16], fit: usize) -> usize {
+    let mut n = fit.max(1).min(units.len());
+    if n < units.len() && (0xdc00..=0xdfff).contains(&units[n]) {
+        n = if n == 1 { 2 } else { n - 1 };
+    }
+    n
+}
+unsafe fn measure(dc: HDC, id: u64, text: &str, max_width: i32, dpi: u32, top: i32) -> Bubble {
+    let mut lines = Vec::new();
+    let mut width = px(16, dpi);
+    let data: Vec<_> = printable(text, MAX_CHAT).encode_utf16().collect();
+    let mut rest = &data[..];
+    while !rest.is_empty() {
+        let mut fit = 0;
+        let mut size = SIZE::default();
+        GetTextExtentExPointW(
+            dc,
+            rest.as_ptr(),
+            rest.len() as i32,
+            max_width,
+            &mut fit,
+            null_mut(),
+            &mut size,
+        );
+        let n = split_len(rest, fit.max(0) as usize);
+        let (line, tail) = rest.split_at(n);
+        GetTextExtentPoint32W(dc, line.as_ptr(), n as i32, &mut size);
+        width = width.max(size.cx.min(max_width));
+        lines.push(line.to_owned());
+        rest = tail;
+    }
+    let height = px(47, dpi) + px(22, dpi) * lines.len() as i32;
+    Bubble {
+        id,
+        top,
+        height,
+        width: width + px(24, dpi),
+        lines,
+    }
+}
+fn history_anchor(old: &[Bubble], new: &[Bubble], position: i32, at_end: bool) -> i32 {
+    if at_end {
+        return i32::MAX;
+    }
+    if let Some(row) = old.iter().find(|b| b.top + b.height > position)
+        && let Some(target) = new.iter().find(|b| b.id == row.id)
+    {
+        return (target.top + position - row.top).max(0);
+    }
+    0
+}
+unsafe fn reset_bubbles(hwnd: HWND, chat: HWND, m: &Model, fresh: bool) {
+    let Some((dpi, font)) = read(hwnd, |p| (p.dpi, p.font)) else {
+        return;
+    };
+    let dc = GetDC(chat);
+    if dc.is_null() {
+        return;
+    }
+    let prior = SelectObject(dc, font);
+    // Width includes a reserve for a scrollbar that may appear after measuring.
+    let width = (client(chat).right - px(170, dpi)).max(px(40, dpi));
+    let mut next = Vec::with_capacity(m.messages.len());
+    let mut top = px(11, dpi);
+    for msg in &m.messages {
+        let bubble = measure(dc, msg.id, &msg.text, width, dpi, top);
+        top += bubble.height;
+        next.push(bubble);
+    }
+    SelectObject(dc, prior);
+    ReleaseDC(chat, dc);
+    let s = scroll_info(chat);
+    let pos = change(hwnd, |p| {
+        let end = fresh
+            || s.nPos >= max_pos(&s) - px(10, dpi)
+            || (p.bubbles.last().map(|b| b.id) != next.last().map(|b| b.id)
+                && m.messages.last().is_some_and(|v| v.member_id == m.self_id));
+        let offset = history_anchor(&p.bubbles, &next, s.nPos, end);
+        p.bubbles = next;
+        offset
+    })
+    .unwrap_or(0);
+    set_range(chat, top + px(5, dpi), pos);
+}
+unsafe fn rounded(dc: HDC, rect: RECT, diameter: i32, color: u32) {
+    let old = SelectObject(dc, GetStockObject(DC_BRUSH));
+    let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    SetDCBrushColor(dc, color);
+    RoundRect(
+        dc,
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        diameter,
+        diameter,
+    );
+    SelectObject(dc, pen);
+    SelectObject(dc, old);
+}
+unsafe fn text(dc: HDC, r: RECT, value: &str, font: HFONT, color: u32, align: u32) {
+    let mut rect = r;
+    let label = wide(value);
+    let old = SelectObject(dc, font);
+    SetTextColor(dc, color);
+    DrawTextW(
+        dc,
+        label.as_ptr(),
+        label.len() as i32 - 1,
+        &mut rect,
+        DT_NOPREFIX | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | align,
+    );
+    SelectObject(dc, old);
+}
+unsafe fn portrait(dc: HDC, p: &Pane, who: Option<&Member>, name: &str, r: RECT) {
+    let d = px(20, p.dpi);
+    let cover = who
+        .filter(|m| m.netease_id.is_some())
+        .and_then(|m| m.avatar.as_ref())
+        .and_then(|uri| p.avatars.get(uri))
+        .and_then(Option::as_ref);
+    if let Some(cover) = cover {
+        super::native::cover_image(dc, cover, r, d);
+    } else {
+        rounded(dc, r, d, p.palette.avatar);
+        let letter = printable(name, 1);
+        text(
+            dc,
+            r,
+            if letter.is_empty() { "♪" } else { &letter },
+            p.heading,
+            p.palette.focus,
+            DT_CENTER,
+        );
+    }
+}
+unsafe fn draw_members(dc: HDC, p: &Pane, m: &Model, w: i32, h: i32, offset: i32, focus: bool) {
+    let s = |i| px(i, p.dpi);
+    let palette = p.palette;
+    let row = s(MEMBER_HEIGHT);
+    if m.members.is_empty() {
+        text(
+            dc,
+            rect(0, 0, w, h),
+            "正在连接…",
+            p.font,
+            palette.muted,
+            DT_CENTER,
+        );
+    }
+    for (i, member) in m.members.iter().enumerate() {
+        let y = i as i32 * row - offset;
+        if y + row <= 0 || y >= h {
+            continue;
+        }
+        if i == p.cursor && focus {
+            rounded(
+                dc,
+                rect(s(4), y + s(3), w - s(8), row - s(6)),
+                s(15),
+                palette.press,
+            );
+        }
+        portrait(
+            dc,
+            p,
+            Some(member),
+            &member.nick,
+            rect(s(11), y + s(11), s(38), s(38)),
+        );
+        let max = if i == 0 { w - s(114) } else { w - s(68) };
+        text(
+            dc,
+            rect(s(60), y + s(8), max, s(22)),
+            &display_name(member, m.self_id),
+            p.font,
+            palette.text,
+            DT_LEFT,
+        );
+        if i == 0 {
+            let badge = rect(w - s(47), y + s(9), s(38), s(20));
+            rounded(dc, badge, s(12), palette.mine);
+            text(dc, badge, "房主", p.small, palette.focus, DT_CENTER);
+        }
+        text(
+            dc,
+            rect(s(60), y + s(31), w - s(65), s(20)),
+            &identity(member),
+            p.small,
+            palette.muted,
+            DT_LEFT,
+        );
+    }
+}
+unsafe fn draw_chat(dc: HDC, p: &Pane, m: &Model, w: i32, h: i32, offset: i32) {
+    let s = |i| px(i, p.dpi);
+    let palette = p.palette;
+    if m.messages.is_empty() {
+        text(
+            dc,
+            rect(0, h / 2 - s(32), w, s(25)),
+            "和大家打个招呼吧",
+            p.bold,
+            palette.text,
+            DT_CENTER,
+        );
+        text(
+            dc,
+            rect(0, h / 2, w, s(25)),
+            "聊天仅在当前房间内传输",
+            p.small,
+            palette.muted,
+            DT_CENTER,
+        );
+    }
+    for (b, line) in p.bubbles.iter().zip(&m.messages) {
+        let y = b.top - offset;
+        if y + b.height <= 0 || y >= h {
+            continue;
+        }
+        let mine = line.member_id == m.self_id;
+        let who = m.members.iter().find(|u| u.id == line.member_id);
+        let x = if mine { w - s(59) - b.width } else { s(59) };
+        let bubble = rect(x, y + s(22), b.width, b.height - s(34));
+        portrait(
+            dc,
+            p,
+            who,
+            &line.nick,
+            rect(if mine { w - s(47) } else { s(12) }, y + s(2), s(35), s(35)),
+        );
+        let sender = if mine {
+            "我".to_owned()
+        } else {
+            printable(&line.nick, 32)
+        };
+        text(
+            dc,
+            rect(s(59), y, w - s(118), s(19)),
+            &sender,
+            p.small,
+            palette.muted,
+            if mine { DT_RIGHT } else { DT_LEFT },
+        );
+        rounded(
+            dc,
+            bubble,
+            s(CORNER * 2),
+            if mine { palette.mine } else { palette.button },
+        );
+        let prior = SelectObject(dc, p.font);
+        SetTextColor(dc, palette.text);
+        for (j, txt) in b.lines.iter().enumerate() {
+            let mut r = rect(
+                x + s(12),
+                y + s(28) + j as i32 * s(22),
+                b.width - s(22),
+                s(22),
+            );
+            DrawTextW(
+                dc,
+                txt.as_ptr(),
+                txt.len() as i32,
+                &mut r,
+                DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_LEFT,
+            );
+        }
+        SelectObject(dc, prior);
+    }
+}
+unsafe fn paint_list(hwnd: HWND, parent: HWND, id: i32) {
+    let mut paint = PAINTSTRUCT::default();
+    let target = BeginPaint(hwnd, &mut paint);
+    let r = client(hwnd);
+    let (w, h) = (r.right, r.bottom);
+    if !target.is_null() && w > 0 && h > 0 {
+        let scratch = CreateCompatibleDC(target);
+        let bitmap = CreateCompatibleBitmap(target, w, h);
+        let buffer = !scratch.is_null() && !bitmap.is_null();
+        let dc = if buffer { scratch } else { target };
+        let previous = if buffer {
+            SelectObject(scratch, bitmap)
+        } else {
+            null_mut()
+        };
+        let offset = scroll_info(hwnd).nPos;
+        let focus = GetFocus() == hwnd;
+        SetBkMode(dc, TRANSPARENT as i32);
+        read(parent, |p| {
+            FillRect(dc, &r, if id == MEMBERS { p.background } else { p.panel });
+            let Some(model) = &p.model else {
+                return;
+            };
+            if id == MEMBERS {
+                draw_members(dc, p, model, w, h, offset, focus);
+            } else {
+                draw_chat(dc, p, model, w, h, offset);
+            }
+        });
+        if buffer {
+            BitBlt(target, 0, 0, w, h, scratch, 0, 0, SRCCOPY);
+            SelectObject(scratch, previous);
+        }
+        if !bitmap.is_null() {
+            DeleteObject(bitmap);
+        }
+        if !scratch.is_null() {
+            DeleteDC(scratch);
+        }
+    }
+    EndPaint(hwnd, &paint);
+}
+
+unsafe fn transfer_menu(hwnd: HWND, parent: HWND, lp: LPARAM) {
+    let s = scroll_info(hwnd);
+    let row = px(MEMBER_HEIGHT, room_dpi(parent));
+    let Some(Some((model, cursor))) = read(parent, |p| p.model.clone().map(|m| (m, p.cursor)))
+    else {
+        return;
+    };
+    let mut point = POINT {
+        x: lp as i16 as i32,
+        y: (lp >> 16) as i16 as i32,
+    };
+    let index = if point.x == -1 && point.y == -1 {
+        point.x = client(hwnd).right / 2;
+        point.y = cursor as i32 * row - s.nPos + row / 2;
+        ClientToScreen(hwnd, &mut point);
+        cursor
+    } else {
+        let mut local = point;
+        ScreenToClient(hwnd, &mut local);
+        let r = client(hwnd);
+        if local.y >= r.bottom || local.x < 0 || local.x >= r.right {
+            return;
+        }
+        let Some(idx) = member_at(local.y, s.nPos, row, model.members.len()) else {
+            return;
+        };
+        idx
+    };
+    let Some(member) = model.members.get(index) else {
+        return;
+    };
+    if !transfer_allowed(&model, member.id) {
+        return;
+    }
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    change(parent, |p| {
+        p.cursor = index;
+        p.menu = true;
+    });
+    SetFocus(hwnd);
+    InvalidateRect(hwnd, std::ptr::null(), 0);
+    // Do not interpolate nicknames as menu markup or decide by row number: the
+    // roster can change while TrackPopupMenu runs its nested message loop.
+    AppendMenuW(menu, MF_STRING, 1, windows_sys::w!("转让房主给此成员"));
+    let result = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+        point.x,
+        point.y,
+        0,
+        parent,
+        std::ptr::null(),
+    );
+    DestroyMenu(menu);
+    change(parent, |p| p.menu = false);
+    if result == 1
+        && read(parent, |p| {
+            p.model
+                .as_ref()
+                .is_some_and(|m| transfer_allowed(m, member.id))
+        }) == Some(true)
+    {
+        post(
+            parent,
+            Action::Transfer {
+                member_id: member.id,
+            },
+        );
+    }
+    if GetActiveWindow() != parent {
+        PostMessageW(parent, TRAY_HIDE, 0, 0);
+    }
+}
+unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let parent = GetParent(hwnd);
+    let id = GetDlgCtrlID(hwnd);
+    let line = if id == MEMBERS { MEMBER_HEIGHT } else { 31 };
+    match msg {
+        WM_PAINT => {
+            paint_list(hwnd, parent, id);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            SetFocus(hwnd);
+            if id == MEMBERS {
+                let y = (lp >> 16) as i16 as i32;
+                let pos = scroll_info(hwnd).nPos;
+                change(parent, |p| {
+                    if let Some(m) = &p.model
+                        && let Some(index) =
+                            member_at(y, pos, px(MEMBER_HEIGHT, p.dpi), m.members.len())
+                    {
+                        p.cursor = index;
+                    }
+                });
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_CONTEXTMENU if id == MEMBERS => {
+            transfer_menu(hwnd, parent, lp);
+            0
+        }
+        WM_GETDLGCODE => DLGC_WANTARROWS as isize,
+        WM_MOUSEWHEEL => {
+            let delta = (wp >> 16) as i16 as i32;
+            let s = scroll_info(hwnd);
+            scroll(
+                hwnd,
+                s.nPos - delta * (2 * px(line, room_dpi(parent))) / 120,
+            );
+            0
+        }
+        WM_KEYDOWN if id == MEMBERS && matches!(wp as u16, VK_UP | VK_DOWN | VK_HOME | VK_END) => {
+            let cursor = change(parent, |p| {
+                let last = p
+                    .model
+                    .as_ref()
+                    .map_or(0, |m| m.members.len().saturating_sub(1));
+                p.cursor = match wp as u16 {
+                    VK_HOME => 0,
+                    VK_END => last,
+                    VK_DOWN => (p.cursor + 1).min(last),
+                    _ => p.cursor.saturating_sub(1),
+                };
+                p.cursor
+            })
+            .unwrap_or(0);
+            let s = scroll_info(hwnd);
+            let row = px(MEMBER_HEIGHT, room_dpi(parent));
+            let top = row * cursor as i32;
+            if top < s.nPos {
+                scroll(hwnd, top);
+            } else if top + row > s.nPos + s.nPage as i32 {
+                scroll(hwnd, top + row - s.nPage as i32);
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_VSCROLL | WM_KEYDOWN => {
+            let action = if msg == WM_KEYDOWN {
+                match wp as u16 {
+                    VK_PRIOR => SB_PAGEUP,
+                    VK_NEXT => SB_PAGEDOWN,
+                    VK_HOME => SB_TOP,
+                    VK_END => SB_BOTTOM,
+                    VK_UP => SB_LINEUP,
+                    VK_DOWN => SB_LINEDOWN,
+                    _ => return DefWindowProcW(hwnd, msg, wp, lp),
+                }
+            } else {
+                wp as u16 as i32
+            };
+            let s = scroll_info(hwnd);
+            let step = px(line, room_dpi(parent));
+            let target = match action {
+                SB_TOP => 0,
+                SB_BOTTOM => max_pos(&s),
+                SB_LINEUP => s.nPos - step,
+                SB_LINEDOWN => s.nPos + step,
+                SB_PAGEUP => s.nPos - s.nPage as i32,
+                SB_PAGEDOWN => s.nPos + s.nPage as i32,
+                SB_THUMBPOSITION | SB_THUMBTRACK => s.nTrackPos,
+                _ => s.nPos,
+            };
+            scroll(hwnd, target);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn fill(dc: HDC, r: RECT, c: u32) {
+    SetDCBrushColor(dc, c);
+    FillRect(dc, &r, GetStockObject(DC_BRUSH) as HBRUSH);
+}
+fn blend(base: u32, ink: u32, a: u32) -> u32 {
+    let channel =
+        |shift: u32| (((base >> shift) & 255) * (255 - a) + ((ink >> shift) & 255) * a + 127) / 255;
+    rgb(channel(0), channel(8), channel(16))
+}
+// Analytic edge coverage for solid controls: full rectangles through the
+// middle, with one mixed pixel per scanline at each corner. No window regions.
+unsafe fn soft(dc: HDC, r: RECT, rad: i32, color: u32, base: u32) {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let radius = rad.clamp(0, w.min(h) / 2);
+    if radius == 0 {
+        fill(dc, r, color);
+        return;
+    }
+    fill(dc, rect(r.left, r.top + radius, w, h - 2 * radius), color);
+    let f = radius as f32;
+    for j in 0..radius {
+        let dy = f - j as f32 - 0.5;
+        let distance = f - (f * f - dy * dy).max(0.0).sqrt();
+        let inset = distance.ceil() as i32;
+        let mix = ((inset as f32 - distance) * 255.0).round() as u32;
+        for y in [r.top + j, r.bottom - j - 1] {
+            fill(dc, rect(r.left + inset, y, w - 2 * inset, 1), color);
+            if inset > 0 && mix > 0 {
+                let edge = blend(base, color, mix);
+                SetPixelV(dc, r.left + inset - 1, y, edge);
+                SetPixelV(dc, r.right - inset, y, edge);
+            }
+        }
+    }
+}
+unsafe fn buffered(dc: HDC, r: RECT, draw: impl FnOnce(HDC)) {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let mem = CreateCompatibleDC(dc);
+    let bmp = CreateCompatibleBitmap(dc, w, h);
+    if !mem.is_null() && !bmp.is_null() {
+        let old = SelectObject(mem, bmp);
+        SetViewportOrgEx(mem, -r.left, -r.top, null_mut());
+        SetBkMode(mem, TRANSPARENT as i32);
+        draw(mem);
+        BitBlt(dc, r.left, r.top, w, h, mem, r.left, r.top, SRCCOPY);
+        SelectObject(mem, old);
+    } else {
+        SetBkMode(dc, TRANSPARENT as i32);
+        draw(dc);
+    }
+    if !mem.is_null() {
+        DeleteDC(mem);
+    }
+    if !bmp.is_null() {
+        DeleteObject(bmp);
+    }
+}
+unsafe fn paint_surface(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let target = BeginPaint(hwnd, &mut ps);
+    if let Some((palette, dpi, role, route, focus)) = read(hwnd, |p| {
+        (
+            p.palette,
+            p.dpi,
+            p.model.as_ref().map(|m| m.role).unwrap_or_default(),
+            p.route,
+            p.focused_edit,
+        )
+    }) {
+        let s = |z| px(z, dpi);
+        let logical = |[x, y, w, h]: [i32; 4]| rect(s(x), s(y), s(x + w) - s(x), s(y + h) - s(y));
+        let offline = role == Role::Offline;
+        buffered(target, ps.rcPaint, |dc| {
+            fill(dc, ps.rcPaint, palette.bg);
+            let card = logical(if offline { OFFLINE_CARD } else { ONLINE_CARD });
+            soft(dc, card, s(CORNER), palette.panel, palette.bg);
+            let lines = if offline {
+                [181, 365, 502]
+            } else {
+                [69, 391, 483]
+            };
+            for y in lines {
+                let strip = logical(if offline {
+                    [220, y, 594, 1]
+                } else {
+                    [258, y, 558, 1]
+                });
+                fill(dc, strip, palette.border);
+            }
+            for v in VIEWS {
+                if !matches!(v.kind, Input(_)) || !shown(v.group, role, route) {
+                    continue;
+                }
+                let mut r = logical(v.rect);
+                if focus == v.id {
+                    soft(dc, r, s(CORNER), palette.focus, palette.panel);
+                    InflateRect(&mut r, -s(1).max(1), -s(1).max(1));
+                    soft(dc, r, s(CORNER - 1), palette.button, palette.focus);
+                } else {
+                    soft(dc, r, s(CORNER), palette.button, palette.panel);
+                }
+            }
+        });
+    }
+    EndPaint(hwnd, &ps);
+}
+unsafe fn paint_control(hwnd: HWND, draw: &DRAWITEMSTRUCT) {
+    let Some((p, dpi, font, route, hover)) = read(hwnd, |pane| {
+        (pane.palette, pane.dpi, pane.font, pane.route, pane.hover)
+    }) else {
+        return;
+    };
+    let id = draw.CtlID as i32;
+    let r = draw.rcItem;
+    let s = |x| px(x, dpi);
+    let pressed = draw.itemState & ODS_SELECTED != 0;
+    let focus = draw.itemState & ODS_FOCUS != 0 && draw.itemState & ODS_NOFOCUSRECT == 0;
+    let disabled = draw.itemState & ODS_DISABLED != 0;
+    let active = route.active(id);
+    let nav = matches!(id, LAN | REMOTE);
+    let primary = active || matches!(id, SEND | HOST | JOIN | SUBMIT | APPROVE);
+    let base = if id == LISTEN_CHOICES {
+        p.button
+    } else if in_card(id) {
+        p.panel
+    } else {
+        p.bg
+    };
+    let fill_color = if disabled {
+        p.button
+    } else if pressed {
+        p.press
+    } else if primary {
+        if hover == id {
+            blend(p.primary, p.focus, 23)
+        } else {
+            p.primary
+        }
+    } else if hover == id {
+        p.hover
+    } else if nav {
+        p.bg
+    } else {
+        p.button
+    };
+    let color = if disabled {
+        p.muted
+    } else if primary {
+        p.focus
+    } else if id == LEAVE {
+        p.alert
+    } else if nav {
+        p.muted
+    } else {
+        p.text
+    };
+    let title = get_text(draw.hwndItem);
+    buffered(draw.hDC, r, |dc| {
+        fill(dc, r, base);
+        if focus {
+            soft(dc, r, s(CORNER), p.focus, base);
+            let mut inner = r;
+            InflateRect(&mut inner, -s(2), -s(2));
+            soft(dc, inner, s(CORNER - 2), fill_color, p.focus);
+        } else {
+            soft(dc, r, s(CORNER), fill_color, base);
+        }
+        if id == LISTEN_CHOICES {
+            let x = (r.left + r.right) / 2;
+            let y = (r.top + r.bottom) / 2;
+            let half = s(4).max(2);
+            let pts = [
+                POINT {
+                    x: x - half,
+                    y: y - half / 2,
+                },
+                POINT {
+                    x: x + half,
+                    y: y - half / 2,
+                },
+                POINT { x, y: y + half },
+            ];
+            let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+            let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+            SetDCBrushColor(dc, color);
+            Polygon(dc, pts.as_ptr(), pts.len() as i32);
+            SelectObject(dc, pen);
+            SelectObject(dc, brush);
+            return;
+        }
+        let mut area = r;
+        if nav {
+            area.left += s(16);
+        }
+        text(
+            dc,
+            area,
+            &title,
+            font,
+            color,
+            if nav { DT_LEFT } else { DT_CENTER },
+        );
+    });
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND if wp as u16 as i32 == INVITE_INPUT && wp >> 16 == EN_CHANGE as usize => {
+            invite_preview(hwnd);
+            0
+        }
+        WM_TIMER if wp == OPEN_TIMER => {
+            tick_open(hwnd);
+            0
+        }
+        WM_DPICHANGED if lp != 0 => {
+            resize_room(hwnd, *(lp as *const RECT), wp as u16 as u32);
+            0
+        }
+        WM_COMMAND
+            if (HOST..=LISTEN_CHOICES).contains(&(wp as u16 as i32))
+                && wp >> 16 == BN_CLICKED as usize =>
+        {
+            clicked(hwnd, wp as u16 as i32, lp as HWND);
+            0
+        }
+        WM_CLOSE => {
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => {
+            // Do not hide the panel from inside the foreground-activation
+            // callback. The user may be interacting with an owned popup.
+            PostMessageW(hwnd, TRAY_HIDE, 0, 0);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        TRAY_HIDE => {
+            if read(hwnd, |p| !p.menu) == Some(true) && GetActiveWindow() != hwnd {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            0
+        }
+        AVATAR_READY => {
+            load_avatars(hwnd);
+            refresh_lists(hwnd);
+            0
+        }
+        WM_NCDESTROY => {
+            ROOMS.with_borrow_mut(|r| r.remove(&(hwnd as usize)));
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_surface(hwnd);
+            0
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            let Some((palette, bg, panel, ctrl)) =
+                read(hwnd, |p| (p.palette, p.background, p.panel, p.control))
+            else {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            };
+            let dc = wp as HDC;
+            let id = GetDlgCtrlID(lp as HWND);
+            let input = msg == WM_CTLCOLOREDIT;
+            SetTextColor(
+                dc,
+                match id {
+                    HINT | FOOTER | 3 | SUBTITLE | BIND_NOTE | LOCAL_NOTE | JOIN_NOTE
+                    | SHARING_NOTE | APPNAME | CONNECTION => palette.muted,
+                    STATUS => palette.focus,
+                    _ => palette.text,
+                },
+            );
+            let (surface, color) = if input {
+                (ctrl, palette.button)
+            } else if in_card(id) {
+                (panel, palette.panel)
+            } else {
+                (bg, palette.bg)
+            };
+            SetBkColor(dc, color);
+            surface as LRESULT
+        }
+        WM_DRAWITEM if lp != 0 => {
+            let draw = &*(lp as *const DRAWITEMSTRUCT);
+            paint_control(hwnd, draw);
+            1
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_trusted_ipv4_binding_and_numeric_ids_validate() {
+        for good in ["192.168.1.2:4321", "10.3.6.9:9898", "172.20.2.22:3000"] {
+            assert!(private_bind(good), "{good}");
+        }
+        for bad in [
+            "0.0.0.0:4321",
+            "127.0.0.1:2",
+            "8.8.8.8:44",
+            "192.168.1.3:0",
+            "[::]:55",
+        ] {
+            assert!(!private_bind(bad), "{bad}");
+        }
+        for bad in [
+            "0",
+            "+12",
+            "https://music.163.com/song?id=1",
+            "18446744073709551616",
+        ] {
+            assert_eq!(song_id(bad), None, "{bad}");
+        }
+        assert_eq!(song_id("  81923 "), Some(81923));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "opens an isolated native Win32 room window for real control interaction"]
+    fn win32_buttons_route_through_the_room_window() {
+        unsafe {
+            let owner = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("Kumori test owner").as_ptr(),
+                WS_OVERLAPPED,
+                50,
+                50,
+                700,
+                600,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                null_mut(),
+            );
+            assert!(!owner.is_null());
+            struct Owner(HWND);
+            impl Drop for Owner {
+                fn drop(&mut self) {
+                    close(self.0);
+                    unsafe {
+                        DestroyWindow(self.0);
+                    }
+                }
+            }
+            let _owner = Owner(owner);
+            assert!(open(owner, true, WM_APP + 23));
+            let hwnd = find(owner).unwrap();
+            let control = |id| GetDlgItem(hwnd, id);
+            set_text(control(NICK), "访客");
+            set_text(control(INVITE_INPUT), "192.168.1.20:48370#01234");
+            SendMessageW(control(JOIN), BM_CLICK, 0, 0);
+            assert_eq!(
+                take_actions(owner),
+                vec![Action::Join {
+                    invitation: "192.168.1.20:48370#01234".into(),
+                    nickname: "访客".into(),
+                    remote: false
+                }]
+            );
+            set_text(
+                control(INVITE_INPUT),
+                "KUMORI-REMOTE/1 music.example.org:1234 SECRET",
+            );
+            SendMessageW(control(JOIN), BM_CLICK, 0, 0);
+            assert!(take_actions(owner).is_empty());
+            SendMessageW(control(REMOTE), BM_CLICK, 0, 0);
+            assert_ne!(IsWindowVisible(control(VPN)), 0);
+            assert_eq!(IsWindowVisible(control(ENDPOINT)), 0);
+            assert_eq!(IsWindowVisible(control(LISTEN_CHOICES)), 0);
+            SendMessageW(control(TCP), BM_CLICK, 0, 0);
+            assert_ne!(IsWindowVisible(control(LISTEN_CHOICES)), 0);
+            assert_eq!(get_text(control(ADDRESS)), "127.0.0.1:48370");
+            assert_ne!(IsWindowVisible(control(ENDPOINT)), 0);
+            set_text(control(ENDPOINT), "music.example.org:1234");
+            SendMessageW(control(HOST), BM_CLICK, 0, 0);
+            assert!(
+                matches!(take_actions(owner).as_slice(),[Action::Host{remote:true,endpoint,bind,..}] if endpoint=="music.example.org:1234" && bind=="127.0.0.1:48370")
+            );
+            SendMessageW(control(JOIN), BM_CLICK, 0, 0);
+            assert!(matches!(
+                take_actions(owner).as_slice(),
+                [Action::Join { remote: true, .. }]
+            ));
+            update_theme(owner, false);
+            assert_eq!(read(hwnd, |p| p.palette.dark), Some(false));
+            update(
+                owner,
+                &Model {
+                    role: Role::Guest,
+                    ..Model::default()
+                },
+            );
+            assert_ne!(IsWindowVisible(control(SUBMIT)), 0);
+            assert_eq!(IsWindowVisible(control(APPROVE)), 0);
+            set_text(control(MESSAGE), "配乐很好听");
+            let enter = MSG {
+                hwnd: control(MESSAGE),
+                message: WM_KEYDOWN,
+                wParam: VK_RETURN as usize,
+                ..Default::default()
+            };
+            assert!(dialog_message(owner, &enter));
+            assert_eq!(
+                take_actions(owner),
+                vec![Action::Chat {
+                    text: "配乐很好听".into()
+                }]
+            );
+            assert_eq!(get_text(control(MESSAGE)), "");
+            set_text(control(SONG), "123456");
+            SendMessageW(control(SUBMIT), BM_CLICK, 0, 0);
+            assert_eq!(
+                take_actions(owner),
+                vec![Action::Submit { track_id: 123456 }]
+            );
+            update(
+                owner,
+                &Model {
+                    role: Role::Host,
+                    can_invite: true,
+                    queue: vec!["已审核".to_owned()],
+                    requests: vec![Request {
+                        id: 71,
+                        title: "收到的申请".into(),
+                    }],
+                    ..Model::default()
+                },
+            );
+            SendMessageW(control(APPROVE), BM_CLICK, 0, 0);
+            SendMessageW(control(PLAY_APPROVED), BM_CLICK, 0, 0);
+            SendMessageW(control(RENEW), BM_CLICK, 0, 0);
+            assert_eq!(
+                take_actions(owner),
+                vec![
+                    Action::Decide {
+                        request_id: 71,
+                        approve: true
+                    },
+                    Action::PlayApproved,
+                    Action::RenewInvite,
+                ]
+            );
+            let outside = MSG {
+                hwnd: owner,
+                message: WM_LBUTTONDOWN,
+                ..Default::default()
+            };
+            assert!(!dialog_message(owner, &outside));
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            assert!(take_actions(owner).is_empty());
+            assert!(open(owner, true, WM_APP + 23));
+            assert_eq!(get_text(control(REQUEST)), "等待审批（1）：收到的申请");
+            SendMessageW(control(LEAVE), BM_CLICK, 0, 0);
+            assert_eq!(take_actions(owner), vec![Action::Leave]);
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            assert!(take_actions(owner).is_empty());
+        }
+    }
+
+    #[test]
+    fn only_real_room_host_can_transfer_to_another_current_member() {
+        let mk = |id| Member {
+            id,
+            nick: "同名用户".into(),
+            netease_id: None,
+            avatar: None,
+        };
+        let mut m = Model {
+            role: Role::Host,
+            members: vec![mk(1), mk(2), mk(3)],
+            self_id: 1,
+            ..Default::default()
+        };
+        assert!(transfer_allowed(&m, 2));
+        assert!(!transfer_allowed(&m, 1));
+        assert!(!transfer_allowed(&m, 42));
+        m.members.remove(1); // nested menu no longer targets a valid ID
+        assert!(!transfer_allowed(&m, 2));
+        assert!(transfer_allowed(&m, 3));
+        m.members.swap(0, 1);
+        assert!(!transfer_allowed(&m, 3));
+        m.role = Role::Guest;
+        assert!(!transfer_allowed(&m, 3));
+        assert_eq!(identity(&mk(11)), "访客 · #11");
+        let id = Member {
+            netease_id: Some(801),
+            ..mk(2)
+        };
+        assert_eq!(identity(&id), "ID 801");
+    }
+
+    #[test]
+    fn typed_messages_are_bounded_and_do_not_split_surrogates() {
+        assert!(chat_text(" \t ").is_none());
+        assert!(chat_text("\u{202e}伪装").is_none());
+        assert!(chat_text("Line1\nLine2").is_none());
+        assert!(chat_text(&"歌".repeat(257)).is_none());
+        assert_eq!(chat_text("  🎧 & 你好! "), Some("🎧 & 你好!".into()));
+        assert_eq!(chat_text(&"🎧".repeat(256)), Some("🎧".repeat(256)));
+        let mut text: Vec<u16> = "歌🎧音乐🎧同听".encode_utf16().collect();
+        let mut result = String::new();
+        while !text.is_empty() {
+            let take = split_len(&text, 2);
+            result.push_str(&String::from_utf16(&text[..take]).unwrap());
+            text.drain(..take);
+        }
+        assert_eq!(result, "歌🎧音乐🎧同听");
+    }
+
+    #[test]
+    fn roster_scroll_hit_testing_tracks_dpi_and_empty_space() {
+        for dpi in [72, 96, 120, 144, 168, 192, 240] {
+            let h = px(MEMBER_HEIGHT, dpi);
+            assert_eq!(member_at(h, 0, h, 12), Some(1));
+            assert_eq!(member_at(2 * h + 1, 4 * h, h, 12), Some(6));
+            assert_eq!(member_at(h / 2, 6 * h, h, 3), None);
+            assert_eq!(member_at(-1, 0, h, 12), None);
+        }
+    }
+
+    #[test]
+    fn history_does_not_jump_while_reading_backscroll() {
+        let row = |id, top| Bubble {
+            id,
+            top,
+            width: 100,
+            height: 60,
+            lines: vec![],
+        };
+        let old = vec![row(1, 10), row(2, 70), row(3, 130)];
+        let new = vec![row(2, 10), row(3, 70), row(4, 130)];
+        assert_eq!(history_anchor(&old, &new, 84, false), 24);
+        assert_eq!(history_anchor(&old, &new, 11, false), 0);
+        assert_eq!(history_anchor(&old, &new, 84, true), i32::MAX);
+    }
+
+    #[test]
+    fn avatars_must_be_https_netease_cdn_without_query() {
+        for good in [
+            "https://p1.music.126.net/abc==/1099.jpg",
+            "https://p12a.music.126.net/demo.webp",
+        ] {
+            assert!(cdn_avatar(good));
+        }
+        for bad in [
+            "https://example.org/user1.png",
+            "http://p1.music.126.net/u.jpeg",
+            "https://p1.music.126.net/u.jpg?token=private",
+            "https://p1.music.126.net/#h",
+            "https://bad@p1.music.126.net/id",
+            "https://p1.music.126.net:8888/face.png",
+            "https://p1.music.126.net/../fake",
+        ] {
+            assert!(!cdn_avatar(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn layout_and_controls_distinguish_guest_and_host() {
+        for role in [Role::Offline, Role::Host, Role::Guest] {
+            for route in [Route::Local, Route::Virtual, Route::Forward] {
+                let visible: Vec<_> = VIEWS
+                    .iter()
+                    .filter(|v| shown(v.group, role, route))
+                    .collect();
+                for (i, a) in visible.iter().enumerate() {
+                    let [x, y, w, h] = layout_rect(a, 96, route);
+                    assert!(x >= 0 && y >= 0 && x + w <= WIDTH && y + h <= HEIGHT);
+                    for b in &visible[i + 1..] {
+                        let [u, v, a_w, b_h] = layout_rect(b, 96, route);
+                        assert!(
+                            x + w <= u || u + a_w <= x || y + h <= v || v + b_h <= y,
+                            "{role:?}: ids {} and {} overlap",
+                            a.id,
+                            b.id
+                        );
+                    }
+                }
+                assert_eq!(visible.iter().any(|v| v.id == APPROVE), role == Role::Host);
+                assert_eq!(visible.iter().any(|v| v.id == SUBMIT), role == Role::Guest);
+                assert_eq!(
+                    visible.iter().any(|v| v.id == ENDPOINT),
+                    role == Role::Offline && route == Route::Forward
+                );
+                assert_eq!(
+                    visible.iter().any(|v| v.id == LISTEN_CHOICES),
+                    role == Role::Offline && route == Route::Forward
+                );
+                for dpi in [48, 72, 96, 120, 144, 168, 192, 240] {
+                    for v in &visible {
+                        let [x, y, w, h] = layout_rect(v, dpi, route);
+                        assert!(
+                            w > 0 && h > 0 && x + w <= px(WIDTH, dpi) && y + h <= px(HEIGHT, dpi)
+                        );
+                        if in_card(v.id) {
+                            let [cx, cy, cw, ch] = if role == Role::Offline {
+                                OFFLINE_CARD
+                            } else {
+                                ONLINE_CARD
+                            };
+                            assert!(
+                                x >= px(cx, dpi)
+                                    && y >= px(cy, dpi)
+                                    && x + w <= px(cx + cw, dpi)
+                                    && y + h <= px(cy + ch, dpi),
+                                "card overflow {}",
+                                v.id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn remote_room_requires_explicit_mode_even_for_private_hosts() {
+        let invite = "KUMORI-REMOTE/1 10.0.1.4:33333 HELLO";
+        assert!(join_request(Route::default(), invite, String::new()).is_err());
+        assert!(join_request(Route::Virtual, "10.0.1.2:1234 PSK", String::new()).is_err());
+        assert!(matches!(
+            join_request(Route::Forward, invite, "A".into()).unwrap(),
+            Action::Join { remote: true, .. }
+        ));
+        assert!(!lobby_invite_note(Route::Virtual, invite).contains("HELLO"));
+        assert!(lobby_invite_note(Route::Virtual, invite).contains("10.0.1.4:33333"));
+        assert_eq!(Route::Local.select(TCP), Route::Local);
+        assert_eq!(
+            Route::Local.select(REMOTE).select(TCP).select(LAN),
+            Route::Local
+        );
+    }
+    #[test]
+    fn remote_listener_and_advertisement_are_distinct() {
+        let r = host_request(
+            Route::Forward,
+            "127.0.0.1:48370",
+            "music.example.org:6031",
+            "Ada".into(),
+        )
+        .unwrap();
+        assert!(
+            matches!(r,Action::Host{remote:true,endpoint,bind,..} if endpoint=="music.example.org:6031"&&bind=="127.0.0.1:48370")
+        );
+        let v = host_request(Route::Virtual, "100.76.8.45:48370", "ignore", "A".into()).unwrap();
+        assert!(matches!(v,Action::Host{remote:true,endpoint,bind,..} if endpoint==bind));
+        for bad in [
+            "0.0.0.0:48370",
+            "127.0.0.1:48370",
+            "224.0.0.1:48370",
+            "10.0.0.1:0",
+        ] {
+            assert!(host_request(Route::Virtual, bad, "", "A".into()).is_err());
+        }
+        for bad in [
+            "",
+            "a:70000",
+            "a:-1",
+            "http://h:1/",
+            "foo bar:12",
+            "user@host:1234",
+            "127.0.0.1:0",
+        ] {
+            assert!(host_request(Route::Forward, "127.0.0.1:48370", bad, "A".into()).is_err());
+        }
+        let local = host_request(Route::Local, "192.168.0.40:5019", "ignore", "A".into()).unwrap();
+        assert!(matches!(local,Action::Host{remote:false,endpoint,..}if endpoint.is_empty()));
+    }
+    #[test]
+    fn exactly_two_listen_presets_preserve_the_private_port() {
+        use ListenChoice::*;
+        assert_eq!(
+            ListenChoice::ITEMS,
+            [(LocalIp, "本机 IP"), (Sakura, "Sakura 配置")]
+        );
+        assert_eq!(ListenChoice::from_command(0), None);
+        assert_eq!(ListenChoice::from_command(3), None);
+        assert_eq!(ListenChoice::from_command(1), Some(LocalIp));
+        assert_eq!(ListenChoice::from_command(2), Some(Sakura));
+        let ip = Some(Ipv4Addr::new(192, 168, 1, 20));
+        assert_eq!(
+            listen_choice(LocalIp, ip, "127.0.0.1:51234"),
+            Ok(("192.168.1.20:51234".into(), true))
+        );
+        assert_eq!(
+            listen_choice(Sakura, ip, "192.168.1.20:48803"),
+            Ok(("127.0.0.1:48803".into(), true))
+        );
+        assert_eq!(
+            listen_choice(Sakura, None, "192.168.1.20:00483"),
+            Ok(("127.0.0.1:00483".into(), true))
+        );
+        for impossible in [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(100, 76, 1, 2),
+            Ipv4Addr::new(169, 254, 2, 5),
+        ] {
+            assert!(
+                listen_choice(LocalIp, Some(impossible), "127.0.0.1:4008").is_err(),
+                "{impossible}"
+            );
+        }
+        assert!(listen_choice(LocalIp, None, "127.0.0.1:51234").is_err());
+        for missing in [
+            "",
+            "172.16.0.1",
+            "172.16.0.1:",
+            "172.16.0.1:0",
+            "172.16.0.1:65536",
+            "172.16.0.1:+23",
+            "172.16.0.1:abc",
+        ] {
+            assert_eq!(
+                listen_choice(LocalIp, ip, missing),
+                Ok(("192.168.1.20:".into(), false)),
+                "{missing}"
+            );
+            assert_eq!(
+                listen_choice(Sakura, None, missing),
+                Ok(("127.0.0.1:".into(), false)),
+                "{missing}"
+            );
+        }
+    }
+
+    #[test]
+    fn preset_hit_target_is_inside_the_field_but_does_not_obscure_text_at_any_dpi() {
+        let field = VIEWS.iter().find(|v| v.id == ADDRESS).unwrap();
+        let button = VIEWS.iter().find(|v| v.id == LISTEN_CHOICES).unwrap();
+        for dpi in 48..=240 {
+            let [tx, _, tw, _] = layout_rect(field, dpi, Route::Forward);
+            let [x, y, w, h] = layout_rect(button, dpi, Route::Forward);
+            let [l, t, ww, hh] = field.rect;
+            assert!(tw > 0 && w > 0 && h > 0);
+            assert!(
+                tx + tw < x && x + w < px(l + ww, dpi) && y > px(t, dpi) && y + h < px(t + hh, dpi)
+            );
+            let [_, _, regular, _] = layout_rect(field, dpi, Route::Virtual);
+            assert!(regular > tw);
+        }
+    }
+
+    #[test]
+    fn application_style_and_motion_are_consistent() {
+        for dark in [true, false] {
+            let p = Palette::new(dark);
+            assert_eq!(
+                p.bg,
+                if dark {
+                    rgb(34, 34, 34)
+                } else {
+                    rgb(250, 250, 251)
+                }
+            );
+            assert_eq!(
+                p.panel,
+                if dark {
+                    rgb(41, 41, 43)
+                } else {
+                    rgb(242, 243, 246)
+                }
+            );
+            assert_eq!(
+                p.focus,
+                if dark {
+                    rgb(255, 109, 159)
+                } else {
+                    rgb(155, 37, 88)
+                }
+            );
+            assert_eq!(blend(p.bg, p.focus, 0), p.bg);
+            assert_eq!(blend(p.bg, p.focus, 255), p.focus);
+        }
+        let full = (0..=100)
+            .map(|i| opening_alpha(i as f32 / 100.))
+            .collect::<Vec<_>>();
+        assert_eq!(full[0], 0);
+        assert_eq!(full[100], 255);
+        assert!(full.windows(2).all(|q| q[1] >= q[0]));
+    }
+}
