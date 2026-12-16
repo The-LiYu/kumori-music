@@ -23,6 +23,8 @@ const MAX_JAVA_FRAME: usize = 1 + 5 + 3 + MAX_HOST_BYTES + 2 + 1;
 const ACCEPT_POLL: Duration = Duration::from_millis(10);
 const CLASSIFY_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+const STOP_POLL: Duration = Duration::from_millis(4);
+const COPY_BUFFER: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Config {
@@ -178,8 +180,9 @@ fn accept_loop(listener: TcpListener, config: Config, shared: Arc<Shared>) {
                     shared.reject();
                     continue;
                 }
-                // accepted-socket nonblocking inheritance isn't portable.
-                if client.set_nonblocking(false).is_err() {
+                // Set explicitly rather than relying on inheritance or on
+                // Winsock interrupting an already-blocked receive at shutdown.
+                if client.set_nonblocking(true).is_err() {
                     shared.reject();
                     continue;
                 }
@@ -253,24 +256,26 @@ fn classify_timeout() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "等待分流首包超时。")
 }
 
-fn read_before(stream: &mut TcpStream, mut dst: &mut [u8], deadline: Instant) -> io::Result<()> {
+fn read_before(
+    stream: &mut TcpStream,
+    mut dst: &mut [u8],
+    deadline: Instant,
+    shared: &Shared,
+) -> io::Result<()> {
     while !dst.is_empty() {
+        if shared.stopped() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(classify_timeout());
         }
-        stream.set_read_timeout(Some(remaining))?;
         match stream.read(dst) {
             Ok(0) => return Err(invalid()),
             Ok(n) => dst = &mut dst[n..],
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                return Err(classify_timeout());
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(remaining.min(STOP_POLL));
             }
             Err(e) => return Err(e),
         }
@@ -327,14 +332,14 @@ fn valid_java_handshake(mut frame: &[u8]) -> Option<()> {
         .then_some(())
 }
 
-fn classify(stream: &mut TcpStream, deadline: Instant) -> io::Result<Hello> {
+fn classify(stream: &mut TcpStream, deadline: Instant, shared: &Shared) -> io::Result<Hello> {
     let mut byte = [0_u8; 1];
-    read_before(stream, &mut byte, deadline)?;
+    read_before(stream, &mut byte, deadline, shared)?;
     if byte[0] == 0 {
         // A standard Java handshake cannot have a zero-byte body, so this
         // marker cannot collide with a valid positive frame length.
         for wanted in KUMORI_PREFACE.iter().skip(1) {
-            read_before(stream, &mut byte, deadline)?;
+            read_before(stream, &mut byte, deadline, shared)?;
             if byte[0] != *wanted {
                 return Err(invalid());
             }
@@ -351,7 +356,7 @@ fn classify(stream: &mut TcpStream, deadline: Instant) -> io::Result<Hello> {
         if used == header.len() {
             return Err(invalid());
         }
-        read_before(stream, &mut header[used..used + 1], deadline)?;
+        read_before(stream, &mut header[used..used + 1], deadline, shared)?;
         used += 1;
     }
 
@@ -361,7 +366,7 @@ fn classify(stream: &mut TcpStream, deadline: Instant) -> io::Result<Hello> {
         .ok_or_else(invalid)?;
     let mut replay = vec![0; used + frame_len];
     replay[..used].copy_from_slice(&header[..used]);
-    read_before(stream, &mut replay[used..], deadline)?;
+    read_before(stream, &mut replay[used..], deadline, shared)?;
     valid_java_handshake(&replay[used..]).ok_or_else(invalid)?;
     Ok(Hello {
         route: Route::Java,
@@ -383,13 +388,12 @@ fn prepare(
     deadline: Instant,
     peer: &Peer,
 ) -> io::Result<(TcpStream, TcpStream, Route)> {
-    let hello = classify(&mut client, deadline)?;
-    client.set_read_timeout(None)?;
+    let hello = classify(&mut client, deadline, &peer.shared)?;
     if peer.shared.stopped() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let mut backend =
-        TcpStream::connect_timeout(&backend_for(config, hello.route), CONNECT_TIMEOUT)?;
+    let backend = TcpStream::connect_timeout(&backend_for(config, hello.route), CONNECT_TIMEOUT)?;
+    backend.set_nonblocking(true)?;
     {
         let mut links = peer.shared.links();
         if peer.shared.stopped() {
@@ -400,7 +404,7 @@ fn prepare(
             .ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))?
             .backend = Some(backend.try_clone()?);
     }
-    backend.write_all(&hello.replay)?;
+    send_buffered(&backend, &hello.replay, &peer.shared)?;
     Ok((client, backend, hello.route))
 }
 
@@ -420,14 +424,14 @@ fn serve(client: TcpStream, config: Config, deadline: Instant, peer: &Peer) -> i
     }
     .fetch_add(1, Ordering::Relaxed);
 
-    // Each direction uses a blocking, bounded copy. The destination's socket
-    // naturally applies backpressure. EOF only closes that direction, so a
-    // server can reply after the client half-closes.
+    // Each direction uses one bounded buffer. WouldBlock waits briefly
+    // instead of spinning; no read or write can trap stop on a quiet socket.
+    // EOF closes only that direction, allowing a reply after half-closing.
     thread::scope(|scope| {
         let upload = thread::Builder::new()
             .name("kumori-split-upstream".into())
-            .spawn_scoped(scope, || copy_half(&client, &backend))?;
-        let download = copy_half(&backend, &client);
+            .spawn_scoped(scope, || copy_half(&client, &backend, &peer.shared))?;
+        let download = copy_half(&backend, &client, &peer.shared);
         upload
             .join()
             .map_err(|_| io::Error::other("分流连接已关闭。"))?
@@ -435,14 +439,43 @@ fn serve(client: TcpStream, config: Config, deadline: Instant, peer: &Peer) -> i
     })
 }
 
-fn copy_half(mut from: &TcpStream, mut to: &TcpStream) -> io::Result<()> {
-    match io::copy(&mut from, &mut to) {
-        Ok(_) => {
+fn send_buffered(mut socket: &TcpStream, mut bytes: &[u8], shared: &Shared) -> io::Result<()> {
+    while !bytes.is_empty() {
+        if shared.stopped() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match socket.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(STOP_POLL),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn copy_buffered(mut from: &TcpStream, to: &TcpStream, shared: &Shared) -> io::Result<()> {
+    let mut buffer = [0; COPY_BUFFER];
+    while !shared.stopped() {
+        match from.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => send_buffered(to, &buffer[..n], shared)?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(STOP_POLL),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn copy_half(from: &TcpStream, to: &TcpStream, shared: &Shared) -> io::Result<()> {
+    match copy_buffered(from, to, shared) {
+        Ok(()) => {
             let _ = to.shutdown(Shutdown::Write);
             Ok(())
         }
         Err(error) => {
-            // An unrecoverable error must wake the opposite direction too.
             let _ = from.shutdown(Shutdown::Both);
             let _ = to.shutdown(Shutdown::Both);
             Err(error)
@@ -713,6 +746,73 @@ mod tests {
         split.stop();
         assert_eq!(split.snapshot().active, 0);
         assert!(!try_dial(config));
+    }
+
+    #[test]
+    fn cancellation_is_bounded_under_backpressure() {
+        const DATA: [u8; 32 * 1024] = [17; 32 * 1024];
+        let (config, k, _j) = fixture();
+        let mut split = Service::start(config).unwrap();
+        let mut sender = dial(config);
+        sender.write_all(KUMORI_PREFACE).unwrap();
+        // This local endpoint accepts but deliberately never reads.
+        let mut recv = accept(&k);
+        sender.set_nonblocking(true).unwrap();
+        let (stalled, backpressure) = mpsc::channel();
+        let (finish, status) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(8);
+            let mut pending = Some(stalled);
+            let mut total = 0;
+            while total < 32 * 1024 * 1024 && Instant::now() < until {
+                match sender.write(&DATA[total % DATA.len()..]) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if let Some(s) = pending.take() {
+                            s.send(()).unwrap();
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        finish.send(true).unwrap();
+                        return;
+                    }
+                }
+            }
+            finish.send(false).unwrap();
+        });
+        backpressure.recv_timeout(Duration::from_secs(5)).unwrap();
+        let start = Instant::now();
+        split.stop();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "backpressure stop took {elapsed:?}"
+        );
+        assert!(status.recv_timeout(Duration::from_secs(3)).unwrap());
+        writer.join().unwrap();
+        // A finite amount already written by the relay may precede EOF.
+        let mut queued = [0; 8192];
+        loop {
+            match recv.read(&mut queued) {
+                Ok(0) => break,
+                Ok(n) => assert!(queued[..n].iter().all(|&b| b == 17)),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::NotConnected
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) => panic!("unexpected backend close: {e}"),
+            }
+        }
+        assert_eq!(split.snapshot().active, 0);
     }
 
     #[test]
