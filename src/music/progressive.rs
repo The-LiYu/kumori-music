@@ -1,4 +1,4 @@
-use super::{AudioError, Cache, Quality};
+use super::{AudioError, AudioProgress, Cache, Quality};
 use rodio::{Decoder, Source};
 use std::{
     fs::File,
@@ -15,6 +15,7 @@ use tempfile::NamedTempFile;
 
 pub(super) const MAX_BYTES: u64 = 96 * 1024 * 1024;
 const START_BYTES: u64 = 32 * 1024;
+const FLAC_START_BYTES: u64 = 4 * 1024;
 const CHUNK: usize = 16 * 1024;
 const FRAME_BLOCK: usize = 512;
 const PCM_BLOCKS: usize = 16;
@@ -63,7 +64,18 @@ pub enum Prepared {
 #[derive(Clone, Copy)]
 enum End {
     Complete,
+    TimedOut,
     Failed(&'static str),
+}
+
+impl End {
+    fn failure(self) -> Option<&'static str> {
+        match self {
+            Self::Complete => None,
+            Self::TimedOut => Some("音频下载超时，请重试。"),
+            Self::Failed(reason) => Some(reason),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -94,6 +106,7 @@ impl Download {
             if let Some(end) = state.end {
                 return match end {
                     End::Failed(reason) => Err(reason.into()),
+                    End::TimedOut => Err(AudioError::TimedOut),
                     End::Complete if state.bytes == 0 => Err(AudioError::Unavailable),
                     End::Complete => Ok(state.bytes),
                 };
@@ -119,6 +132,7 @@ impl Download {
         mut file: File,
         expected: Option<u64>,
         cache: Option<CommitCache>,
+        progress: Option<Arc<AudioProgress>>,
     ) {
         let started = Instant::now();
         let mut buffer = [0; CHUNK];
@@ -128,11 +142,19 @@ impl Download {
                 break End::Failed("已取消播放。");
             }
             if started.elapsed() > STALL_DEADLINE {
-                break End::Failed("音频下载超时，请重试。");
+                break End::Failed("音频下载用时过长，请重试。");
             }
             let count = match http.read(&mut buffer) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    break End::TimedOut;
+                }
                 Err(_) => break End::Failed("音频下载中断，请重试。"),
             };
             if count == 0 {
@@ -153,6 +175,9 @@ impl Download {
                 break End::Failed("无法写入临时音频。");
             }
             self.state.lock().unwrap().bytes = received;
+            if let Some(progress) = &progress {
+                progress.mark();
+            }
             self.changed.notify_all();
         };
         drop(http);
@@ -196,7 +221,9 @@ impl Read for ReadGrowing {
             }
             match state.end {
                 Some(End::Complete) => return Ok(0),
-                Some(End::Failed(_)) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Some(End::Failed(_) | End::TimedOut) => {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
                 None => {
                     state = self
                         .download
@@ -384,7 +411,9 @@ fn start_decoder(
                         }
                     }
                     if at_end {
-                        if let Some(End::Failed(reason)) = download.state.lock().unwrap().end {
+                        if let Some(reason) =
+                            download.state.lock().unwrap().end.and_then(End::failure)
+                        {
                             return Err(reason);
                         }
                         break;
@@ -423,10 +452,6 @@ impl Drop for Progressive {
 }
 
 impl Progressive {
-    pub(super) fn complete(&self) -> bool {
-        self.download.complete()
-    }
-
     pub(super) fn source(&mut self, position: Duration) -> Result<PcmSource, AudioError> {
         let task = match self.initial.take() {
             Some(task) if position.is_zero() => task,
@@ -547,6 +572,7 @@ pub(super) fn prepare(
     allow_streaming: bool,
     cache: Option<CommitCache>,
     connection: Connection,
+    progress: Option<Arc<AudioProgress>>,
 ) -> Result<Prepared, AudioError> {
     let expected = response
         .header("content-encoding")
@@ -573,27 +599,31 @@ pub(super) fn prepare(
     thread::Builder::new()
         .name("kumori-download".into())
         .spawn(move || {
-            writer.write(reader, file, expected, cache);
+            writer.write(reader, file, expected, cache, progress);
             drop(connection);
         })
         .map_err(|_| AudioError::Other("无法启动在线音频下载。".into()))?;
 
     if allow_streaming {
-        let received = download.wait_for(Some(START_BYTES))?;
-        if received >= START_BYTES && !download.complete() {
+        if download.wait_for(Some(FLAC_START_BYTES))? >= FLAC_START_BYTES && !download.complete() {
             let mut file = download.open()?;
             let mut header = [0; 12];
             if file.read_exact(&mut header).is_ok()
                 && let Some(hint) = streaming_hint(&header)
             {
-                let (task, ready) = start_decoder(&download, hint, Duration::ZERO, None)?;
-                if let Ok(Ok(spec)) = ready.recv() {
-                    return Ok(Prepared::Progressive(Progressive {
-                        download,
-                        hint,
-                        spec,
-                        initial: Some(task),
-                    }));
+                if hint != "flac" {
+                    download.wait_for(Some(START_BYTES))?;
+                }
+                if !download.complete() {
+                    let (task, ready) = start_decoder(&download, hint, Duration::ZERO, None)?;
+                    if let Ok(Ok(spec)) = ready.recv() {
+                        return Ok(Prepared::Progressive(Progressive {
+                            download,
+                            hint,
+                            spec,
+                            initial: Some(task),
+                        }));
+                    }
                 }
                 // Some containers need data near the end or use an unsupported
                 // codec. Let the original complete-file decoder try once.
@@ -654,25 +684,32 @@ mod tests {
     fn controlled_audio(
         transfer_rest: bool,
     ) -> (ureq::Response, Sender<()>, JoinHandle<()>, Instant) {
+        controlled_prefix(wave(), START_BYTES as usize, transfer_rest)
+    }
+
+    fn controlled_prefix(
+        body: Vec<u8>,
+        prefix_bytes: usize,
+        transfer_rest: bool,
+    ) -> (ureq::Response, Sender<()>, JoinHandle<()>, Instant) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/track.wav", listener.local_addr().unwrap());
         let (release, gate) = mpsc::channel();
         let worker = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             request(&mut socket);
-            let body = wave();
             write!(
                 socket,
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
                 body.len()
             )
             .unwrap();
-            for block in body[..START_BYTES as usize].chunks(4096) {
+            for block in body[..prefix_bytes].chunks(4096) {
                 thread::sleep(Duration::from_millis(15));
                 socket.write_all(block).unwrap();
             }
             if gate.recv_timeout(Duration::from_secs(5)).is_ok() && transfer_rest {
-                let _ = socket.write_all(&body[START_BYTES as usize..]);
+                let _ = socket.write_all(&body[prefix_bytes..]);
             }
         });
 
@@ -692,7 +729,7 @@ mod tests {
     ) -> (Progressive, Arc<AtomicBool>) {
         let cancel = Arc::new(AtomicBool::new(false));
         let connection = Connection::acquire(&cancel).unwrap();
-        let prepared = prepare(response, cancel.clone(), true, cache, connection).unwrap();
+        let prepared = prepare(response, cancel.clone(), true, cache, connection, None).unwrap();
         let Prepared::Progressive(input) = prepared else {
             panic!("buffered audio should be playable before the server releases the tail")
         };
@@ -708,11 +745,27 @@ mod tests {
     }
 
     #[test]
+    fn native_flac_plays_with_less_than_the_regular_startup_buffer() {
+        let body = include_bytes!("tests/constant.flac").to_vec();
+        assert!(body.len() > START_BYTES as usize);
+        let prefix = 8 * 1024;
+        let (response, release, server, _) = controlled_prefix(body, prefix, true);
+        let (mut input, _) = setup(response, None);
+        assert_eq!(input.hint, "flac");
+        assert!(input.download.state.lock().unwrap().bytes <= prefix as u64);
+        let mut source = input.source(Duration::ZERO).unwrap();
+        assert_eq!(source.sample_rate(), 48_000);
+        assert!(source.next().unwrap() > 0.05);
+        release.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
     fn slow_http_opens_before_full_download_and_underrun_keeps_sample_time() {
         let (response, release, server, start) = controlled_audio(true);
         let (mut input, _) = setup(response, None);
         let mut source = input.source(Duration::ZERO).unwrap();
-        assert!(!input.complete());
+        assert!(!input.download.complete());
         let first = source.next().unwrap();
         assert!(first > 0.02);
         let before = start.elapsed();
@@ -738,7 +791,7 @@ mod tests {
         );
         thread::sleep(before.saturating_add(Duration::from_millis(220)));
         release.send(()).unwrap();
-        until(|| input.complete());
+        until(|| input.download.complete());
         let finished = start.elapsed();
         until(|| source.next().is_some_and(|sample| sample > 0.02));
         assert_eq!(observer.progress.error(), None);
@@ -798,7 +851,7 @@ mod tests {
             false
         });
         assert!(observer.progress.error().is_some());
-        assert!(!input.complete());
+        assert!(!input.download.complete());
         assert!(cache.open(1, 2, Quality::High).is_none());
         server.join().unwrap();
     }
@@ -850,7 +903,7 @@ mod tests {
         assert!(cache.open(1, 4, Quality::High).is_none());
         release.send(()).unwrap();
         until(|| cache.open(1, 4, Quality::High).is_some());
-        assert!(input.complete());
+        assert!(input.download.complete());
         let mut bytes = Vec::new();
         cache
             .open(1, 4, Quality::High)

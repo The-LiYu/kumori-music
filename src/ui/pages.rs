@@ -351,7 +351,10 @@ impl Native {
                         Some(Feed::Cloud | Feed::Recent | Feed::Daily | Feed::Radio)
                     ) || (tracks.clone().next().is_some()
                         && tracks.clone().all(|track| {
-                            matches!(track.origin, Origin::Local(_) | Origin::NetEase(_))
+                            matches!(
+                                track.origin,
+                                Origin::Local(_) | Origin::NetEase(_) | Origin::Authorized(_)
+                            )
                         }))));
             if !compact {
                 state.song_list = None;

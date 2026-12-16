@@ -16,7 +16,8 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, Registry::*},
     UI::{
         Controls::{
-            DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETMARGINS, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
+            DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETMARGINS, EM_SETSEL, ODS_DISABLED, ODS_FOCUS,
+            ODS_SELECTED,
         },
         HiDpi::*,
         Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus, VK_RETURN},
@@ -29,13 +30,20 @@ const CLASS: windows_sys::core::PCWSTR = windows_sys::w!("Kumori.PortSplit.Windo
 const TITLE: windows_sys::core::PCWSTR = windows_sys::w!("Kumori Music · 端口分流");
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 const WIDTH: i32 = 642;
-const HEIGHT: i32 = 502;
+const HEIGHT: i32 = 398;
+const EXPANSION: i32 = 142;
+const DEFAULT_INGRESS: &str = "47389";
+const DEFAULT_KUMORI: &str = "48370";
+const DEFAULT_JAVA: &str = "25565";
 const INGRESS: i32 = 20;
 const KUMORI: i32 = 21;
 const JAVA: i32 = 22;
 const START: i32 = 40;
 const STOP: i32 = 41;
 const EXIT: i32 = 42;
+const ADVANCED: i32 = 43;
+const COPY_TARGET: i32 = 44;
+const TARGET: i32 = 45;
 const STATUS: i32 = 60;
 const COUNTS: i32 = 61;
 const TRAY_MSG: u32 = WM_APP + 73;
@@ -49,6 +57,7 @@ enum Kind {
     Title,
     Note,
     Edit,
+    Address,
     Button,
 }
 struct Item {
@@ -70,52 +79,70 @@ const ITEMS: &[Item] = &[
     item(100, "端口分流", [26, 15, 586, 40], Title),
     item(
         101,
-        "一个 Sakura 公网入口，按协议分给两个本机程序。",
-        [26, 58, 588, 25],
+        "仅当同一台电脑上的「一起听」和 Minecraft Java 共用一个 Sakura 入口时使用。",
+        [26, 58, 590, 25],
         Note,
     ),
-    item(102, "分流入口", [28, 101, 170, 34], Label),
-    item(103, "127.0.0.1:", [207, 101, 93, 34], Note),
-    item(INGRESS, "47389", [304, 103, 99, 31], Edit),
-    item(104, "Sakura 的本地目标", [423, 101, 180, 34], Note),
-    item(105, "一起听目标", [28, 148, 170, 34], Label),
-    item(106, "127.0.0.1:", [207, 148, 93, 34], Note),
-    item(KUMORI, "48370", [304, 150, 99, 31], Edit),
-    item(107, "需与 Kumori 开房一致", [423, 148, 180, 34], Note),
-    item(108, "Minecraft Java 目标", [28, 195, 170, 34], Label),
-    item(109, "127.0.0.1:", [207, 195, 93, 34], Note),
-    item(JAVA, "25565", [304, 197, 99, 31], Edit),
-    item(110, "填 Java 服务端端口", [423, 195, 180, 34], Note),
-    item(111, "为什么叫端口分流？", [27, 248, 584, 25], Label),
+    item(
+        111,
+        "Sakura 原 TCP 隧道：把本地 IP / 端口改成下方值",
+        [26, 102, 588, 27],
+        Label,
+    ),
+    item(TARGET, "", [26, 139, 284, 31], Address),
+    item(COPY_TARGET, "复制", [323, 134, 82, 40], Button),
     item(
         112,
-        "按连接协议转发。Sakura、一起听和 Java 服务端须与分流器在同一台电脑。",
-        [27, 279, 588, 22],
+        "保留 Sakura 公网地址。游戏照常用公网地址；一起听粘贴完整房间邀请。",
+        [26, 181, 591, 25],
         Note,
     ),
-    item(
-        113,
-        "仅支持 Kumori 一起听和 Minecraft Java TCP；不是通用代理，也不改 Sakura 设置。",
-        [27, 306, 588, 22],
-        Note,
-    ),
+    item(ADVANCED, "高级端口设置", [26, 214, 182, 32], Button),
+    item(113, "", [223, 214, 393, 32], Note),
+    item(102, "分流入口", [28, 255, 170, 34], Label),
+    item(103, "127.0.0.1:", [207, 255, 93, 34], Note),
+    item(INGRESS, DEFAULT_INGRESS, [304, 257, 99, 31], Edit),
+    item(104, "Sakura 的本地目标", [423, 255, 180, 34], Note),
+    item(105, "一起听目标", [28, 299, 170, 34], Label),
+    item(106, "127.0.0.1:", [207, 299, 93, 34], Note),
+    item(KUMORI, DEFAULT_KUMORI, [304, 301, 99, 31], Edit),
+    item(107, "需与 Kumori 开房一致", [423, 299, 180, 34], Note),
+    item(108, "Minecraft Java 目标", [28, 343, 170, 34], Label),
+    item(109, "127.0.0.1:", [207, 343, 93, 34], Note),
+    item(JAVA, DEFAULT_JAVA, [304, 345, 99, 31], Edit),
+    item(110, "填 Java 实际端口", [423, 343, 180, 34], Note),
     item(
         STATUS,
         "未启动 · 只监听本机，需手动启动",
-        [27, 350, 588, 26],
+        [26, 257, 590, 26],
         Label,
     ),
-    item(COUNTS, "", [27, 380, 588, 22], Note),
+    item(COUNTS, "", [26, 286, 590, 23], Note),
     item(
         114,
-        "停止或退出分流器会断开转发连接；关闭播放器不会停止分流器。",
-        [27, 409, 589, 21],
+        "停止分流会断开转发连接。本工具不会更改 Sakura 设置。",
+        [26, 312, 590, 23],
         Note,
     ),
-    item(START, "启动分流", [271, 447, 111, 36], Button),
-    item(STOP, "停止分流", [391, 447, 105, 36], Button),
-    item(EXIT, "退出", [505, 447, 111, 36], Button),
+    item(START, "启动分流", [271, 344, 111, 36], Button),
+    item(STOP, "停止分流", [391, 344, 105, 36], Button),
+    item(EXIT, "退出", [505, 344, 111, 36], Button),
 ];
+
+fn advanced_only(id: i32) -> bool {
+    matches!(id, INGRESS | KUMORI | JAVA | 102..=110)
+}
+
+fn item_rect(item: &Item, advanced: bool) -> Option<[i32; 4]> {
+    if advanced_only(item.id) && !advanced {
+        return None;
+    }
+    let mut rect = item.rect;
+    if advanced && matches!(item.id, STATUS | COUNTS | 114 | START | STOP | EXIT) {
+        rect[1] += EXPANSION;
+    }
+    Some(rect)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counts {
@@ -209,6 +236,7 @@ struct Form {
     rx: Receiver<Event>,
     phase: Phase,
     closing: bool,
+    advanced: bool,
     confirming: bool,
     ingress: u16,
     counts: Counts,
@@ -330,14 +358,24 @@ unsafe fn set(hwnd: HWND, id: i32, text: &str) {
         SetWindowTextW(child(hwnd, id), wide(text).as_ptr());
     }
 }
-fn validate(value: [&str; 3]) -> Result<Config, &'static str> {
-    let port = |s: &str| {
-        let s = s.trim();
-        (!s.is_empty() && s.len() <= 5 && s.bytes().all(|c| c.is_ascii_digit()))
-            .then(|| s.parse::<u16>().ok())
-            .flatten()
-            .filter(|&port| port != 0)
+fn port(s: &str) -> Option<u16> {
+    let s = s.trim();
+    (!s.is_empty() && s.len() <= 5 && s.bytes().all(|c| c.is_ascii_digit()))
+        .then(|| s.parse::<u16>().ok())
+        .flatten()
+        .filter(|&port| port != 0)
+}
+
+fn target_address(phase: Phase, active_port: u16, draft: &str) -> Option<String> {
+    let ingress = if phase == Phase::Idle {
+        port(draft)?
+    } else {
+        active_port
     };
+    (ingress != 0).then(|| format!("127.0.0.1:{ingress}"))
+}
+
+fn validate(value: [&str; 3]) -> Result<Config, &'static str> {
     let a = port(value[0]).ok_or("分流入口须为 1 到 65535 的端口号。")?;
     let b = port(value[1]).ok_or("一起听目标须为 1 到 65535 的端口号。")?;
     let c = port(value[2]).ok_or("Minecraft Java 目标须为 1 到 65535 的端口号。")?;
@@ -383,7 +421,7 @@ fn scaled_rect(rect: [i32; 4], dpi: u32) -> [i32; 4] {
 }
 
 unsafe fn layout(hwnd: HWND, dpi: u32) {
-    let Some((fonts, old)) = FORM.with_borrow_mut(|slot| {
+    let Some((fonts, old, advanced)) = FORM.with_borrow_mut(|slot| {
         let f = slot.as_mut()?;
         let old = (f.font, f.small, f.heading);
         if f.layout_dpi != dpi {
@@ -391,18 +429,22 @@ unsafe fn layout(hwnd: HWND, dpi: u32) {
             f.small = font(12, 400, dpi);
             f.heading = font(24, 700, dpi);
             f.layout_dpi = dpi;
-            Some(((f.font, f.small, f.heading), Some(old)))
+            Some(((f.font, f.small, f.heading), Some(old), f.advanced))
         } else {
-            Some((old, None))
+            Some((old, None, f.advanced))
         }
     }) else {
         return;
     };
     for i in ITEMS {
         let h = child(hwnd, i.id);
-        let [x, y, w, hg] = scaled_rect(i.rect, dpi);
+        let Some(rect) = item_rect(i, advanced) else {
+            ShowWindow(h, SW_HIDE);
+            continue;
+        };
+        let [x, y, w, hg] = scaled_rect(rect, dpi);
         let face = match i.kind {
-            Title => fonts.2,
+            Title | Address => fonts.2,
             Note => fonts.1,
             _ => fonts.0,
         };
@@ -414,7 +456,7 @@ unsafe fn layout(hwnd: HWND, dpi: u32) {
             y,
             w,
             hg,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_SHOWWINDOW,
         );
     }
     if let Some((a, b, c)) = old {
@@ -430,6 +472,53 @@ unsafe fn layout(hwnd: HWND, dpi: u32) {
         null_mut(),
         RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE,
     );
+}
+
+unsafe fn fit_window(hwnd: HWND, suggested: RECT, native_dpi: u32) {
+    let height = HEIGHT
+        + FORM.with_borrow(|s| {
+            if s.as_ref().is_some_and(|f| f.advanced) {
+                EXPANSION
+            } else {
+                0
+            }
+        });
+    let mut edges = RECT::default();
+    AdjustWindowRectExForDpi(&mut edges, STYLE, 0, WS_EX_CONTROLPARENT, native_dpi);
+    let (fw, fh) = (edges.right - edges.left, edges.bottom - edges.top);
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..zeroed()
+    };
+    let known = GetMonitorInfoW(
+        MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST),
+        &mut monitor,
+    ) != 0;
+    let (mut x, mut y) = (suggested.left, suggested.top);
+    let (mut w, mut h) = (px(WIDTH, native_dpi) + fw, px(height, native_dpi) + fh);
+    let dpi = if known {
+        let a = monitor.rcWork;
+        let scale = (native_dpi as i32)
+            .min((a.right - a.left - fw) * 96 / WIDTH)
+            .min((a.bottom - a.top - fh) * 96 / height)
+            .max(48) as u32;
+        (w, h) = (px(WIDTH, scale) + fw, px(height, scale) + fh);
+        x = x.clamp(a.left, (a.right - w).max(a.left));
+        y = y.clamp(a.top, (a.bottom - h).max(a.top));
+        scale
+    } else {
+        native_dpi
+    };
+    SetWindowPos(
+        hwnd,
+        null_mut(),
+        x,
+        y,
+        w,
+        h,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+    );
+    layout(hwnd, dpi);
 }
 
 fn tray_title(phase: Phase) -> &'static str {
@@ -460,9 +549,16 @@ unsafe fn tray_data(hwnd: HWND, phase: Phase) -> NOTIFYICONDATAW {
 }
 
 unsafe fn sync(hwnd: HWND) {
-    let Some((phase, detail, count, ingress, closing)) = FORM.with_borrow(|slot| {
+    let Some((phase, detail, count, ingress, closing, advanced)) = FORM.with_borrow(|slot| {
         let f = slot.as_ref()?;
-        Some((f.phase, f.detail.clone(), f.counts, f.ingress, f.closing))
+        Some((
+            f.phase,
+            f.detail.clone(),
+            f.counts,
+            f.ingress,
+            f.closing,
+            f.advanced,
+        ))
     }) else {
         return;
     };
@@ -475,15 +571,44 @@ unsafe fn sync(hwnd: HWND) {
         i32::from(phase == Phase::Running && !closing),
     );
     EnableWindow(child(hwnd, EXIT), i32::from(!closing));
+    let target = target_address(phase, ingress, &get(hwnd, INGRESS));
+    set(
+        hwnd,
+        TARGET,
+        target.as_deref().unwrap_or("请填写有效入口端口"),
+    );
+    EnableWindow(
+        child(hwnd, COPY_TARGET),
+        i32::from(target.is_some() && !closing),
+    );
+    set(
+        hwnd,
+        ADVANCED,
+        if advanced {
+            "收起高级端口设置"
+        } else {
+            "高级端口设置"
+        },
+    );
+    let kumori = get(hwnd, KUMORI);
+    let java = get(hwnd, JAVA);
+    set(
+        hwnd,
+        113,
+        &format!(
+            "本机目标：一起听 {} / Java {}",
+            port(&kumori).map_or_else(|| "未填写".into(), |p| p.to_string()),
+            port(&java).map_or_else(|| "未填写".into(), |p| p.to_string())
+        ),
+    );
+
     let status = match phase {
         Phase::Idle if !detail.is_empty() => detail,
         Phase::Idle => "未启动 · 只监听本机，需手动启动".to_owned(),
         Phase::Starting => "正在启动本机分流…".to_owned(),
         Phase::Stopping => "正在停止并断开转发连接…".to_owned(),
-        Phase::Running if count.running => {
-            format!("已启动 · Sakura 的本地目标：127.0.0.1:{ingress}")
-        }
-        Phase::Running => format!("分流入口：127.0.0.1:{ingress} · 正在检查监听状态"),
+        Phase::Running if count.running => "已启动 · 正在监听本机".to_owned(),
+        Phase::Running => "分流已启动 · 正在检查监听状态".to_owned(),
     };
     set(hwnd, STATUS, &status);
     let counters = if phase == Phase::Running {
@@ -593,6 +718,30 @@ unsafe fn command(hwnd: HWND, id: i32) {
         return;
     }
     match id {
+        ADVANCED => {
+            if !FORM.with_borrow_mut(|slot| {
+                let Some(f) = slot.as_mut().filter(|f| !f.closing) else {
+                    return false;
+                };
+                f.advanced = !f.advanced;
+                true
+            }) {
+                return;
+            }
+            let mut bounds = RECT::default();
+            GetWindowRect(hwnd, &mut bounds);
+            fit_window(hwnd, bounds, GetDpiForWindow(hwnd).max(96));
+            SetFocus(child(hwnd, ADVANCED));
+        }
+        COPY_TARGET => {
+            let entry = child(hwnd, TARGET);
+            if IsWindowEnabled(child(hwnd, COPY_TARGET)) != 0 {
+                SetFocus(entry);
+                SendMessageW(entry, EM_SETSEL, 0, -1);
+                SendMessageW(entry, WM_COPY, 0, 0);
+            }
+            return;
+        }
         START => {
             let [a, b, c] = [get(hwnd, INGRESS), get(hwnd, KUMORI), get(hwnd, JAVA)];
             let result = validate([&a, &b, &c]);
@@ -750,13 +899,10 @@ unsafe fn paint_button(draw: &DRAWITEMSTRUCT, skin: Skin, dpi: u32, font: HFONT)
             skin.ink
         },
     );
-    let name = ITEMS
-        .iter()
-        .find(|i| i.id == draw.CtlID as i32)
-        .map_or("", |i| i.name);
+    let name = get(GetParent(draw.hwndItem), draw.CtlID as i32);
     DrawTextW(
         dc,
-        wide(name).as_ptr(),
+        wide(&name).as_ptr(),
         -1,
         &mut r,
         DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
@@ -780,6 +926,14 @@ unsafe extern "system" fn winproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp == TIMER => {
             poll(hwnd);
+            0
+        }
+        WM_COMMAND
+            if lp != 0
+                && wp >> 16 == EN_CHANGE as usize
+                && matches!(wp as u16 as i32, INGRESS | KUMORI | JAVA) =>
+        {
+            sync(hwnd);
             0
         }
         WM_COMMAND if lp != 0 && wp >> 16 == BN_CLICKED as usize => {
@@ -831,17 +985,7 @@ unsafe extern "system" fn winproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             1
         }
         WM_DPICHANGED if lp != 0 => {
-            let r = *(lp as *const RECT);
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
-            );
-            layout(hwnd, (wp as u16 as u32).max(48));
+            fit_window(hwnd, *(lp as *const RECT), (wp as u16 as u32).max(48));
             0
         }
         WM_DESTROY => {
@@ -932,6 +1076,7 @@ pub(super) fn run() {
                 rx: events,
                 phase: Phase::Idle,
                 closing: false,
+                advanced: false,
                 confirming: false,
                 ingress: 0,
                 counts: Counts::default(),
@@ -961,6 +1106,10 @@ pub(super) fn run() {
                     windows_sys::w!("EDIT"),
                     WS_TABSTOP | ES_NUMBER as u32 | ES_AUTOHSCROLL as u32 | WS_BORDER,
                 ),
+                Address => (
+                    windows_sys::w!("EDIT"),
+                    WS_TABSTOP | ES_READONLY as u32 | ES_AUTOHSCROLL as u32,
+                ),
                 Button => (windows_sys::w!("BUTTON"), WS_TABSTOP | BS_OWNERDRAW as u32),
                 _ => (windows_sys::w!("STATIC"), 0x200 | 0x4000 | 0x80),
             };
@@ -968,7 +1117,7 @@ pub(super) fn run() {
                 0,
                 class,
                 wide(i.name).as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
+                WS_CHILD | style,
                 0,
                 0,
                 0,
@@ -992,7 +1141,9 @@ pub(super) fn run() {
             let _ = worker_thread.join();
             return;
         }
-        layout(hwnd, GetDpiForWindow(hwnd).max(96));
+        let mut initial = RECT::default();
+        GetWindowRect(hwnd, &mut initial);
+        fit_window(hwnd, initial, GetDpiForWindow(hwnd).max(96));
         let tray = Shell_NotifyIconW(NIM_ADD, &tray_data(hwnd, Phase::Idle)) != 0;
         FORM.with_borrow_mut(|s| {
             if let Some(f) = s.as_mut() {
@@ -1001,13 +1152,13 @@ pub(super) fn run() {
         });
         sync(hwnd);
         ShowWindow(hwnd, SW_SHOW);
-        SetFocus(child(hwnd, INGRESS));
+        SetFocus(child(hwnd, START));
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             let id = GetDlgCtrlID(msg.hwnd);
             if msg.message == WM_KEYDOWN
                 && msg.wParam as u16 == VK_RETURN
-                && matches!(id, START | STOP | EXIT)
+                && matches!(id, ADVANCED | COPY_TARGET | START | STOP | EXIT)
             {
                 if IsWindowEnabled(msg.hwnd) != 0 {
                     SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
@@ -1048,26 +1199,67 @@ mod tests {
         }
     }
     #[test]
+    fn target_address_uses_defaults_or_the_active_or_edited_ingress_only() {
+        assert_eq!(
+            target_address(Phase::Idle, 0, DEFAULT_INGRESS).as_deref(),
+            Some("127.0.0.1:47389")
+        );
+        assert_eq!(
+            target_address(Phase::Idle, 0, "15420").as_deref(),
+            Some("127.0.0.1:15420")
+        );
+        assert_eq!(target_address(Phase::Idle, 0, "0"), None);
+        assert_eq!(
+            target_address(Phase::Idle, 0, "frp.example.org:47389"),
+            None
+        );
+        assert_eq!(
+            target_address(Phase::Running, 47389, "51515").as_deref(),
+            Some("127.0.0.1:47389")
+        );
+        assert_eq!(
+            validate([DEFAULT_INGRESS, DEFAULT_KUMORI, DEFAULT_JAVA])
+                .unwrap()
+                .kumori_port,
+            48370
+        );
+    }
+
+    #[test]
     fn layout_controls_remain_disjoint_at_multiple_dpis() {
-        for dpi in [48, 72, 96, 120, 144, 168, 192, 240] {
-            for (i, a) in ITEMS.iter().enumerate() {
-                let [x, y, w, h] = scaled_rect(a.rect, dpi);
-                assert!(
-                    w > 0
-                        && h > 0
-                        && x >= 0
-                        && y >= 0
-                        && x + w <= px(WIDTH, dpi)
-                        && y + h <= px(HEIGHT, dpi)
+        for advanced in [false, true] {
+            for dpi in [48, 72, 96, 120, 144, 168, 192, 240] {
+                let visible: Vec<_> = ITEMS
+                    .iter()
+                    .filter_map(|i| item_rect(i, advanced).map(|r| (i, scaled_rect(r, dpi))))
+                    .collect();
+                let height = HEIGHT + if advanced { EXPANSION } else { 0 };
+                assert_eq!(
+                    visible
+                        .iter()
+                        .filter(|(i, _)| matches!(i.kind, Edit))
+                        .count(),
+                    if advanced { 3 } else { 0 }
                 );
-                for b in &ITEMS[i + 1..] {
-                    let [u, v, m, n] = scaled_rect(b.rect, dpi);
+                assert!(visible.iter().any(|(i, _)| i.id == TARGET));
+                assert!(visible.iter().any(|(i, _)| i.id == START));
+                for (i, (a, [x, y, w, h])) in visible.iter().enumerate() {
                     assert!(
-                        x + w <= u || u + m <= x || y + h <= v || v + n <= y,
-                        "colliding {} and {}",
-                        a.id,
-                        b.id
+                        *w > 0
+                            && *h > 0
+                            && *x >= 0
+                            && *y >= 0
+                            && x + w <= px(WIDTH, dpi)
+                            && y + h <= px(height, dpi)
                     );
+                    for (b, [u, v, m, n]) in &visible[i + 1..] {
+                        assert!(
+                            x + w <= *u || u + m <= *x || y + h <= *v || v + n <= *y,
+                            "colliding {} and {}",
+                            a.id,
+                            b.id
+                        );
+                    }
                 }
             }
         }

@@ -150,7 +150,7 @@ pub fn fetch(raw: &str, size: u32) -> Option<Cover> {
     decode(&bytes, size)
 }
 
-fn decode(bytes: &[u8], size: u32) -> Option<Cover> {
+pub(crate) fn decode(bytes: &[u8], size: u32) -> Option<Cover> {
     let mut image = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -213,10 +213,6 @@ pub fn artist_card(item: &serde_json::Value) -> Option<Tile> {
             .map(str::to_owned),
         target: TileTarget::Artist(id),
     })
-}
-
-pub fn track_image(track: &Track) -> Option<Cover> {
-    track_artwork(track, 192)
 }
 
 pub fn track_artwork(track: &Track, size: u32) -> Option<Cover> {

@@ -1,6 +1,6 @@
 [package]
 name = "kumori-music"
-version = "0.1.16"
+version = "0.1.21"
 edition = "2024"
 description = "Kumori Music, a lightweight native Windows music player"
 
@@ -16,6 +16,7 @@ cpal = { version = "0.16", features = ["asio"], optional = true }
 asio-sys = { version = "0.2.6", optional = true }
 
 [dependencies]
+sha2 = "0.11.3"
 snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
 if-addrs = "0.16"
 chrono = "0.4"
@@ -25,6 +26,8 @@ md-5 = "0.10"
 ncm-api-rs = { git = "https://github.com/SPlayer-Dev/ncm-api-rs.git", rev = "133b65bfe482e41ebccf018870d3fce07bf58eb3" }
 qrcode = { version = "0.14", default-features = false }
 rand = "0.9"
+ress = "=0.11.7"
+rquickjs = { version = "=0.11.0", default-features = false, features = ["std"] }
 rodio = { version = "0.21.1", default-features = false, features = ["playback", "symphonia-all"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -37,8 +40,9 @@ windows = { version = "0.54", features = ["Foundation", "Media", "Win32_Foundati
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock",
-    "Win32_Security_Cryptography",
+    "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Isolation",
     "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_SystemServices",
+    "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_SystemInformation",
     "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",

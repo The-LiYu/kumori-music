@@ -550,6 +550,13 @@ unsafe fn paint_result(hdc: HDC, state: &Visual, item: Item) {
             );
         }
         let text_x = x + 95;
+        let external = matches!(track.origin, Origin::Authorized(_));
+        if external {
+            let tag = rect(state, text_x, y + 12, 38, 18);
+            rounded(hdc, tag, p(6), CONTROL);
+            text(hdc, "授权", tag, state.small, PINK, DT_CENTER);
+        }
+        let text_x = text_x + if external { 45 } else { 0 };
         let album_x = x + w * 61 / 100;
         write(
             &track.name,

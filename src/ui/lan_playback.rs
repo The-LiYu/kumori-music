@@ -2,7 +2,7 @@
 use super::lan_badge_state::{self, Review};
 use super::*;
 use crate::lan_adapters::{RoomList, placeholder};
-use crate::lan_room::{LanAction, LanSession, RoomRole, RoomView};
+use crate::lan_room::{LanAction, LanSession, RoomAudio, RoomRole, RoomSource, RoomView};
 use crate::lan_sync::{Alignment, alignment};
 use std::net::SocketAddrV4;
 
@@ -28,6 +28,8 @@ pub(super) struct Controller {
     pub(super) personal: Option<Personal>,
     message: String,
     source: Option<u64>,
+    pub(super) lx_audio: Option<RoomAudio>,
+    pub(super) follow_audio: Option<RoomAudio>,
     last_source: Option<Instant>,
     applied: Option<u64>,
     last_alignment: Option<Instant>,
@@ -49,13 +51,167 @@ pub(super) struct Controller {
 }
 
 impl App {
+    pub(super) fn lan_active(&self) -> bool {
+        self.lan.session.is_some()
+    }
+    pub(super) fn lan_catalog(&self) -> bool {
+        self.lan
+            .session
+            .as_ref()
+            .is_some_and(LanSession::uses_catalog)
+    }
+    pub(super) fn lan_lx(&self) -> bool {
+        self.lan
+            .session
+            .as_ref()
+            .is_some_and(LanSession::requires_lx)
+    }
+    pub(super) unsafe fn stop_catalog_playback(&mut self) {
+        self.lan_cancel_audio();
+        self.queue.index = None;
+    }
+
+    // The selected provider is bound to the invitation. Never treat a room
+    // recording as an arbitrary service URL or as a numeric NetEase request.
+    pub(super) unsafe fn request_track(&mut self, track: &Track) {
+        let id = if self.lan_catalog() {
+            self.catalog
+                .as_deref()
+                .and_then(|cat| catalog_tracks::wire_for(cat, track))
+        } else {
+            match track.origin {
+                Origin::NetEase(id) => Some(id),
+                _ => None,
+            }
+        };
+        if let Some(id) = id {
+            self.lan_request(id);
+        } else {
+            self.room_error("请选择与当前房间相符的录音，不能混用来源。");
+        }
+    }
+
+    unsafe fn room_error(&mut self, message: &str) {
+        self.lan.message = message.into();
+        self.set_status(message);
+    }
+
+    pub(super) unsafe fn allow_room_selection(&mut self, index: usize) -> bool {
+        if !self.lan_active() {
+            return true;
+        }
+        let Some(item) = self.queue.tracks.get(index) else {
+            return false;
+        };
+        if self.lan_lx() && !matches!(item.origin, Origin::NetEase(_)) {
+            self.lan_cancel_audio();
+            self.queue.index = None;
+            self.lan_publish(true);
+            self.room_error("此房间使用 LX，请选择网易云歌曲。");
+            self.refresh_player();
+            return false;
+        }
+        if self.lan_catalog() {
+            let Some(catalog) = self.catalog.as_deref() else {
+                return false;
+            };
+            let Some(recording) =
+                catalog_tracks::wire_for(catalog, item).and_then(|id| catalog.get(id))
+            else {
+                self.lan_cancel_audio();
+                self.lan.failed = true;
+                if !self.lan_guest() {
+                    self.queue.index = None;
+                    self.lan_publish(true);
+                }
+                self.room_error("本机授权曲库缺少同版录音，未切换其他音源。请选择另一首。");
+                self.refresh_player();
+                return false;
+            };
+            self.queue.tracks[index] = catalog_tracks::track(recording);
+            self.lan.message.clear();
+        } else if matches!(item.origin, Origin::Authorized(_)) {
+            self.lan_cancel_audio();
+            self.queue.index = None;
+            self.lan_publish(true);
+            self.room_error("这是普通网易云房间。要使用授权录音，请新建授权曲库房间。");
+            self.refresh_player();
+            return false;
+        }
+        true
+    }
+
+    // Rebind an already-playing entry on creation. A previously opened
+    // NetEase decoder cannot be published as a catalog recording, even if
+    // the personal queue happened to contain the corresponding account ID.
+    unsafe fn establish_catalog_host(&mut self) {
+        let position = self
+            .player
+            .as_ref()
+            .map_or(self.restore_at, |p| p.position().as_millis() as u64);
+        let playing = self.player.as_ref().is_some_and(|p| p.playing()) || self.pending.is_some();
+        self.lan.personal = Some(Personal {
+            queue: self.queue.clone(),
+            position_ms: position,
+        });
+        self.clear_prefetch();
+        self.play_on_arrival = false;
+        self.intelligence_request = None;
+        self.video_generation = self.video_generation.wrapping_add(1);
+        video::close();
+        let Some(cat) = self.catalog.clone() else {
+            return;
+        };
+        let keep = self
+            .current()
+            .is_some_and(|t| matches!(t.origin,Origin::Authorized(id) if cat.get(id).is_some()));
+        // Preserve the host's full account playlist and original order. Only the
+        // selected audio is rebound here. The transmitted queue contains just
+        // the verified provider IDs; no URL or account playback ID is sent.
+        if !keep {
+            let selected = self
+                .current()
+                .and_then(|t| catalog_tracks::wire_for(&cat, t))
+                .and_then(|id| cat.get(id))
+                .map(catalog_tracks::track);
+            self.lan_cancel_audio();
+            if let (Some(index), Some(track)) = (self.queue.index, selected) {
+                self.queue.tracks[index] = track;
+            } else {
+                if self.queue.index.is_some() {
+                    self.room_error("当前歌曲在授权曲库没有唯一同版录音，未播放。请换一首。");
+                }
+                self.queue.index = None;
+            }
+        }
+        self.queue.radio = false;
+        self.queue.collection = None;
+        self.queue.collection_epoch = None;
+        self.queue.source_id = 0;
+        if !keep
+            && let Some(index) = self.queue.index
+            && playing
+        {
+            self.start_audio_in_queue(index, 0, None);
+            self.restore_at = position;
+        }
+        if self.screen == View::Queue {
+            self.rebuild(self.queue.index);
+        }
+        self.refresh_player();
+    }
     pub(super) fn lan_guest(&self) -> bool {
         self.lan.active_role == Some(RoomRole::Guest)
     }
 
     pub(super) fn lan_current_id(&self) -> Option<u64> {
         match self.current().map(|track| &track.origin) {
-            Some(Origin::NetEase(id)) if *id > 0 => Some(*id),
+            Some(Origin::Authorized(id)) if self.lan_catalog() => Some(*id),
+            Some(Origin::NetEase(id))
+                if !self.lan_catalog() && *id > 0 && *id < crate::lan_room::CATALOG_BIT =>
+            {
+                Some(*id)
+            }
             _ => None,
         }
     }
@@ -86,28 +242,41 @@ impl App {
                     split,
                 } if self.lan.session.is_none() => {
                     let virtual_host = remote && !split && endpoint.is_empty();
+                    let source = RoomSource::Lx;
                     let session = bind
                         .parse::<SocketAddrV4>()
                         .map_err(|_| "请输入本机监听的 IPv4:端口。".to_owned())
                         .and_then(|addr| {
                             if split {
-                                LanSession::host_split(
+                                LanSession::host_split_for_source(
+                                    source,
                                     *addr.ip(),
                                     addr.port(),
                                     &endpoint,
                                     &nickname,
                                 )
                             } else if virtual_host {
-                                LanSession::host_virtual(*addr.ip(), addr.port(), &nickname)
+                                LanSession::host_virtual_for_source(
+                                    source,
+                                    *addr.ip(),
+                                    addr.port(),
+                                    &nickname,
+                                )
                             } else if remote {
-                                LanSession::host_remote(
+                                LanSession::host_remote_for_source(
+                                    source,
                                     *addr.ip(),
                                     addr.port(),
                                     &endpoint,
                                     &nickname,
                                 )
                             } else {
-                                LanSession::host(*addr.ip(), addr.port(), &nickname)
+                                LanSession::host_for_source(
+                                    source,
+                                    *addr.ip(),
+                                    addr.port(),
+                                    &nickname,
+                                )
                             }
                         });
                     self.lan_attach(session, virtual_host);
@@ -121,6 +290,14 @@ impl App {
                     invitation,
                     nickname,
                 } if self.lan.session.is_none() => {
+                    if let Ok(RoomSource::Catalog(pin)) =
+                        crate::lan_room::invitation_source(&invitation)
+                        && self.catalog.as_deref().map(catalog_tracks::provider_pin) != Some(pin)
+                        && !self.accept_builtin_invite(pin)
+                    {
+                        self.room_error("需要与房主同一来源的授权曲库。请先到设置导入自己的清单。");
+                        continue;
+                    }
                     self.lan_attach(LanSession::join_invitation(&invitation, &nickname), false);
                 }
                 Action::Leave => {
@@ -154,14 +331,12 @@ impl App {
                     let selected = self
                         .selection()
                         .and_then(|i| self.source().get(i))
-                        .and_then(|track| match track.origin {
-                            Origin::NetEase(id) => Some(id),
-                            _ => None,
-                        });
-                    if let Some(id) = selected.or_else(|| self.lan_current_id()) {
-                        self.lan_request(id);
+                        .or_else(|| self.current())
+                        .cloned();
+                    if let Some(track) = selected {
+                        self.request_track(&track);
                     } else {
-                        self.lan.message = "请先在 Kumori 选中网易云歌曲，或填写歌曲 ID。".into();
+                        self.lan.message = "请先在 Kumori 选中一首歌，或填写歌曲 ID。".into();
                     }
                 }
                 Action::Decide {
@@ -191,6 +366,19 @@ impl App {
                 self.lan.badge_room = BADGE_ROOM.fetch_add(1, Ordering::Relaxed);
                 self.lan.request_titles.clear();
                 self.lan.request_title_lookup = None;
+                let joining_lx = session.requires_lx() && session.view().role == RoomRole::Guest;
+                if joining_lx {
+                    self.lan.personal = Some(Personal {
+                        queue: self.queue.clone(),
+                        position_ms: self.player.as_ref().map_or(self.restore_at, |player| {
+                            player.position().as_millis() as u64
+                        }),
+                    });
+                }
+                if session.requires_lx() || self.catalog_state.lx_playing {
+                    self.stop_catalog_playback();
+                    self.refresh_player();
+                }
                 self.lan.session = Some(session);
                 if SetTimer(self.ui.window, TIMER_ID, POLL_MS, None) == 0 {
                     self.lan_leave("无法启动一起听计时器，房间已关闭。");
@@ -217,6 +405,21 @@ impl App {
     }
 
     pub(super) unsafe fn lan_request(&mut self, track_id: u64) {
+        let track_id = if self.lan_catalog() {
+            let Some(r) = self.catalog.as_deref().and_then(|cat| {
+                if track_id >= crate::lan_room::CATALOG_BIT {
+                    cat.get(track_id)
+                } else {
+                    cat.for_netease(track_id)
+                }
+            }) else {
+                self.room_error("这首歌未在本机授权曲库中，请选择曲库里的歌。");
+                return;
+            };
+            r.wire_id
+        } else {
+            track_id
+        };
         if self.lan_send(LanAction::Request { song_id: track_id }) {
             self.lan.message = "已提交点歌申请，等待房主审核。".into();
             self.set_status("已提交一起听点歌申请。");
@@ -224,6 +427,8 @@ impl App {
     }
 
     unsafe fn lan_cancel_audio(&mut self) {
+        self.catalog_state.lx_playing = false;
+        self.lan.lx_audio = None;
         self.clear_prefetch();
         self.finish_listen();
         if let Some(pending) = self.pending.take() {
@@ -298,6 +503,11 @@ impl App {
         self.queue.collection_epoch = None;
         self.queue.source_id = 0;
         self.lan.source = if keep { ongoing } else { None };
+        self.lan.follow_audio = if keep {
+            view.playback.as_ref().and_then(|p| p.audio.clone())
+        } else {
+            None
+        };
         self.lan.last_source = None;
         self.lan.applied = None;
         self.lan.last_alignment = None;
@@ -325,13 +535,17 @@ impl App {
                 .as_ref()
                 .is_none_or(|old| old.ids != incoming.ids)
             {
-                let tracks = incoming.tracks(
-                    self.queue
-                        .tracks
-                        .iter()
-                        .chain(&self.online)
-                        .chain(&self.library.favorites),
-                );
+                let tracks = if self.lan_catalog() {
+                    incoming.ids.iter().map(|id| self.lan_track(*id)).collect()
+                } else {
+                    incoming.tracks(
+                        self.queue
+                            .tracks
+                            .iter()
+                            .chain(&self.online)
+                            .chain(&self.library.favorites),
+                    )
+                };
                 self.queue.tracks = tracks;
                 self.lan.attempted.retain(|id| incoming.ids.contains(id));
             }
@@ -347,6 +561,9 @@ impl App {
     // Exactly one batch in flight, and no more than 100 IDs per request.
     // Resolve track names/art from NetEase locally, not from arbitrary room text.
     fn lan_schedule_metadata(&mut self) {
+        if self.lan_catalog() {
+            return;
+        }
         if self.lan.personal.is_none()
             || self.lan.metadata_inflight
             || self
@@ -452,8 +669,15 @@ impl App {
                 self.lan.active_role = Some(view.role);
                 match view.role {
                     RoomRole::Guest => self.lan_start_guest(before == Some(RoomRole::Host), &view),
+                    RoomRole::Host if before.is_none() && self.lan_catalog() => {
+                        self.establish_catalog_host()
+                    }
                     RoomRole::Host if before == Some(RoomRole::Guest) => {
                         self.lan_mirror_queue(&view);
+                        if self.lan_lx() && self.lan.lx_audio.is_none() {
+                            self.lan.lx_audio =
+                                view.playback.as_ref().and_then(|p| p.audio.clone());
+                        }
                         self.lan.last_sent = None;
                         self.lan.published = None;
                         self.lan.discontinuity = true;
@@ -506,7 +730,16 @@ impl App {
         if self.lan.active_role != Some(RoomRole::Host) || session.view().role != RoomRole::Host {
             return;
         }
-        let list = RoomList::project(&self.queue.tracks, self.queue.index);
+        let list = if self.lan_catalog() {
+            let Some(cat) = self.catalog.as_deref() else {
+                return;
+            };
+            RoomList::project_by(&self.queue.tracks, self.queue.index, |item| {
+                catalog_tracks::wire_for(cat, item)
+            })
+        } else {
+            RoomList::project(&self.queue.tracks, self.queue.index)
+        };
         if self.lan.published.as_ref() != Some(&list)
             && session
                 .send(LanAction::Playlist {
@@ -541,6 +774,7 @@ impl App {
                     position_ms: position_ms.min(86_400_000),
                     playing,
                     discontinuity: self.lan.discontinuity,
+                    audio: song_id.and_then(|_| self.lan.lx_audio.clone()),
                 })
                 .is_ok()
             {
@@ -551,6 +785,13 @@ impl App {
     }
 
     fn lan_existing_title(&self, id: u64) -> Option<&str> {
+        if self.lan_catalog() {
+            return self
+                .catalog
+                .as_deref()?
+                .get(id)
+                .map(|r| r.key.title.as_str());
+        }
         self.queue
             .tracks
             .iter()
@@ -572,10 +813,21 @@ impl App {
     }
 
     fn lan_track(&self, id: u64) -> Track {
+        if self.lan_catalog() {
+            return self
+                .catalog
+                .as_ref()
+                .and_then(|cat| cat.get(id))
+                .map(catalog_tracks::track)
+                .unwrap_or_else(|| catalog_tracks::placeholder(id));
+        }
         self.lan_find(id).unwrap_or_else(|| placeholder(id))
     }
 
     fn lan_metadata(&self, id: u64) {
+        if self.lan_catalog() {
+            return;
+        }
         let generation = self.generation;
         let session = self.session.clone();
         self.send_work(move |tx, hwnd| {
@@ -628,6 +880,7 @@ impl App {
             return;
         };
         let Some(id) = remote.song_id else {
+            self.lan.follow_audio = None;
             if self.lan.source.take().is_some() {
                 self.lan_cancel_audio();
                 self.queue.index = None;
@@ -638,8 +891,18 @@ impl App {
             }
             return;
         };
+        if self.lan_lx() && remote.audio.is_none() {
+            if self.lan.source.take().is_some() {
+                self.lan_cancel_audio();
+                self.refresh_player();
+            }
+            self.lan.follow_audio = None;
+            self.lan.message = "正在等房主获取音源…".into();
+            return;
+        }
         let target = view.estimated_position_ms.unwrap_or(remote.position_ms);
         if self.lan.source != Some(id)
+            || self.lan.follow_audio != remote.audio
             || (!self.lan.failed && self.pending.is_none() && self.player.is_none())
         {
             // A stale completion can be discarded if the host switches A→B→A
@@ -660,6 +923,7 @@ impl App {
             };
             let needs_metadata = self.current().is_some_and(|t| t.milliseconds == 0);
             self.lan.source = Some(id);
+            self.lan.follow_audio.clone_from(&remote.audio);
             self.lan.message.clear();
             self.lan.last_source = Some(Instant::now());
             self.lan.applied = None;
@@ -767,7 +1031,11 @@ impl App {
     pub(super) fn lan_audio_failed(&mut self, note: &str) {
         if self.lan_guest() {
             self.lan.failed = true;
-            self.lan.message = note.into();
+            self.lan.message = if self.lan_catalog() {
+                format!("{note}。可以重新加入房间后重试。")
+            } else {
+                note.into()
+            };
         }
     }
 
@@ -780,6 +1048,18 @@ impl App {
     }
 
     fn lan_submit_review(&mut self, epoch: u64, id: u64, approve: bool) -> bool {
+        if approve
+            && self.lan_catalog()
+            && let Some(session) = &self.lan.session
+            && let Some(req) = session.view().requests.iter().find(|r| r.id == id)
+            && !self
+                .catalog
+                .as_deref()
+                .is_some_and(|cat| cat.get(req.song_id).is_some())
+        {
+            self.lan.message = "本机缺少该授权录音，不能批准。".into();
+            return false;
+        }
         let result = self.lan.session.as_ref().map_or_else(
             || Err("房间已退出，未处理这条点歌申请。".into()),
             |session| session.send_review(epoch, id, approve),
@@ -816,6 +1096,9 @@ impl App {
     }
 
     fn lan_notice_title(&mut self, song_id: u64) -> String {
+        if self.lan_catalog() {
+            return self.lan_track(song_id).name;
+        }
         let known = self
             .queue
             .tracks
@@ -910,6 +1193,9 @@ impl App {
         let mut live_view = None;
         let mut model = lan_room::Model::default();
         model.status.clone_from(&self.lan.message);
+        if self.lan.session.is_none() && model.status.is_empty() {
+            model.status = "新建房间 · 成员使用房主的 LX 音源，失败时回退网易云。".into();
+        }
         model.bind_hint.clone_from(&self.lan.bind_hint);
         model.listen_addr = self.lan.virtual_listen_addr;
         model.default_nick = self
@@ -945,9 +1231,16 @@ impl App {
                 .queue
                 .iter()
                 .map(|request| {
-                    let title = self
-                        .lan_existing_title(request.song_id)
-                        .map_or_else(|| format!("网易云 {}", request.song_id), str::to_owned);
+                    let title = self.lan_existing_title(request.song_id).map_or_else(
+                        || {
+                            if self.lan_catalog() {
+                                "本机缺少该授权录音".into()
+                            } else {
+                                format!("网易云 {}", request.song_id)
+                            }
+                        },
+                        str::to_owned,
+                    );
                     format!("{title} · {}", request.by)
                 })
                 .collect();
@@ -956,7 +1249,11 @@ impl App {
                 .iter()
                 .map(|request| lan_room::Request {
                     id: request.id,
-                    title: format!("{} · 网易云 {}", request.by, request.song_id),
+                    title: if self.lan_catalog() {
+                        format!("{} · {}", request.by, self.lan_track(request.song_id).name)
+                    } else {
+                        format!("{} · 网易云 {}", request.by, request.song_id)
+                    },
                 })
                 .collect();
             if view.role == RoomRole::Host && session.invite_remaining_ms() == Some(0) {
@@ -968,12 +1265,25 @@ impl App {
                 model.status = if !view.connected {
                     "正在连接房间…".into()
                 } else if let Some(p) = view.playback.as_ref().filter(|p| p.song_id.is_some()) {
-                    let title = self.current().map_or("网易云", |track| track.name.as_str());
-                    if p.playing {
-                        format!("正在一起听：{title}")
+                    let title = self.current().map_or("音乐", |track| track.name.as_str());
+                    let label = if self.lan_catalog() {
+                        "授权曲库 · "
+                    } else if session.requires_lx() && self.catalog_state.lx_playing {
+                        "LX 音源 · "
+                    } else if session.requires_lx() {
+                        "网易云备用 · "
                     } else {
-                        format!("等待播放：{title}")
+                        ""
+                    };
+                    if p.playing {
+                        format!("{label}正在一起听：{title}")
+                    } else {
+                        format!("{label}等待播放：{title}")
                     }
+                } else if self.lan_catalog() {
+                    "授权曲库房间 · 请房主打开「音乐库 → 更多 → 授权曲库」播放。".into()
+                } else if session.requires_lx() {
+                    "LX 音源房间 · 等待房主选择歌曲。".into()
                 } else if view.role == RoomRole::Host && self.current().is_some() {
                     "当前是本地歌曲，不在房间共享。请选择网易云歌曲。".into()
                 } else {

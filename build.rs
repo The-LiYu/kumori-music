@@ -1,4 +1,16 @@
 fn main() {
+    use std::{env, fs, io::ErrorKind, path::PathBuf};
+
+    const LOCAL_LX_SCRIPT: &str = "assets/lx-fish-music.js";
+    println!("cargo:rerun-if-changed={LOCAL_LX_SCRIPT}");
+    let lx_script = match fs::read(LOCAL_LX_SCRIPT) {
+        Ok(script) => script,
+        Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("unable to read the local LX script: {error}"),
+    };
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    fs::write(out_dir.join("builtin-lx.js"), lx_script).expect("write embedded LX script");
+
     println!("cargo:rerun-if-changed=assets/qingyin.manifest");
     println!("cargo:rerun-if-changed=assets/kumori.ico");
     println!("cargo:rerun-if-changed=assets/qingyin.rc");

@@ -20,7 +20,8 @@ const FADE_TIME: f32 = 0.150;
 
 const CARD: [i32; 4] = [184, 12, 560, 460];
 const CORNER: i32 = 12;
-const ABOUT_TAB: usize = 6;
+const CATALOG_TAB: usize = 6;
+const ABOUT_TAB: usize = 7;
 const TABS: [&str; ABOUT_TAB + 1] = [
     "播放与输出",
     "均衡器",
@@ -28,6 +29,7 @@ const TABS: [&str; ABOUT_TAB + 1] = [
     "歌词",
     "快捷键",
     "缓存与服务",
+    "授权曲库",
     "关于",
 ];
 const PROJECT_URL: &str = "https://github.com/TheFlyFly/kumori-music";
@@ -258,7 +260,7 @@ impl Sheet {
         for (i, title) in TABS.iter().enumerate() {
             s.button(
                 title,
-                [16, 86 + i as i32 * 49, 146, 40],
+                [16, 76 + i as i32 * 47, 146, 39],
                 i == tab,
                 Action::Tab(i),
             );
@@ -488,6 +490,109 @@ impl Sheet {
                     Action::Apply(Setting::ResetShortcuts),
                 );
                 "点击组合键即可更改。全局快捷键在播放器失去焦点后仍然有效。"
+            }
+            CATALOG_TAB => {
+                let active = p.active_lx();
+                s.label(
+                    if active.is_some() {
+                        "新建房间默认使用房主的 LX 音源。"
+                    } else {
+                        "导入并启用 LX 音源后，房主即可为房间取音。"
+                    },
+                    81,
+                );
+                if let Some(source) = active.map(|s| &s.details).or_else(|| p.lx_metadata.first()) {
+                    let status = match source.evidence {
+                        crate::lx_source::recognize::Evidence::StandardMarkers => {
+                            "识别出 LX 标准调用"
+                        }
+                        crate::lx_source::recognize::Evidence::HeaderOnly => {
+                            "识别出 LX 声明，运行接口未核实"
+                        }
+                        crate::lx_source::recognize::Evidence::ScanLimit => {
+                            "识别出 LX 声明，跳过深度扫描"
+                        }
+                    };
+                    let version = if source.version.is_empty() {
+                        "版本未注明"
+                    } else {
+                        source.version.as_str()
+                    };
+                    let author = if source.author.is_empty() {
+                        ""
+                    } else {
+                        source.author.as_str()
+                    };
+                    let state = match active {
+                        Some(selection) if selection.path.is_none() => "内置 · 已启用",
+                        Some(_) => "已启用",
+                        None => "未启用",
+                    };
+                    s.label(
+                        &format!("{}  {version}  {author}  ·  {state}", source.name),
+                        166,
+                    );
+                    if active.is_none() {
+                        if source.description.is_empty() {
+                            s.label(status, 390);
+                        } else {
+                            s.label(&format!("{status} · {}", source.description), 390);
+                        }
+                    }
+                } else {
+                    s.label("已识别的 LX 音源将在这里显示名称、版本与状态。", 166);
+                }
+                s.button(
+                    "导入并启用 LX 音源…",
+                    [210, 116, 178, 36],
+                    false,
+                    Action::Apply(Setting::CatalogLxImport),
+                );
+                s.button(
+                    if p.lx_disabled {
+                        "启用 LX 音源"
+                    } else {
+                        "停用 LX 音源"
+                    },
+                    [396, 116, 150, 36],
+                    false,
+                    Action::Apply(Setting::CatalogLxToggle),
+                );
+                s.labels
+                    .push(("LX 请求音质".into(), [210, 210, 132, 28], MUTED));
+                for (index, (label, quality)) in [
+                    ("标准", Quality::Standard),
+                    ("高音质", Quality::High),
+                    ("无损", Quality::Lossless),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    s.button(
+                        label,
+                        [350 + index as i32 * 128, 205, 120, 36],
+                        p.lx_quality == quality,
+                        Action::Apply(Setting::LxQuality(quality)),
+                    );
+                }
+                s.toggle(
+                    250,
+                    "单人播放优先使用 LX",
+                    p.solo_lx_first,
+                    Setting::SoloLxFirst,
+                );
+                let playback_order = if p.solo_lx_first && active.is_none() {
+                    "启用 LX 音源后，在线歌曲将优先使用 LX。".to_owned()
+                } else if p.solo_lx_first {
+                    "在线歌曲优先使用 LX，LX 不可用时回退到网易云。".to_owned()
+                } else {
+                    format!(
+                        "单人播放优先网易云，无音源或连续 {} 秒无进展时尝试 LX。",
+                        super::NETEASE_IDLE_TIMEOUT.as_secs()
+                    )
+                };
+                s.label(&playback_order, 302);
+                "LX 房间由房主取音，LX 不可用时回退到网易云。"
             }
             ABOUT_TAB => {
                 s.labels.push((
@@ -941,6 +1046,14 @@ pub(crate) unsafe fn open(owner: HWND, prefs: &music::Preferences) -> bool {
     true
 }
 
+pub(crate) unsafe fn catalog_changed(p: &music::Preferences, note: &str) {
+    let hwnd = WINDOW.get();
+    if !hwnd.is_null() && sheet().tab == CATALOG_TAB {
+        let mut next = Sheet::build(p, CATALOG_TAB);
+        next.note = note.to_owned();
+        update(hwnd, next);
+    }
+}
 pub(crate) unsafe fn theme() {
     let hwnd = WINDOW.get();
     if hwnd.is_null() {

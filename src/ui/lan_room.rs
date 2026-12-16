@@ -1,4 +1,4 @@
-//! Modeless Kumori listening room. Host tabs configure creation; join uses the pasted invite. A room controller owns all network.
+//! Modeless Kumori listening room. The lobby joins by invitation; a separate form configures hosting.
 //! queue and permission state; this window only reports explicit user actions.
 use super::forward_port::{complete_same_port, external_port};
 use crate::{
@@ -114,6 +114,8 @@ const TCP: i32 = 214;
 const APPLY_PORT: i32 = 215;
 const SPLIT_MODE: i32 = 216;
 const OPEN_SPLITTER: i32 = 217;
+const ENTER_CREATE: i32 = 218;
+const BACK_TO_JOIN: i32 = 219;
 const NICK: i32 = 221;
 const ADDRESS: i32 = 222;
 const INVITE_INPUT: i32 = 223;
@@ -137,7 +139,7 @@ const ENDPOINT_LABEL: i32 = 240;
 const JOIN_NOTE: i32 = 241;
 const SHARING_NOTE: i32 = 242;
 const HEADING: i32 = 243;
-const CREATE_TITLE: i32 = 244;
+const JOIN_GUIDE: i32 = 244;
 const JOIN_TITLE: i32 = 245;
 const APPNAME: i32 = 246;
 const LOCAL_NOTE: i32 = 247;
@@ -154,7 +156,6 @@ const ACTION_LIMIT: usize = 32;
 const MEMBER_HEIGHT: i32 = 60;
 const MAX_CHAT: usize = 256;
 const AVATAR_READY: u32 = WM_APP + 108;
-const TRAY_HIDE: u32 = WM_APP + 109;
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -256,34 +257,37 @@ impl Route {
             Self::Split => "127.0.0.1:48370",
         }
     }
-    fn defaults(self) -> (&'static str, &'static str, &'static str, &'static str) {
+    fn defaults(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Local => (
-                "局域网",
-                "在同一局域网开房。下方加入入口始终通用，不需要切换。",
+                "和朋友在同一局域网？直接创建，复制完整邀请即可。",
                 "局域网地址",
                 "复制邀请后私发给朋友。只接受同一私有子网的连接。",
             ),
             Self::Virtual => (
-                "异地联机",
-                "上方选项仅用于开房。加入时直接粘贴完整邀请。",
+                "你和朋友都已经接入同一个虚拟网络时，选择虚拟组网。",
                 "虚拟网卡 IPv4",
                 "只填虚拟 IPv4 就能开房，系统自动选可用端口；也可手填 IPv4:端口。",
             ),
             Self::Forward => (
-                "异地联机",
-                "入口不会自动转发，隧道须已指向能接到房主的目标。",
+                "Sakura 只转发「一起听」时，不用分流。先让隧道指向房主的本机监听地址。",
                 "本机监听地址",
                 "请填本地映射目标；同机 Sakura 通常用 127.0.0.1。",
             ),
             Self::Split => (
-                "异地联机",
-                "同一个 Sakura 公网入口，分别转到一起听和 Minecraft Java。",
+                "只有同一台电脑上的「一起听」和 Minecraft Java 共用一个 Sakura 入口时才用。",
                 "一起听监听地址",
-                "与分流器的一起听目标一致；播放器不会自动启动分流器。",
+                "本机端口须和分流器的一起听目标一致，不会自动启动。",
             ),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LobbyPage {
+    #[default]
+    Join,
+    Create,
 }
 
 struct Pane {
@@ -294,6 +298,7 @@ struct Pane {
     pending: Vec<Action>,
     model: Option<Model>,
     route: Route,
+    page: LobbyPage,
     addresses: [String; 4],
     endpoints: [String; 2],
     opening: Option<Instant>,
@@ -308,7 +313,6 @@ struct Pane {
     panel: HBRUSH,
     control: HBRUSH,
     dpi: u32,
-    menu: bool,
     composing: bool,
     cursor: usize,
     bubbles: Vec<Bubble>,
@@ -524,6 +528,8 @@ fn identity(m: &Member) -> String {
 enum Show {
     Static,
     Offline,
+    Entry,
+    Creation,
     Direct,
     Remote,
     Forwarded,
@@ -562,104 +568,118 @@ const fn v(id: i32, text: &'static str, rect: [i32; 4], kind: Kind, group: Show)
 // The editable child is inset at layout time so IME, focus and Ctrl+V remain native.
 const VIEWS: &[View] = &[
     v(LOBBY_TITLE, "一起听", [32, 24, 142, 42], Label, Offline),
-    v(LAN, "局域网", [16, 90, 162, 42], Button, Offline),
-    v(REMOTE, "异地联机", [16, 140, 162, 42], Button, Offline),
     v(APPNAME, "Kumori Music", [32, 510, 142, 34], Label, Offline),
-    v(HEADING, "局域网", [220, 26, 586, 41], Label, Offline),
-    v(SUBTITLE, "", [220, 69, 594, 23], Label, Offline),
-    v(2, "我的昵称", [220, 110, 121, 38], Label, Offline),
+    v(JOIN_TITLE, "加入房间", [220, 37, 594, 41], Label, Entry),
     v(
-        NICK,
-        "输入昵称，留空则显示访客",
-        [348, 110, 466, 38],
-        Input(40),
-        Offline,
-    ),
-    v(
-        3,
-        "已登录时，会在房间里展示你的网易云 ID 和头像。",
-        [348, 151, 466, 23],
+        JOIN_GUIDE,
+        "粘贴房主发来的完整邀请，直接加入。",
+        [220, 98, 594, 29],
         Label,
-        Offline,
+        Entry,
     ),
     v(
-        CREATE_TITLE,
-        "创建房间",
-        [220, 191, 200, 35],
-        Label,
-        Offline,
+        INVITE_INPUT,
+        "粘贴完整邀请",
+        [220, 141, 452, 42],
+        Input(768),
+        Entry,
     ),
-    v(VPN, "虚拟组网", [441, 191, 117, 34], Button, Remote),
-    v(TCP, "TCP 转发", [568, 191, 117, 34], Button, Remote),
-    v(SPLIT_MODE, "端口分流", [695, 191, 119, 34], Button, Remote),
+    v(JOIN, "加入房间", [684, 141, 130, 42], Button, Entry),
+    v(JOIN_NOTE, "", [220, 195, 594, 26], Label, Entry),
+    v(ENTER_CREATE, "创建房间", [220, 264, 149, 40], Button, Entry),
+    v(
+        TUNNEL_GUIDANCE,
+        "使用别人搭建的隧道？向搭建者索取公网地址和端口。",
+        [220, 379, 582, 19],
+        Label,
+        Forwarded,
+    ),
+    v(
+        BACK_TO_JOIN,
+        "‹  返回加入",
+        [16, 90, 162, 42],
+        Button,
+        Creation,
+    ),
+    v(HEADING, "创建房间", [220, 26, 594, 41], Label, Creation),
+    v(LAN, "局域网", [220, 79, 134, 37], Button, Creation),
+    v(REMOTE, "异地联机", [366, 79, 134, 37], Button, Creation),
+    v(VPN, "虚拟组网", [220, 133, 134, 34], Button, Remote),
+    v(TCP, "TCP 转发", [366, 133, 134, 34], Button, Remote),
+    v(
+        SPLIT_MODE,
+        "高级：共用一个入口",
+        [524, 133, 268, 34],
+        Button,
+        Remote,
+    ),
+    v(SUBTITLE, "", [220, 178, 594, 29], Label, Creation),
     v(
         BIND_LABEL,
         "局域网地址",
-        [220, 239, 116, 38],
+        [220, 221, 116, 38],
         Label,
-        Offline,
+        Creation,
     ),
     v(
         ADDRESS,
         "IPv4:端口",
-        [348, 239, 324, 38],
+        [348, 221, 324, 38],
         Input(55),
-        Offline,
+        Creation,
     ),
-    v(HOST, "创建房间", [684, 239, 130, 38], Button, Offline),
+    v(HOST, "创建房间", [684, 221, 130, 38], Button, Creation),
     v(
         ENDPOINT_LABEL,
         "对外入口",
-        [220, 287, 115, 38],
+        [220, 273, 115, 38],
         Label,
         Advertised,
     ),
     v(
         ENDPOINT,
         "转发域名或 IPv4:端口，例如 room.example.org:22001",
-        [348, 287, 466, 38],
+        [348, 273, 466, 38],
         Input(260),
         Advertised,
     ),
-    v(LOCAL_NOTE, "", [220, 292, 594, 25], Label, Direct),
-    v(BIND_NOTE, "", [220, 333, 594, 23], Label, Direct),
-    v(PORT_NOTE, "", [220, 327, 452, 17], Label, Forwarded),
-    v(
-        TUNNEL_GUIDANCE,
-        "使用别人搭好的隧道？向搭建者索取公网 IP 或域名和端口。",
-        [220, 347, 452, 17],
-        Label,
-        Forwarded,
-    ),
+    v(LOCAL_NOTE, "", [220, 281, 594, 25], Label, Direct),
+    v(BIND_NOTE, "", [220, 318, 594, 25], Label, Direct),
+    v(PORT_NOTE, "", [220, 327, 452, 22], Label, Forwarded),
     v(
         APPLY_PORT,
         "用对外端口",
-        [684, 328, 130, 31],
+        [684, 325, 130, 31],
         Button,
         Forwarded,
     ),
-    v(SPLIT_NOTE, "", [220, 332, 452, 25], Label, Split),
+    v(SPLIT_NOTE, "", [220, 325, 452, 25], Label, Split),
     v(
         OPEN_SPLITTER,
         "打开分流器",
-        [684, 328, 130, 31],
+        [684, 325, 130, 31],
         Button,
         Split,
     ),
-    v(JOIN_TITLE, "加入房间", [220, 374, 365, 36], Label, Offline),
+    v(2, "我的昵称（选填）", [220, 424, 125, 38], Label, Offline),
     v(
-        INVITE_INPUT,
-        "粘贴完整邀请，自动识别连接方式",
-        [220, 421, 452, 38],
-        Input(768),
+        NICK,
+        "留空则显示访客",
+        [348, 424, 466, 38],
+        Input(40),
         Offline,
     ),
-    v(JOIN, "加入房间", [684, 421, 130, 38], Button, Offline),
-    v(JOIN_NOTE, "", [220, 466, 594, 24], Label, Offline),
+    v(
+        3,
+        "已登录时，房间会展示你的网易云 ID 和头像。",
+        [348, 469, 466, 23],
+        Label,
+        Offline,
+    ),
     v(
         SHARING_NOTE,
-        "各自用网易云账号播放。只与信任的人分享邀请，不会传输音频或登录凭据。",
-        [220, 512, 594, 27],
+        "各自播放，不传音频或登录凭据。请只把邀请发给可信好友。",
+        [220, 510, 594, 27],
         Label,
         Offline,
     ),
@@ -691,12 +711,18 @@ const VIEWS: &[View] = &[
     ),
     v(
         GUEST_NOTE,
-        "选中一首网易云歌曲，或输入歌曲 ID 向房主点歌。",
+        "选中一首对应曲库的歌，或输入已匹配的歌曲 ID 点歌。",
         [258, 400, 558, 30],
         Label,
         Guest,
     ),
-    v(SONG, "网易云歌曲 ID", [258, 439, 234, 37], Input(18), Guest),
+    v(
+        SONG,
+        "歌曲 ID（也可选歌）",
+        [258, 439, 234, 37],
+        Input(18),
+        Guest,
+    ),
     v(SUBMIT, "申请播放", [504, 439, 108, 37], Button, Guest),
     v(
         SUBMIT_CURRENT,
@@ -709,15 +735,18 @@ const VIEWS: &[View] = &[
     v(FOOTER, "", [24, 545, 809, 24], Label, Online),
     v(STATUS, "", [24, 575, 809, 28], Label, Static),
 ];
-fn shown(group: Show, role: Role, route: Route) -> bool {
+fn shown(group: Show, role: Role, route: Route, page: LobbyPage) -> bool {
+    let hosting = role == Role::Offline && page == LobbyPage::Create;
     match group {
         Static => true,
         Offline => role == Role::Offline,
-        Direct => role == Role::Offline && matches!(route, Route::Local | Route::Virtual),
-        Remote => role == Role::Offline && route.remote(),
-        Forwarded => role == Role::Offline && route == Route::Forward,
-        Advertised => role == Role::Offline && route.endpoint_slot().is_some(),
-        Split => role == Role::Offline && route == Route::Split,
+        Entry => role == Role::Offline && page == LobbyPage::Join,
+        Creation => hosting,
+        Direct => hosting && matches!(route, Route::Local | Route::Virtual),
+        Remote => hosting && route.remote(),
+        Forwarded => hosting && route == Route::Forward,
+        Advertised => hosting && route.endpoint_slot().is_some(),
+        Split => hosting && route == Route::Split,
         Online => role != Role::Offline,
         Host => role == Role::Host,
         Guest => role == Role::Guest,
@@ -726,7 +755,7 @@ fn shown(group: Show, role: Role, route: Route) -> bool {
 fn in_card(id: i32) -> bool {
     !matches!(
         id,
-        LAN | REMOTE
+        BACK_TO_JOIN
             | APPNAME
             | LOBBY_TITLE
             | ONLINE_COUNT
@@ -766,8 +795,8 @@ fn set_text(hwnd: HWND, value: &str) {
 
 fn style_font(id: i32, p: &Pane) -> HFONT {
     match id {
-        LOBBY_TITLE | HEADING | ONLINE_COUNT | ROLE => p.heading,
-        CREATE_TITLE | JOIN_TITLE => p.bold,
+        LOBBY_TITLE | HEADING | JOIN_TITLE | ONLINE_COUNT | ROLE => p.heading,
+        JOIN_GUIDE => p.bold,
         HINT | FOOTER | CONNECTION | SHARING_NOTE | BIND_NOTE | PORT_NOTE | TUNNEL_GUIDANCE
         | SPLIT_NOTE | JOIN_NOTE | LOCAL_NOTE | APPNAME | 3 => p.small,
         _ => p.font,
@@ -1003,7 +1032,18 @@ pub(super) fn open(owner: HWND, dark: bool, notify_message: u32) -> bool {
     if let Some(hwnd) = unsafe { find(owner) } {
         update_theme(owner, dark);
         unsafe {
+            let newly_shown = IsWindowVisible(hwnd) == 0;
+            if newly_shown {
+                if let Some((objects, model)) = read(hwnd, |p| {
+                    (p.objects.clone(), p.model.clone().unwrap_or_default())
+                }) {
+                    select_page(hwnd, &objects, &model, LobbyPage::Join);
+                }
+            }
             reveal(hwnd);
+            if newly_shown {
+                focus_room_entry(hwnd);
+            }
         }
         return true;
     }
@@ -1092,7 +1132,6 @@ pub(super) fn open(owner: HWND, dark: bool, notify_message: u32) -> bool {
             avatar_tx: tx,
             avatar_rx: rx,
             active: 0,
-            menu: false,
             cursor: 0,
             composing: false,
             bubbles: Vec::new(),
@@ -1101,6 +1140,7 @@ pub(super) fn open(owner: HWND, dark: bool, notify_message: u32) -> bool {
             heading: make_font(22, 700, dpi),
             bold: make_font(16, 600, dpi),
             route: Route::Local,
+            page: LobbyPage::Join,
             addresses: Default::default(),
             endpoints: Default::default(),
             opening: None,
@@ -1193,6 +1233,7 @@ pub(super) fn open(owner: HWND, dark: bool, notify_message: u32) -> bool {
         caption_theme(hwnd, palette);
         update(owner, &Model::default());
         reveal(hwnd);
+        focus_room_entry(hwnd);
         true
     }
 }
@@ -1321,15 +1362,6 @@ pub(super) fn dialog_message(owner: HWND, message: &MSG) -> bool {
     };
     unsafe {
         if message.hwnd != hwnd && IsChild(hwnd, message.hwnd) == 0 {
-            if matches!(
-                message.message,
-                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
-            ) && (message.hwnd == owner || IsChild(owner, message.hwnd) != 0)
-                && IsWindowVisible(hwnd) != 0
-                && read(hwnd, |p| !p.menu) == Some(true)
-            {
-                ShowWindow(hwnd, SW_HIDE);
-            }
             return false;
         }
         let id = GetDlgCtrlID(message.hwnd);
@@ -1350,7 +1382,7 @@ pub(super) fn dialog_message(owner: HWND, message: &MSG) -> bool {
                     SONG => SUBMIT,
                     ADDRESS | ENDPOINT => HOST,
                     APPLY_PORT => APPLY_PORT,
-                    OPEN_SPLITTER => OPEN_SPLITTER,
+                    OPEN_SPLITTER | ENTER_CREATE | BACK_TO_JOIN => id,
                     INVITE_INPUT => JOIN,
                     _ => 0,
                 };
@@ -1451,20 +1483,24 @@ fn refresh_lists(hwnd: HWND) {
 
 fn lobby_invite_note(raw: &str) -> String {
     if raw.trim().is_empty() {
-        return "所有开房模式共用此入口，粘贴完整邀请即可加入。".into();
+        return "局域网、虚拟组网和转发邀请都从这里加入。".into();
     }
     // Preview only the validated endpoint, never the encryption material.
+    let source = match crate::lan_room::invitation_source(raw) {
+        Ok(crate::lan_room::RoomSource::Catalog(_)) => "授权曲库 · ",
+        Ok(crate::lan_room::RoomSource::Lx) => "LX 音源 · ",
+        _ => "",
+    };
     match parse_invitation(raw) {
         Ok(ParsedInvitation::Lan { addr, .. }) => {
-            format!("识别为局域网邀请，将连接：{addr}")
+            format!("{source}识别为局域网邀请，将连接：{addr}")
         }
-        Ok(ParsedInvitation::Remote { endpoint, .. }) => {
-            format!("识别为异地邀请，将连接：{endpoint}")
+        Ok(
+            ParsedInvitation::Remote { endpoint, .. } | ParsedInvitation::Split { endpoint, .. },
+        ) => {
+            format!("{source}识别为异地邀请，将连接：{endpoint}")
         }
-        Ok(ParsedInvitation::Split { endpoint, .. }) => {
-            format!("识别为端口分流邀请，将连接：{endpoint}")
-        }
-        Err(_) => "请粘贴完整邀请；不需要填写上面的开房参数。".into(),
+        Err(_) => "公网地址不是完整邀请，请让房主复制「一起听」邀请。".into(),
     }
 }
 fn invite_preview(hwnd: HWND) {
@@ -1504,15 +1540,17 @@ fn forward_port_note(local: &str, external: &str) -> (String, bool) {
 }
 fn refresh_forward_port(hwnd: HWND) {
     let Some(Some((address, endpoint, note, apply))) = read(hwnd, |p| {
-        (p.route == Route::Forward && p.model.as_ref().is_some_and(|m| m.role == Role::Offline))
-            .then(|| {
-                (
-                    p.objects[&ADDRESS],
-                    p.objects[&ENDPOINT],
-                    p.objects[&PORT_NOTE],
-                    p.objects[&APPLY_PORT],
-                )
-            })
+        (p.page == LobbyPage::Create
+            && p.route == Route::Forward
+            && p.model.as_ref().is_some_and(|m| m.role == Role::Offline))
+        .then(|| {
+            (
+                p.objects[&ADDRESS],
+                p.objects[&ENDPOINT],
+                p.objects[&PORT_NOTE],
+                p.objects[&APPLY_PORT],
+            )
+        })
     }) else {
         return;
     };
@@ -1529,11 +1567,49 @@ fn refresh_forward_port(hwnd: HWND) {
         }
     }
 }
+fn focus_room_entry(hwnd: HWND) {
+    let target = read(hwnd, |p| {
+        p.objects[&if p.model.as_ref().is_some_and(|m| m.role != Role::Offline) {
+            MESSAGE
+        } else if p.page == LobbyPage::Join {
+            INVITE_INPUT
+        } else {
+            HOST
+        }]
+    });
+    if let Some(target) = target {
+        unsafe {
+            if GetActiveWindow() == hwnd {
+                SetFocus(target);
+            }
+        }
+    }
+}
+
+fn select_page(hwnd: HWND, objects: &HashMap<i32, HWND>, model: &Model, page: LobbyPage) {
+    if model.role != Role::Offline
+        || change(hwnd, |p| std::mem::replace(&mut p.page, page)) == Some(page)
+    {
+        return;
+    }
+    if page == LobbyPage::Create {
+        // Entering creation is always LAN by default. Existing edits are saved
+        // by select_route rather than leaking into another hosting mode.
+        select_route(hwnd, objects, model, LAN);
+    }
+    let route = read(hwnd, |p| p.route).unwrap_or_default();
+    set_text(objects[&STATUS], "");
+    apply_visibility(hwnd, objects, model.role, route);
+    lobby(hwnd, objects, route);
+    focus_room_entry(hwnd);
+}
+
 fn apply_visibility(hwnd: HWND, objects: &HashMap<i32, HWND>, role: Role, route: Route) {
+    let page = read(hwnd, |p| p.page).unwrap_or_default();
     for view in VIEWS {
         let child = objects[&view.id];
         // The action is only revealed when the current text can be completed.
-        let show = view.id != APPLY_PORT && shown(view.group, role, route);
+        let show = view.id != APPLY_PORT && shown(view.group, role, route, page);
         unsafe {
             if (GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE != 0) != show {
                 ShowWindow(child, if show { SW_SHOWNA } else { SW_HIDE });
@@ -1545,11 +1621,18 @@ fn apply_visibility(hwnd: HWND, objects: &HashMap<i32, HWND>, role: Role, route:
     }
 }
 fn lobby(hwnd: HWND, objects: &HashMap<i32, HWND>, route: Route) {
-    let (heading, subtitle, label, help) = route.defaults();
-    set_text(objects[&HEADING], heading);
+    let (subtitle, label, help) = route.defaults();
     set_text(objects[&SUBTITLE], subtitle);
     set_text(objects[&BIND_LABEL], label);
     set_text(objects[&BIND_NOTE], help);
+    set_text(
+        objects[&SPLIT_MODE],
+        if route == Route::Split {
+            "高级：端口分流"
+        } else {
+            "高级：共用一个入口"
+        },
+    );
     if route == Route::Split {
         set_text(objects[&SPLIT_NOTE], help);
     }
@@ -1593,7 +1676,7 @@ fn lobby(hwnd: HWND, objects: &HashMap<i32, HWND>, route: Route) {
     refresh_forward_port(hwnd);
 }
 fn select_route(hwnd: HWND, objects: &HashMap<i32, HWND>, model: &Model, id: i32) {
-    if model.role != Role::Offline {
+    if model.role != Role::Offline || read(hwnd, |p| p.page) != Some(LobbyPage::Create) {
         return;
     }
     let previous_bind = get_text(objects[&ADDRESS]);
@@ -1667,6 +1750,7 @@ pub(super) fn update(owner: HWND, model: &Model) {
         // A fresh room always starts local. Network permission never persists.
         if switched && model.role == Role::Offline {
             p.route = Route::Local;
+            p.page = LobbyPage::Join;
             p.addresses = Default::default();
             p.endpoints = Default::default();
         }
@@ -1801,16 +1885,8 @@ pub(super) fn update(owner: HWND, model: &Model) {
             );
         }
     }
-    unsafe {
-        if switched && IsWindowVisible(hwnd) != 0 && GetActiveWindow() == hwnd {
-            SetFocus(
-                objects[&if model.role == Role::Offline {
-                    NICK
-                } else {
-                    MESSAGE
-                }],
-            );
-        }
+    if switched {
+        focus_room_entry(hwnd);
     }
 }
 
@@ -1838,8 +1914,25 @@ fn clicked(hwnd: HWND, id: i32, source: HWND) {
     }) else {
         return;
     };
+    // Hidden controls cannot authorize an action even if a stale click is delivered.
+    let (route, page) = read(hwnd, |p| (p.route, p.page)).unwrap_or_default();
+    if !VIEWS
+        .iter()
+        .any(|v| v.id == id && shown(v.group, model.role, route, page))
+    {
+        return;
+    }
     let invalid = |info| set_text(objects[&STATUS], info);
     let command = match (model.role, id) {
+        (Role::Offline, ENTER_CREATE | BACK_TO_JOIN) => {
+            let page = if id == ENTER_CREATE {
+                LobbyPage::Create
+            } else {
+                LobbyPage::Join
+            };
+            select_page(hwnd, &objects, &model, page);
+            return;
+        }
         (Role::Offline, LAN | REMOTE | VPN | TCP | SPLIT_MODE) => {
             select_route(hwnd, &objects, &model, id);
             return;
@@ -1900,7 +1993,7 @@ fn clicked(hwnd: HWND, id: i32, source: HWND) {
         }
         (Role::Guest, SUBMIT) => {
             let Some(track_id) = song_id(&get_text(objects[&SONG])) else {
-                invalid("请填写有效的网易云歌曲数字 ID。");
+                invalid("请填写有效的歌曲数字 ID，或从曲库中选歌。");
                 return;
             };
             Action::Submit { track_id }
@@ -1927,7 +2020,7 @@ fn clicked(hwnd: HWND, id: i32, source: HWND) {
             }
             set_text(field, "");
             invalid(if model.remote {
-                "异地邀请已复制，请私发给可信好友，加入时选择「异地联机」。"
+                "异地邀请已复制。请私发给可信好友，直接粘贴完整邀请即可加入。"
             } else {
                 "局域网邀请已复制，请只发给同一局域网内的可信好友。"
             });
@@ -2369,10 +2462,7 @@ unsafe fn transfer_menu(hwnd: HWND, parent: HWND, lp: LPARAM) {
     if menu.is_null() {
         return;
     }
-    change(parent, |p| {
-        p.cursor = index;
-        p.menu = true;
-    });
+    change(parent, |p| p.cursor = index);
     SetFocus(hwnd);
     InvalidateRect(hwnd, std::ptr::null(), 0);
     // Do not interpolate nicknames as menu markup or decide by row number: the
@@ -2388,7 +2478,6 @@ unsafe fn transfer_menu(hwnd: HWND, parent: HWND, lp: LPARAM) {
         std::ptr::null(),
     );
     DestroyMenu(menu);
-    change(parent, |p| p.menu = false);
     if result == 1
         && read(parent, |p| {
             p.model
@@ -2402,9 +2491,6 @@ unsafe fn transfer_menu(hwnd: HWND, parent: HWND, lp: LPARAM) {
                 member_id: member.id,
             },
         );
-    }
-    if GetActiveWindow() != parent {
-        PostMessageW(parent, TRAY_HIDE, 0, 0);
     }
 }
 unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2577,12 +2663,13 @@ unsafe fn buffered(dc: HDC, r: RECT, draw: impl FnOnce(HDC)) {
 unsafe fn paint_surface(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let target = BeginPaint(hwnd, &mut ps);
-    if let Some((palette, dpi, role, route, focus)) = read(hwnd, |p| {
+    if let Some((palette, dpi, role, route, page, focus)) = read(hwnd, |p| {
         (
             p.palette,
             p.dpi,
             p.model.as_ref().map(|m| m.role).unwrap_or_default(),
             p.route,
+            p.page,
             p.focused_edit,
         )
     }) {
@@ -2593,12 +2680,14 @@ unsafe fn paint_surface(hwnd: HWND) {
             fill(dc, ps.rcPaint, palette.bg);
             let card = logical(if offline { OFFLINE_CARD } else { ONLINE_CARD });
             soft(dc, card, s(CORNER), palette.panel, palette.bg);
-            let lines = if offline {
-                [181, 365, 502]
+            let lines: &[i32] = if !offline {
+                &[69, 391, 483]
+            } else if page == LobbyPage::Join {
+                &[240, 406, 499]
             } else {
-                [69, 391, 483]
+                &[406, 499]
             };
-            for y in lines {
+            for &y in lines {
                 let strip = logical(if offline {
                     [220, y, 594, 1]
                 } else {
@@ -2607,7 +2696,7 @@ unsafe fn paint_surface(hwnd: HWND) {
                 fill(dc, strip, palette.border);
             }
             for v in VIEWS {
-                if !matches!(v.kind, Input(_)) || !shown(v.group, role, route) {
+                if !matches!(v.kind, Input(_)) || !shown(v.group, role, route, page) {
                     continue;
                 }
                 let mut r = logical(v.rect);
@@ -2636,7 +2725,7 @@ unsafe fn paint_control(hwnd: HWND, draw: &DRAWITEMSTRUCT) {
     let focus = draw.itemState & ODS_FOCUS != 0 && draw.itemState & ODS_NOFOCUSRECT == 0;
     let disabled = draw.itemState & ODS_DISABLED != 0;
     let active = route.active(id);
-    let nav = matches!(id, LAN | REMOTE);
+    let nav = id == BACK_TO_JOIN;
     let primary = active || matches!(id, SEND | HOST | JOIN | SUBMIT | APPROVE);
     let base = if in_card(id) { p.panel } else { p.bg };
     let fill_color = if disabled {
@@ -2714,7 +2803,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_COMMAND
-            if (HOST..=OPEN_SPLITTER).contains(&(wp as u16 as i32))
+            if (HOST..=BACK_TO_JOIN).contains(&(wp as u16 as i32))
                 && wp >> 16 == BN_CLICKED as usize =>
         {
             clicked(hwnd, wp as u16 as i32, lp as HWND);
@@ -2722,18 +2811,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CLOSE => {
             ShowWindow(hwnd, SW_HIDE);
-            0
-        }
-        WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => {
-            // Do not hide the panel from inside the foreground-activation
-            // callback. The user may be interacting with an owned popup.
-            PostMessageW(hwnd, TRAY_HIDE, 0, 0);
-            DefWindowProcW(hwnd, msg, wp, lp)
-        }
-        TRAY_HIDE => {
-            if read(hwnd, |p| !p.menu) == Some(true) && GetActiveWindow() != hwnd {
-                ShowWindow(hwnd, SW_HIDE);
-            }
             0
         }
         AVATAR_READY => {
@@ -2851,34 +2928,66 @@ mod tests {
             assert!(open(owner, true, WM_APP + 23));
             let hwnd = find(owner).unwrap();
             let control = |id| GetDlgItem(hwnd, id);
+            let click_outside = MSG {
+                hwnd: owner,
+                message: WM_LBUTTONDOWN,
+                ..Default::default()
+            };
+            assert!(!dialog_message(owner, &click_outside));
+            assert_ne!(IsWindowVisible(hwnd), 0);
             set_text(control(NICK), "访客");
             let edit = control(INVITE_INPUT);
             let btn = control(JOIN);
             let [lan, vpn, tcp, split] = invite_fixtures();
+            for id in [INVITE_INPUT, JOIN, ENTER_CREATE] {
+                assert_ne!(IsWindowVisible(control(id)), 0);
+            }
+            for id in [
+                ADDRESS,
+                ENDPOINT,
+                LAN,
+                REMOTE,
+                VPN,
+                TCP,
+                SPLIT_MODE,
+                OPEN_SPLITTER,
+            ] {
+                assert_eq!(IsWindowVisible(control(id)), 0);
+            }
+            // Try a delayed hidden-control event, then use the user entry point.
+            SendMessageW(control(HOST), BM_CLICK, 0, 0);
+            assert!(take_actions(owner).is_empty());
+            for invitation in [&lan, &vpn, &tcp, &split] {
+                set_text(edit, invitation);
+                SendMessageW(btn, BM_CLICK, 0, 0);
+                assert_eq!(
+                    take_actions(owner),
+                    vec![Action::Join {
+                        invitation: invitation.clone(),
+                        nickname: "访客".into(),
+                    }]
+                );
+            }
             set_text(edit, &vpn);
             let note = get_text(control(JOIN_NOTE));
-            for tab in [LAN, REMOTE, TCP, SPLIT_MODE] {
-                SendMessageW(control(tab), BM_CLICK, 0, 0);
-                assert_eq!(control(INVITE_INPUT), edit);
-                assert_eq!(control(JOIN), btn);
-                assert_ne!(IsWindowVisible(edit), 0);
-                assert_eq!(get_text(edit), vpn);
-                assert_eq!(get_text(control(JOIN_NOTE)), note);
-            }
-            for tab in [LAN, REMOTE, TCP, SPLIT_MODE] {
-                SendMessageW(control(tab), BM_CLICK, 0, 0);
-                for invitation in [&lan, &vpn, &tcp, &split] {
-                    set_text(edit, invitation);
-                    SendMessageW(btn, BM_CLICK, 0, 0);
-                    assert_eq!(
-                        take_actions(owner),
-                        vec![Action::Join {
-                            invitation: invitation.clone(),
-                            nickname: "访客".into(),
-                        }]
-                    );
-                }
-            }
+            SendMessageW(control(ENTER_CREATE), BM_CLICK, 0, 0);
+            assert_eq!(IsWindowVisible(edit), 0);
+            assert_ne!(IsWindowVisible(control(LAN)), 0);
+            assert_eq!(IsWindowVisible(control(ENDPOINT)), 0);
+            assert_eq!(IsWindowVisible(control(SPLIT_MODE)), 0);
+            set_text(control(ADDRESS), "192.168.1.20:48370");
+            SendMessageW(control(HOST), BM_CLICK, 0, 0);
+            assert!(matches!(take_actions(owner).as_slice(),
+                [Action::Host { remote:false, split:false, bind, .. }] if bind=="192.168.1.20:48370"));
+            SendMessageW(control(BACK_TO_JOIN), BM_CLICK, 0, 0);
+            assert_eq!(control(INVITE_INPUT), edit);
+            assert_eq!(control(JOIN), btn);
+            assert_ne!(IsWindowVisible(edit), 0);
+            assert_eq!(get_text(edit), vpn);
+            assert_eq!(get_text(control(JOIN_NOTE)), note);
+            set_text(edit, "music.example.org:1234");
+            SendMessageW(btn, BM_CLICK, 0, 0);
+            assert!(take_actions(owner).is_empty());
             set_text(edit, "KUMORI-REMOTE/1 music.example.org:1234 INCOMPLETE");
             SendMessageW(btn, BM_CLICK, 0, 0);
             assert!(take_actions(owner).is_empty());
@@ -2897,8 +3006,11 @@ mod tests {
                     nickname: "访客".into()
                 }]
             );
-            SendMessageW(control(LAN), BM_CLICK, 0, 0);
+            SendMessageW(control(ENTER_CREATE), BM_CLICK, 0, 0);
             SendMessageW(control(REMOTE), BM_CLICK, 0, 0);
+            assert_eq!(get_text(control(SPLIT_MODE)), "高级：共用一个入口");
+            assert_eq!(IsWindowVisible(control(OPEN_SPLITTER)), 0);
+            assert!(take_actions(owner).is_empty());
             assert_ne!(IsWindowVisible(control(VPN)), 0);
             assert_eq!(IsWindowVisible(control(ENDPOINT)), 0);
             assert_eq!(IsWindowVisible(control(APPLY_PORT)), 0);
@@ -2943,6 +3055,7 @@ mod tests {
                 matches!(take_actions(owner).as_slice(),[Action::Host{remote:true,endpoint,bind,..}] if endpoint=="music.example.org:5678" && bind=="127.0.0.1:48370")
             );
             SendMessageW(control(SPLIT_MODE), BM_CLICK, 0, 0);
+            assert_eq!(get_text(control(SPLIT_MODE)), "高级：端口分流");
             assert_ne!(IsWindowVisible(control(OPEN_SPLITTER)), 0);
             assert_eq!(IsWindowVisible(control(APPLY_PORT)), 0);
             assert!(get_text(control(ENDPOINT)).is_empty());
@@ -3029,7 +3142,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(!dialog_message(owner, &outside));
-            assert_eq!(IsWindowVisible(hwnd), 0);
+            assert_ne!(IsWindowVisible(hwnd), 0);
             assert!(take_actions(owner).is_empty());
             assert!(open(owner, true, WM_APP + 23));
             assert_eq!(get_text(control(REQUEST)), "等待审批（1）：收到的申请");
@@ -3142,60 +3255,82 @@ mod tests {
     #[test]
     fn layout_and_controls_distinguish_guest_and_host() {
         for role in [Role::Offline, Role::Host, Role::Guest] {
-            for route in [Route::Local, Route::Virtual, Route::Forward, Route::Split] {
-                let visible: Vec<_> = VIEWS
-                    .iter()
-                    .filter(|v| shown(v.group, role, route))
-                    .collect();
-                for (i, a) in visible.iter().enumerate() {
-                    let [x, y, w, h] = layout_rect(a, 96);
-                    assert!(x >= 0 && y >= 0 && x + w <= WIDTH && y + h <= HEIGHT);
-                    for b in &visible[i + 1..] {
-                        let [u, v, a_w, b_h] = layout_rect(b, 96);
-                        assert!(
-                            x + w <= u || u + a_w <= x || y + h <= v || v + b_h <= y,
-                            "{role:?}: ids {} and {} overlap",
-                            a.id,
-                            b.id
-                        );
-                    }
-                }
-                assert_eq!(visible.iter().any(|v| v.id == APPROVE), role == Role::Host);
-                assert_eq!(visible.iter().any(|v| v.id == SUBMIT), role == Role::Guest);
-                assert_eq!(
-                    visible.iter().any(|v| v.id == ENDPOINT),
-                    role == Role::Offline && route.endpoint_slot().is_some()
-                );
-                assert_eq!(
-                    visible.iter().any(|v| v.id == OPEN_SPLITTER),
-                    role == Role::Offline && route == Route::Split
-                );
-                assert_eq!(
-                    visible
+            for page in [LobbyPage::Join, LobbyPage::Create] {
+                for route in [Route::Local, Route::Virtual, Route::Forward, Route::Split] {
+                    let visible: Vec<_> = VIEWS
                         .iter()
-                        .any(|v| v.id == APPLY_PORT || v.id == PORT_NOTE),
-                    role == Role::Offline && route == Route::Forward
-                );
-                for dpi in [48, 72, 96, 120, 144, 168, 192, 240] {
-                    for v in &visible {
-                        let [x, y, w, h] = layout_rect(v, dpi);
-                        assert!(
-                            w > 0 && h > 0 && x + w <= px(WIDTH, dpi) && y + h <= px(HEIGHT, dpi)
-                        );
-                        if in_card(v.id) {
-                            let [cx, cy, cw, ch] = if role == Role::Offline {
-                                OFFLINE_CARD
-                            } else {
-                                ONLINE_CARD
-                            };
+                        .filter(|v| shown(v.group, role, route, page))
+                        .collect();
+                    let has = |id| visible.iter().any(|v| v.id == id);
+                    assert_eq!(
+                        has(INVITE_INPUT) && has(JOIN) && has(ENTER_CREATE),
+                        role == Role::Offline && page == LobbyPage::Join
+                    );
+                    assert_eq!(
+                        has(ADDRESS) && has(LAN) && has(BACK_TO_JOIN),
+                        role == Role::Offline && page == LobbyPage::Create
+                    );
+                    assert_eq!(
+                        has(SPLIT_MODE),
+                        role == Role::Offline && page == LobbyPage::Create && route.remote()
+                    );
+                    for (i, a) in visible.iter().enumerate() {
+                        let [x, y, w, h] = layout_rect(a, 96);
+                        assert!(x >= 0 && y >= 0 && x + w <= WIDTH && y + h <= HEIGHT);
+                        for b in &visible[i + 1..] {
+                            let [u, v, a_w, b_h] = layout_rect(b, 96);
                             assert!(
-                                x >= px(cx, dpi)
-                                    && y >= px(cy, dpi)
-                                    && x + w <= px(cx + cw, dpi)
-                                    && y + h <= px(cy + ch, dpi),
-                                "card overflow {}",
-                                v.id
+                                x + w <= u || u + a_w <= x || y + h <= v || v + b_h <= y,
+                                "{role:?}: ids {} and {} overlap",
+                                a.id,
+                                b.id
                             );
+                        }
+                    }
+                    assert_eq!(visible.iter().any(|v| v.id == APPROVE), role == Role::Host);
+                    assert_eq!(visible.iter().any(|v| v.id == SUBMIT), role == Role::Guest);
+                    assert_eq!(
+                        visible.iter().any(|v| v.id == ENDPOINT),
+                        role == Role::Offline
+                            && page == LobbyPage::Create
+                            && route.endpoint_slot().is_some()
+                    );
+                    assert_eq!(
+                        visible.iter().any(|v| v.id == OPEN_SPLITTER),
+                        role == Role::Offline && page == LobbyPage::Create && route == Route::Split
+                    );
+                    assert_eq!(
+                        visible
+                            .iter()
+                            .any(|v| v.id == APPLY_PORT || v.id == PORT_NOTE),
+                        role == Role::Offline
+                            && page == LobbyPage::Create
+                            && route == Route::Forward
+                    );
+                    for dpi in [48, 72, 96, 120, 144, 168, 192, 240] {
+                        for v in &visible {
+                            let [x, y, w, h] = layout_rect(v, dpi);
+                            assert!(
+                                w > 0
+                                    && h > 0
+                                    && x + w <= px(WIDTH, dpi)
+                                    && y + h <= px(HEIGHT, dpi)
+                            );
+                            if in_card(v.id) {
+                                let [cx, cy, cw, ch] = if role == Role::Offline {
+                                    OFFLINE_CARD
+                                } else {
+                                    ONLINE_CARD
+                                };
+                                assert!(
+                                    x >= px(cx, dpi)
+                                        && y >= px(cy, dpi)
+                                        && x + w <= px(cx + cw, dpi)
+                                        && y + h <= px(cy + ch, dpi),
+                                    "card overflow {}",
+                                    v.id
+                                );
+                            }
                         }
                     }
                 }
@@ -3214,7 +3349,8 @@ mod tests {
     #[test]
     fn join_uses_the_same_command_for_all_invites() {
         let [lan, vpn, tcp, split] = invite_fixtures();
-        for invitation in [&lan, &vpn, &tcp, &split] {
+        let lx = format!("KUMORI-LX/2 {split}");
+        for invitation in [&lan, &vpn, &tcp, &split, &lx] {
             assert_eq!(
                 join_request(&format!("   {invitation}\n"), "Ada".into()).unwrap(),
                 Action::Join {
@@ -3245,15 +3381,18 @@ mod tests {
             ("局域网", "192.168.1.20:48370"),
             ("异地", "10.0.1.4:33333"),
             ("异地", "music.example.org:1234"),
-            ("端口分流", "shared.example.org:4437"),
+            ("异地", "shared.example.org:4437"),
         ]) {
             let hint = lobby_invite_note(invitation);
             assert!(hint.contains(kind) && hint.contains(endpoint));
             assert!(!hint.contains(&code));
         }
-        assert!(lobby_invite_note("").contains("共用"));
+        assert!(lobby_invite_note("").contains("从这里加入"));
         let garbled = format!("KUMORI-REMOTE/1 {code}");
         assert!(!lobby_invite_note(&garbled).contains(&code));
+        let lx = lobby_invite_note(&format!("KUMORI-LX/2 {}", fixtures[3]));
+        assert!(lx.contains("LX 音源") && lx.contains("异地"));
+        assert!(!lx.contains(&code));
     }
     #[test]
     fn split_host_mode_is_opt_in_and_requires_a_loopback_backend() {
@@ -3419,7 +3558,7 @@ mod tests {
             let [l, _, ww, _] = field.rect;
             assert_eq!(x + w, px(l + ww, dpi) - px(11, dpi));
             assert!(y + h < ay && nx + nw < ax && ax + aw < px(WIDTH, dpi));
-            assert!(ay + ah < px(365, dpi), "separating line safe");
+            assert!(ay + ah < px(379, dpi), "tunnel guidance safe");
         }
     }
 

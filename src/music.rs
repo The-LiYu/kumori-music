@@ -7,10 +7,10 @@ use std::{
     io::{BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use url::Url;
 
@@ -24,6 +24,8 @@ pub type Result<T> = std::result::Result<T, String>;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Origin {
     Local(PathBuf),
+    /// Stable, non-URL identifier from a locally selected authorized catalog.
+    Authorized(u64),
     NetEase(u64),
     Playlist(u64),
     Album(u64),
@@ -109,9 +111,13 @@ pub struct Library {
     pub volume: i32,
     pub preferences: Preferences,
     pub playback: Option<SavedPlayback>,
+    // The stable release ignores this separate key. Its own playback queue
+    // never contains variants it cannot deserialize.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_playback: Option<SavedPlayback>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SavedPlayback {
     pub tracks: Vec<Track>,
     pub index: usize,
@@ -237,6 +243,20 @@ pub struct Preferences {
     pub output_device: Option<String>,
     pub equalizer: equalizer::Equalizer,
     pub replay_gain: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_digest: Option<String>,
+    pub lx_quality: Quality,
+    pub lx_disabled: bool,
+    pub solo_lx_first: bool,
+    pub catalog_builtin: bool,
+    #[cfg(windows)]
+    #[serde(default)]
+    pub lx_metadata: Vec<crate::lx_source::recognize::Details>,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lx_source: Option<crate::lx_source::enabled::Selection>,
 }
 
 impl Default for Preferences {
@@ -261,11 +281,41 @@ impl Default for Preferences {
             output_device: None,
             equalizer: Default::default(),
             replay_gain: false,
+            catalog_path: None,
+            catalog_digest: None,
+            lx_quality: Quality::Lossless,
+            lx_disabled: false,
+            solo_lx_first: false,
+            catalog_builtin: false,
+            #[cfg(windows)]
+            lx_metadata: Vec::new(),
+            #[cfg(windows)]
+            lx_source: None,
         }
     }
 }
 
 impl Preferences {
+    #[cfg(windows)]
+    pub(crate) fn prefer_lx_for_solo(&self) -> bool {
+        self.solo_lx_first && self.active_lx().is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn active_lx(&self) -> Option<&crate::lx_source::enabled::Selection> {
+        if self.lx_disabled {
+            return None;
+        }
+        let builtin = crate::lx_source::enabled::builtin();
+        self.lx_source
+            .as_ref()
+            .filter(|selection| {
+                !builtin.is_some_and(|source| source.details.sha256 == selection.details.sha256)
+                    && selection.path.as_deref().is_some_and(Path::is_file)
+            })
+            .or(builtin)
+    }
+
     pub fn animation_mode(&self) -> AnimationMode {
         self.animation_mode.unwrap_or(if self.animations {
             AnimationMode::System
@@ -293,6 +343,7 @@ impl Default for Library {
             volume: 75,
             preferences: Preferences::default(),
             playback: None,
+            catalog_playback: None,
         }
     }
 }
@@ -713,15 +764,33 @@ pub fn online_lyrics(id: u64) -> Vec<LyricLine> {
 #[derive(Debug)]
 pub enum AudioError {
     Unavailable,
+    TimedOut,
     Other(String),
 }
 
 impl AudioError {
-    fn message(self) -> String {
+    pub(crate) fn message(self) -> String {
         match self {
             Self::Unavailable => "在线音频不可用。".into(),
+            Self::TimedOut => "等待在线音频响应超时。".into(),
             Self::Other(message) => message,
         }
+    }
+}
+
+pub(crate) struct AudioProgress(Mutex<Instant>);
+
+impl AudioProgress {
+    pub(crate) fn new() -> Self {
+        Self(Mutex::new(Instant::now()))
+    }
+
+    pub(crate) fn mark(&self) {
+        *self.0.lock().unwrap() = Instant::now();
+    }
+
+    pub(crate) fn idle_for(&self) -> Duration {
+        self.0.lock().unwrap().elapsed()
     }
 }
 
@@ -736,22 +805,43 @@ pub fn open_local(path: &Path) -> std::result::Result<Prepared, AudioError> {
     Ok(Prepared::File(file, replay_gain::track_gain(path)))
 }
 
-pub fn open_online(
+#[cfg(windows)]
+pub(crate) fn open_lx_audio(
+    cancelled: Arc<AtomicBool>,
+    request: impl FnOnce() -> std::result::Result<ureq::Response, AudioError>,
+) -> std::result::Result<Prepared, AudioError> {
+    let connection = progressive::Connection::acquire(&cancelled)?;
+    let response = request()?;
+    if response.status() != 200
+        || !crate::authorized::lx_audio_type(response.header("Content-Type"))
+    {
+        return Err("LX 音源没有返回可播放的音频。".into());
+    }
+    progressive::prepare(response, cancelled, true, None, connection, None)
+}
+
+pub(crate) const NETEASE_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
+
+pub(crate) fn open_online(
     id: u64,
     cancelled: Arc<AtomicBool>,
     stream: Option<&str>,
     allow_streaming: bool,
     cache: Option<CommitCache>,
+    progress: Option<Arc<AudioProgress>>,
 ) -> std::result::Result<Prepared, AudioError> {
     let connection = progressive::Connection::acquire(&cancelled)?;
     // Slow but steadily arriving audio must not time out merely because the
     // whole song takes more than the metadata request deadline to transfer.
-    let http = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(8))
-        .timeout_read(Duration::from_secs(8))
-        .timeout_write(Duration::from_secs(8))
-        .redirects(6)
-        .build();
+    static HTTP: OnceLock<ureq::Agent> = OnceLock::new();
+    let http = HTTP.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(NETEASE_IDLE_TIMEOUT)
+            .timeout_read(NETEASE_IDLE_TIMEOUT)
+            .timeout_write(Duration::from_secs(8))
+            .redirects(6)
+            .build()
+    });
     let request = if let Some(stream) = stream {
         http.get(stream)
     } else {
@@ -761,6 +851,9 @@ pub fn open_online(
     let response = match request.set("Accept-Encoding", "identity").call() {
         Ok(response) => response,
         Err(ureq::Error::Status(401 | 403 | 404 | 451, _)) => return Err(AudioError::Unavailable),
+        Err(ureq::Error::Transport(error)) if is_io_timeout(&error) => {
+            return Err(AudioError::TimedOut);
+        }
         Err(_) => return Err("无法获取音频，请检查网络。".into()),
     };
     if cancelled.load(Ordering::Relaxed) {
@@ -775,9 +868,34 @@ pub fn open_online(
     {
         return Err(AudioError::Unavailable);
     }
-    progressive::prepare(response, cancelled, allow_streaming, cache, connection)
+    if let Some(progress) = &progress {
+        progress.mark();
+    }
+    progressive::prepare(
+        response,
+        cancelled,
+        allow_streaming,
+        cache,
+        connection,
+        progress,
+    )
 }
 
+fn is_io_timeout(error: &dyn std::error::Error) -> bool {
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            )
+        }) {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
 static CACHE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
@@ -1067,13 +1185,6 @@ impl Player {
             .is_some_and(|active| active.sink.empty())
     }
 
-    pub fn source_is_complete(&self) -> bool {
-        match &self.input {
-            Prepared::File(..) => true,
-            Prepared::Progressive(input) => input.complete(),
-        }
-    }
-
     pub fn buffering(&self) -> bool {
         self.active
             .as_ref()
@@ -1168,6 +1279,26 @@ pub fn time(milliseconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn solo_lx_priority_is_opt_in_and_requires_an_active_source() {
+        let legacy: Preferences = serde_json::from_str(r#"{"lx_disabled":false}"#).unwrap();
+        assert!(!legacy.prefer_lx_for_solo());
+        let preferences = Preferences {
+            solo_lx_first: true,
+            ..legacy
+        };
+        let json = serde_json::to_vec(&preferences).unwrap();
+        let mut restored: Preferences = serde_json::from_slice(&json).unwrap();
+        assert!(restored.solo_lx_first);
+        assert_eq!(
+            restored.prefer_lx_for_solo(),
+            restored.active_lx().is_some()
+        );
+        restored.lx_disabled = true;
+        assert!(!restored.prefer_lx_for_solo());
+    }
 
     #[test]
     fn interface_motion_migrates_legacy_boolean_and_persists_three_choices() {

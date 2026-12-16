@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "provider": "kumori-wikimedia-cc0",
+  "allowed_https_hosts": ["upload.wikimedia.org"],
+  "recordings": [
+    {
+      "track_id": "emotional-piano",
+      "key": {
+        "title": "Emotional Piano",
+        "artist": "triangelx",
+        "version": "commons-original",
+        "duration_ms": 16000
+      },
+      "sha256": "9661f81d37c59f230b324b830ab68c0482336af3ec117c92e73108ffb4095f15",
+      "source": {
+        "kind": "https",
+        "url": "https://upload.wikimedia.org/wikipedia/commons/7/70/Emotional_piano.wav"
+      },
+      "allow_download": true
+    },
+    {
+      "track_id": "mandolinen-demo",
+      "key": {
+        "title": "MandolinenDemo",
+        "artist": "StephanDo",
+        "version": "commons-original",
+        "duration_ms": 45000
+      },
+      "sha256": "5c6a402991849c6a137958213d5531fa78dee866c5359eea850791c996d88885",
+      "source": {
+        "kind": "https",
+        "url": "https://upload.wikimedia.org/wikipedia/commons/c/cd/MandolinenDemo.ogg"
+      },
+      "allow_download": true
+    },
+    {
+      "track_id": "rondena-from-iberia",
+      "key": {
+        "title": "Rondeña",
+        "artist": "Katelan Terrell",
+        "version": "commons-original",
+        "duration_ms": 419817
+      },
+      "album": "Iberia, Book II",
+      "sha256": "5cb9909af80c145c2b9064153d0221c1a1ea72a562582d2cd88292927c462c89",
+      "source": {
+        "kind": "https",
+        "url": "https://upload.wikimedia.org/wikipedia/commons/8/88/Alb%C3%A9niz_-_Ronde%C3%B1a_from_Iberia.ogg"
+      },
+      "allow_download": true
+    }
+  ]
+}

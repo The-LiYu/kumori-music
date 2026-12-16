@@ -11,7 +11,7 @@ pub struct RoomList {
 }
 
 fn song(track: &Track) -> Option<u64> {
-    if let Origin::NetEase(id @ 1..=9_007_199_254_740_991) = track.origin {
+    if let Origin::NetEase(id @ 1..=4_503_599_627_370_495) = track.origin {
         Some(id)
     } else {
         None
@@ -20,9 +20,16 @@ fn song(track: &Track) -> Option<u64> {
 
 impl RoomList {
     pub fn project(tracks: &[Track], index: Option<usize>) -> Self {
+        Self::project_by(tracks, index, song)
+    }
+    pub fn project_by(
+        tracks: &[Track],
+        index: Option<usize>,
+        to_id: impl Fn(&Track) -> Option<u64>,
+    ) -> Self {
         let mut projected = Self::default();
         for (i, track) in tracks.iter().enumerate() {
-            if let Some(id) = song(track) {
+            if let Some(id) = to_id(track) {
                 if Some(i) == index {
                     projected.selected = Some(projected.ids.len());
                 }
@@ -234,6 +241,7 @@ mod tests {
             position_ms: 31_000,
             playing: false,
             discontinuity: true,
+            audio: None,
         })
         .unwrap();
         until(|| {
@@ -289,6 +297,7 @@ mod tests {
             position_ms: 1_200,
             playing: true,
             discontinuity: true,
+            audio: None,
         })
         .unwrap();
         until(|| {

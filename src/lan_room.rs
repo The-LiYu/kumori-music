@@ -38,6 +38,55 @@ const DOMAIN: &[u8] = b"Kumori-LAN-v3";
 const PROBE_PERIOD: u64 = 1200;
 const PROBE_TIMEOUT: u64 = 3000;
 const PROBE_FRESH: u64 = 4000;
+const CATALOG_LABEL: &str = "KUMORI-CATALOG/1";
+const LX_LABEL: &str = "KUMORI-LX/2";
+pub const CATALOG_BIT: u64 = 1 << 52;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoomSource {
+    NetEase,
+    Catalog(u128),
+    Lx,
+}
+
+fn mode_domain(domain: &[u8], source: RoomSource) -> Vec<u8> {
+    let mut bytes = domain.to_vec();
+    match source {
+        RoomSource::NetEase => {}
+        RoomSource::Catalog(pin) => {
+            bytes.push(0);
+            bytes.extend_from_slice(CATALOG_LABEL.as_bytes());
+            bytes.extend_from_slice(&pin.to_be_bytes());
+        }
+        RoomSource::Lx => {
+            bytes.push(0);
+            bytes.extend_from_slice(LX_LABEL.as_bytes());
+        }
+    }
+    bytes
+}
+fn mode_accepts(source: RoomSource, id: u64) -> bool {
+    valid_song(id) && (id >= CATALOG_BIT) == matches!(source, RoomSource::Catalog(_))
+}
+/// Validate without network I/O. Do not silently treat an unknown or malformed
+/// source as a NetEase room. The transport parser checks the remaining fields.
+pub fn invitation_source(raw: &str) -> Result<RoomSource, String> {
+    if raw.len() > 1024 {
+        return Err("邀请过长，请重新复制。".into());
+    }
+    let mut fields = raw.split_whitespace();
+    match fields.next() {
+        Some(LX_LABEL) => return Ok(RoomSource::Lx),
+        Some(CATALOG_LABEL) => {}
+        _ => return Ok(RoomSource::NetEase),
+    }
+    let hex = fields
+        .next()
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("授权曲库标识无效，请完整复制邀请。")?;
+    u128::from_str_radix(hex, 16)
+        .map(RoomSource::Catalog)
+        .map_err(|_| "曲库标识无效。".to_owned())
+}
 const REMOTE_LABEL: &str = "KUMORI-REMOTE/1";
 const SPLIT_LABEL: &str = "KUMORI-SPLIT/1";
 
@@ -102,11 +151,39 @@ pub struct SongRequest {
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub enum RoomAudio {
+    Lx(String),
+    NetEase,
+}
+impl RoomAudio {
+    fn valid(&self) -> bool {
+        match self {
+            Self::NetEase => true,
+            Self::Lx(raw) => {
+                raw.len() <= 2048
+                    && valid_text(raw, 2048)
+                    && url::Url::parse(raw).is_ok_and(|url| {
+                        url.scheme() == "https"
+                            && url.port_or_known_default() == Some(443)
+                            && matches!(url.host(), Some(url::Host::Domain(_)))
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                            && url.fragment().is_none()
+                    })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Playback {
     pub song_id: Option<u64>,
     pub position_ms: u64,
     pub playing: bool,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<RoomAudio>,
     sampled_at_ms: u64,
 }
 impl Playback {
@@ -202,9 +279,23 @@ pub enum LanAction {
         position_ms: u64,
         playing: bool,
         discontinuity: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio: Option<RoomAudio>,
     },
 }
 impl LanAction {
+    fn uses_source(&self, source: RoomSource) -> bool {
+        match self {
+            Self::Request { song_id } => mode_accepts(source, *song_id),
+            Self::Publish { song_id, audio, .. } => {
+                song_id.is_none_or(|id| mode_accepts(source, id))
+                    && (audio.is_none() || source == RoomSource::Lx && song_id.is_some())
+            }
+            Self::Playlist { song_ids, .. } => song_ids.iter().all(|id| mode_accepts(source, *id)),
+            _ => true,
+        }
+    }
+
     fn allowed_from_guest(&self) -> bool {
         matches!(
             self,
@@ -222,8 +313,12 @@ impl LanAction {
                 song_id,
                 position_ms,
                 playing,
+                audio,
                 ..
-            } => valid_timing(*song_id, *position_ms, *playing),
+            } => {
+                valid_timing(*song_id, *position_ms, *playing)
+                    && audio.as_ref().is_none_or(RoomAudio::valid)
+            }
             _ => true,
         }
     }
@@ -586,6 +681,16 @@ pub fn parse_invitation(raw: &str) -> Result<ParsedInvitation<'_>, String> {
         return Err(FORMAT.into());
     }
     let mut fields = raw.split_whitespace();
+    match invitation_source(raw)? {
+        RoomSource::NetEase => {}
+        RoomSource::Lx => {
+            fields.next();
+        }
+        RoomSource::Catalog(_) => {
+            fields.next();
+            fields.next();
+        }
+    }
     let label = fields.next().ok_or(FORMAT)?;
     if matches!(label, REMOTE_LABEL | SPLIT_LABEL) {
         let endpoint = fields.next().ok_or(FORMAT)?;
@@ -644,6 +749,7 @@ fn initiator(key: &[u8; 64], domain: &[u8]) -> io::Result<snow::HandshakeState> 
 type Pending = (u64, LanAction);
 type Ticket = Arc<Mutex<Option<(SocketAddrV4, String, u64)>>>;
 pub struct LanSession {
+    source: RoomSource,
     actions: SyncSender<Pending>,
     view: Arc<Mutex<RoomView>>,
     stop: Arc<AtomicBool>,
@@ -652,15 +758,34 @@ pub struct LanSession {
     bound_addr: Option<SocketAddrV4>,
 }
 impl LanSession {
+    #[cfg(test)]
     pub fn host(bind: Ipv4Addr, port: u16, nick: &str) -> Result<Self, String> {
+        Self::host_for_source(RoomSource::NetEase, bind, port, nick)
+    }
+    pub fn host_for_source(
+        source: RoomSource,
+        bind: Ipv4Addr,
+        port: u16,
+        nick: &str,
+    ) -> Result<Self, String> {
         let nick = nickname(nick)?;
         let prefix = interfaces()
             .into_iter()
             .find(|p| p.ip == bind)
             .ok_or("请选择本机同一局域网内有效的私有 IPv4 地址。")?;
-        Self::listen(bind, port, nick, |_| (Access::Lan(prefix), None))
+        Self::listen(source, bind, port, nick, |_| (Access::Lan(prefix), None))
     }
+    #[cfg(test)]
     pub fn host_remote(
+        bind: Ipv4Addr,
+        port: u16,
+        endpoint: &str,
+        nick: &str,
+    ) -> Result<Self, String> {
+        Self::host_remote_for_source(RoomSource::NetEase, bind, port, endpoint, nick)
+    }
+    pub fn host_remote_for_source(
+        source: RoomSource,
         bind: Ipv4Addr,
         port: u16,
         endpoint: &str,
@@ -671,7 +796,7 @@ impl LanSession {
         if !remote_local(bind) || (port == 0 && !cfg!(test)) {
             return Err("请指定本机启用的网卡 IPv4 和端口；同机 TCP 转发可监听 127.0.0.1。".into());
         }
-        Self::listen(bind, port, nick, |_| {
+        Self::listen(source, bind, port, nick, |_| {
             Self::remote_listener_parameters(bind, endpoint, RemoteRoute::Direct)
         })
     }
@@ -679,7 +804,17 @@ impl LanSession {
     /// The backend of the optional local splitter is only on loopback.
     /// Its invitation advertises the public entry and authenticates the split
     /// route, not the local backend address. Starting a room never starts a splitter.
+    #[cfg(test)]
     pub fn host_split(
+        bind: Ipv4Addr,
+        port: u16,
+        endpoint: &str,
+        nick: &str,
+    ) -> Result<Self, String> {
+        Self::host_split_for_source(RoomSource::NetEase, bind, port, endpoint, nick)
+    }
+    pub fn host_split_for_source(
+        source: RoomSource,
         bind: Ipv4Addr,
         port: u16,
         endpoint: &str,
@@ -690,19 +825,28 @@ impl LanSession {
         if bind != Ipv4Addr::LOCALHOST || (port == 0 && !cfg!(test)) {
             return Err("端口分流的一起听后端须为 127.0.0.1 和有效的本机端口。".into());
         }
-        Self::listen(bind, port, nick, |_| {
+        Self::listen(source, bind, port, nick, |_| {
             Self::remote_listener_parameters(bind, endpoint, RemoteRoute::Split)
         })
     }
 
     /// Host over an actively assigned virtual-network IPv4. Zero asks the OS
     /// for a port on the room's final listener; no probe/rebind race and no scan.
+    #[cfg(test)]
     pub fn host_virtual(bind: Ipv4Addr, port: u16, nick: &str) -> Result<Self, String> {
+        Self::host_virtual_for_source(RoomSource::NetEase, bind, port, nick)
+    }
+    pub fn host_virtual_for_source(
+        source: RoomSource,
+        bind: Ipv4Addr,
+        port: u16,
+        nick: &str,
+    ) -> Result<Self, String> {
         let nick = nickname(nick)?;
         if !remote_target(bind, false) || !remote_local(bind) {
             return Err("请输入本机已启用的虚拟网卡 IPv4，不能使用回环或空地址。".into());
         }
-        Self::listen(bind, port, nick, |addr| {
+        Self::listen(source, bind, port, nick, |addr| {
             let endpoint = RemoteEndpoint {
                 host: addr.ip().to_string(),
                 port: addr.port(),
@@ -725,6 +869,7 @@ impl LanSession {
         )
     }
     fn listen(
+        source: RoomSource,
         bind: Ipv4Addr,
         port: u16,
         nick: String,
@@ -744,17 +889,33 @@ impl LanSession {
         let (access, remote_endpoint) = parameters(addr);
         let keys = RoomKey::fresh().map_err(|_| "无法生成安全邀请码。")?;
         let ticket = Some((addr, keys.invite(), keys.expires));
-        let mut session = Self::spawn(RoomRole::Host, ticket, remote_endpoint, move |ctx| {
-            Room::new(nick, keys).run(listener, access, &ctx)
-        })?;
+        let mut session = Self::spawn(
+            source,
+            RoomRole::Host,
+            ticket,
+            remote_endpoint,
+            move |ctx| {
+                let mut room = Room::new(nick, keys);
+                room.source = source;
+                room.run(listener, access, &ctx)
+            },
+        )?;
         session.bound_addr = Some(addr);
         Ok(session)
     }
+    #[cfg(test)]
     pub fn join_remote(endpoint: &str, code: &str, nick: &str) -> Result<Self, String> {
-        Self::join_remote_for(endpoint, code, nick, RemoteRoute::Direct)
+        Self::join_remote_for(
+            RoomSource::NetEase,
+            endpoint,
+            code,
+            nick,
+            RemoteRoute::Direct,
+        )
     }
 
     fn join_remote_for(
+        source: RoomSource,
         endpoint: &str,
         code: &str,
         nick: &str,
@@ -764,6 +925,7 @@ impl LanSession {
         let endpoint = RemoteEndpoint::parse(endpoint)?;
         let code = parse_code(code.trim()).map_err(|_| "请复制完整的异地加密邀请。")?;
         Self::spawn(
+            source,
             RoomRole::Guest,
             None,
             Some((route, endpoint.canonical())),
@@ -822,23 +984,34 @@ impl LanSession {
             },
         )
     }
-    /// The only join entry point the UI needs. No UI mode is read here.
     pub fn join_invitation(raw: &str, nick: &str) -> Result<Self, String> {
+        let source = invitation_source(raw)?;
         match parse_invitation(raw)? {
-            ParsedInvitation::Lan { addr, code } => Self::join(addr, code, nick),
-            ParsedInvitation::Remote { endpoint, code } => Self::join_remote(&endpoint, code, nick),
+            ParsedInvitation::Lan { addr, code } => Self::join_for_source(source, addr, code, nick),
+            ParsedInvitation::Remote { endpoint, code } => {
+                Self::join_remote_for(source, &endpoint, code, nick, RemoteRoute::Direct)
+            }
             ParsedInvitation::Split { endpoint, code } => {
-                Self::join_remote_for(&endpoint, code, nick, RemoteRoute::Split)
+                Self::join_remote_for(source, &endpoint, code, nick, RemoteRoute::Split)
             }
         }
     }
+    #[cfg(test)]
     pub fn join(address: SocketAddrV4, code: &str, nick: &str) -> Result<Self, String> {
+        Self::join_for_source(RoomSource::NetEase, address, code, nick)
+    }
+    pub fn join_for_source(
+        source: RoomSource,
+        address: SocketAddrV4,
+        code: &str,
+        nick: &str,
+    ) -> Result<Self, String> {
         let nick = nickname(nick)?;
         if address.port() == 0 || !interfaces().into_iter().any(|p| p.contains(*address.ip())) {
             return Err("只允许加入同一局域网子网中的房间。".into());
         }
         let code = parse_code(code.trim()).map_err(|_| "请复制完整的加密邀请。")?;
-        Self::spawn(RoomRole::Guest, None, None, move |ctx| {
+        Self::spawn(source, RoomRole::Guest, None, None, move |ctx| {
             let stream = TcpStream::connect_timeout(&address.into(), Duration::from_secs(3))
                 .map_err(|_| "无法连接房间。请确认局域网、邀请码和防火墙设置。")?;
             if ctx.stop.load(Ordering::Acquire) {
@@ -857,6 +1030,7 @@ impl LanSession {
         })
     }
     fn spawn(
+        source: RoomSource,
         role: RoomRole,
         ticket: Option<(SocketAddrV4, String, u64)>,
         remote_endpoint: Option<RemoteAnnouncement>,
@@ -867,6 +1041,7 @@ impl LanSession {
         let invite = Arc::new(Mutex::new(ticket));
         let (actions, rx) = sync_channel(48);
         let ctx = Worker {
+            source,
             view: view.clone(),
             stop: stop.clone(),
             rx,
@@ -885,6 +1060,7 @@ impl LanSession {
             })
             .map_err(|_| "无法启动局域网房间线程。")?;
         Ok(Self {
+            source,
             actions,
             view,
             stop,
@@ -901,6 +1077,12 @@ impl LanSession {
     pub fn is_remote(&self) -> bool {
         self.remote_endpoint.is_some()
     }
+    pub fn uses_catalog(&self) -> bool {
+        matches!(self.source, RoomSource::Catalog(_))
+    }
+    pub fn requires_lx(&self) -> bool {
+        self.source == RoomSource::Lx
+    }
     pub fn invitation_text(&self) -> Option<String> {
         self.invite
             .lock()
@@ -909,6 +1091,11 @@ impl LanSession {
             .map(|(addr, code, _)| match &self.remote_endpoint {
                 Some((route, endpoint)) => format!("{} {endpoint} {code}", route.label()),
                 None => format!("{addr} {code}"),
+            })
+            .map(|raw| match self.source {
+                RoomSource::Catalog(pin) => format!("{CATALOG_LABEL} {pin:032x} {raw}"),
+                RoomSource::Lx => format!("{LX_LABEL} {raw}"),
+                RoomSource::NetEase => raw,
             })
     }
     #[cfg(test)]
@@ -934,7 +1121,7 @@ impl LanSession {
         if v.role != RoomRole::Host && !action.allowed_from_guest() {
             return Err("只有房主可以控制播放和审核申请。".into());
         }
-        if !action.valid() {
+        if !action.valid() || !action.uses_source(self.source) {
             return Err("请检查消息长度、歌曲编号或播放进度。".into());
         }
         self.actions
@@ -988,6 +1175,7 @@ impl Drop for LanSession {
     }
 }
 struct Worker {
+    source: RoomSource,
     view: Arc<Mutex<RoomView>>,
     stop: Arc<AtomicBool>,
     rx: Receiver<Pending>,
@@ -1050,10 +1238,10 @@ impl Snapshot {
                     && q.iter()
                         .all(|s| s.id > 0 && valid_song(s.song_id) && nickname(&s.by).is_ok())
             })
-            && self
-                .playback
-                .as_ref()
-                .is_none_or(|p| valid_timing(p.song_id, p.position_ms, p.playing))
+            && self.playback.as_ref().is_none_or(|p| {
+                valid_timing(p.song_id, p.position_ms, p.playing)
+                    && p.audio.as_ref().is_none_or(RoomAudio::valid)
+            })
             && self.messages.len() <= MAX_MESSAGES
             && self.messages.iter().all(|m| {
                 m.id > 0 && m.member_id > 0 && nickname(&m.nick).is_ok() && valid_text(&m.text, 256)
@@ -1349,6 +1537,7 @@ struct Peer {
     playlist_rev: u64,
 }
 struct Room {
+    source: RoomSource,
     keys: RoomKey,
     members: Vec<Member>,
     peers: Vec<Peer>,
@@ -1366,6 +1555,7 @@ struct Room {
 impl Room {
     fn new(nick: String, keys: RoomKey) -> Self {
         Self {
+            source: RoomSource::NetEase,
             keys,
             members: vec![Member::new(1, nick)],
             peers: vec![],
@@ -1435,7 +1625,7 @@ impl Room {
         action: LanAction,
         gate: &mut Gates,
     ) -> io::Result<bool> {
-        if !action.valid() {
+        if !action.valid() || !action.uses_source(self.source) {
             return Err(ioerr());
         }
         let Some(index) = self.members.iter().position(|m| m.id == id) else {
@@ -1515,11 +1705,15 @@ impl Room {
                 position_ms,
                 playing,
                 discontinuity,
+                audio,
             } => {
                 let revision = self.playback.as_ref().map_or(1, |old| {
                     old.revision
                         + u64::from(
-                            discontinuity || old.song_id != song_id || old.playing != playing,
+                            discontinuity
+                                || old.song_id != song_id
+                                || old.playing != playing
+                                || old.audio != audio,
                         )
                 });
                 self.playback = Some(Playback {
@@ -1527,6 +1721,7 @@ impl Room {
                     position_ms,
                     playing,
                     revision,
+                    audio,
                     sampled_at_ms: now(),
                 });
             }
@@ -1735,7 +1930,7 @@ impl Room {
                     {
                         if let Ok(wire) = self
                             .keys
-                            .responder(access.domain())
+                            .responder(&mode_domain(access.domain(), ctx.source))
                             .and_then(|hs| Wire::new(socket, hs, access.remote()))
                         {
                             self.peers.push(Peer {
@@ -1805,7 +2000,7 @@ fn guest(
     nick: String,
     ctx: &Worker,
 ) -> Result<(), String> {
-    let mut wire = initiator(&key, access.domain())
+    let mut wire = initiator(&key, &mode_domain(access.domain(), ctx.source))
         .and_then(|hs| Wire::new(stream, hs, access.remote()))
         .map_err(|_| "无法建立加密连接。")?;
     let mut id = None;
@@ -1853,7 +2048,11 @@ fn guest(
                     pending_ping = Some(t0);
                     ping_at = t0;
                 }
-                ToGuest::Songs { ids } if id.is_some() && valid_playlist(&ids, None) => {
+                ToGuest::Songs { ids }
+                    if id.is_some()
+                        && valid_playlist(&ids, None)
+                        && ids.iter().all(|n| mode_accepts(ctx.source, *n)) =>
+                {
                     playlist = ids
                 }
                 ToGuest::Invite { code, remaining_ms }
@@ -1864,7 +2063,19 @@ fn guest(
                     *ctx.invite.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some((address, code, now() + remaining_ms));
                 }
-                ToGuest::State { state } if id.is_some_and(|i| state.valid(i, &playlist)) => {
+                ToGuest::State { state }
+                    if id.is_some_and(|i| state.valid(i, &playlist))
+                        && state
+                            .requests
+                            .iter()
+                            .chain(&state.queue)
+                            .all(|s| mode_accepts(ctx.source, s.song_id))
+                        && state.playback.as_ref().is_none_or(|p| {
+                            p.song_id.is_none_or(|n| mode_accepts(ctx.source, n))
+                                && (p.audio.is_none()
+                                    || ctx.source == RoomSource::Lx && p.song_id.is_some())
+                        }) =>
+                {
                     if Some(state.members[0].id) != id {
                         *ctx.invite.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     }
@@ -1955,6 +2166,168 @@ mod tests {
         }
     }
 
+    #[test]
+    fn lx_room_shares_host_audio_and_fallback_with_members_without_scripts() {
+        let host =
+            LanSession::host_for_source(RoomSource::Lx, Ipv4Addr::LOCALHOST, 0, "Host").unwrap();
+        let invitation = host.invitation_text().unwrap();
+        assert_eq!(invitation_source(&invitation).unwrap(), RoomSource::Lx);
+        assert!(!invitation.contains("https://"));
+        assert_ne!(
+            mode_domain(DOMAIN, RoomSource::Lx),
+            mode_domain(DOMAIN, RoomSource::NetEase)
+        );
+
+        let guest = LanSession::join_invitation(&invitation, "Guest without LX").unwrap();
+        wait(|| guest.view().connected && host.view().members.len() == 2);
+        assert!(guest.requires_lx());
+        assert!(
+            guest
+                .send(LanAction::Request {
+                    song_id: CATALOG_BIT + 42
+                })
+                .is_err()
+        );
+        let shared = RoomAudio::Lx("https://audio.example.com/song.flac?ticket=example".into());
+        host.send(LanAction::Publish {
+            song_id: Some(42),
+            position_ms: 0,
+            playing: true,
+            discontinuity: true,
+            audio: Some(shared.clone()),
+        })
+        .unwrap();
+        wait(|| {
+            guest
+                .view()
+                .playback
+                .as_ref()
+                .is_some_and(|p| p.song_id == Some(42) && p.audio.as_ref() == Some(&shared))
+        });
+        host.send(LanAction::Transfer {
+            member_id: guest.view().self_id,
+        })
+        .unwrap();
+        wait(|| guest.view().role == RoomRole::Host && guest.invitation_text().is_some());
+        assert_eq!(
+            invitation_source(&guest.invitation_text().unwrap()).unwrap(),
+            RoomSource::Lx
+        );
+        guest
+            .send(LanAction::Publish {
+                song_id: Some(42),
+                position_ms: 250,
+                playing: true,
+                discontinuity: false,
+                audio: Some(RoomAudio::NetEase),
+            })
+            .unwrap();
+        wait(|| {
+            host.view()
+                .playback
+                .as_ref()
+                .is_some_and(|p| p.song_id == Some(42) && p.audio == Some(RoomAudio::NetEase))
+        });
+    }
+
+    #[test]
+    fn catalog_invites_bind_recordings_and_block_provider_downgrades() {
+        let pin = RoomSource::Catalog(0x1234);
+        let creator = LanSession::host_for_source(pin, Ipv4Addr::LOCALHOST, 0, "Creator").unwrap();
+        let invite = creator.invitation_text().unwrap();
+        assert_eq!(invitation_source(&invite).unwrap(), pin);
+        assert!(parse_invitation(&invite).is_ok());
+        assert!(
+            parse_invitation(&invite.replace("00000000000000000000000000001234", "xy")).is_err()
+        );
+        assert!(!invite.contains("https://"));
+        let guest = LanSession::join_invitation(&invite, "Guest").unwrap();
+        wait(|| guest.view().connected);
+        assert!(guest.uses_catalog());
+        assert!(guest.send(LanAction::Request { song_id: 42 }).is_err());
+        assert!(
+            creator
+                .send(LanAction::Playlist {
+                    song_ids: vec![42],
+                    index: Some(0)
+                })
+                .is_err()
+        );
+        let id = CATALOG_BIT + 433;
+        guest.send(LanAction::Request { song_id: id }).unwrap();
+        wait(|| creator.view().requests.len() == 1);
+        let r = creator.view();
+        creator
+            .send_review(r.host_epoch().unwrap(), r.requests[0].id, true)
+            .unwrap();
+        wait(|| guest.view().queue.first().is_some_and(|q| q.song_id == id));
+        creator
+            .send(LanAction::Playlist {
+                song_ids: vec![id, id + 1],
+                index: Some(0),
+            })
+            .unwrap();
+        creator
+            .send(LanAction::Publish {
+                song_id: Some(id),
+                position_ms: 2200,
+                playing: true,
+                discontinuity: true,
+                audio: None,
+            })
+            .unwrap();
+        wait(|| {
+            guest.view().playlist.len() == 2
+                && guest.view().playback.as_ref().and_then(|p| p.song_id) == Some(id)
+        });
+        assert!(guest.view().estimated_position_ms.unwrap_or(0) >= 2200);
+        let downgraded = invite
+            .split_whitespace()
+            .skip(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let attacker = LanSession::join_invitation(&downgraded, "wrong audio").unwrap();
+        wait(|| attacker.view().error.is_some());
+        assert!(!attacker.view().connected);
+        assert_eq!(creator.view().members.len(), 2);
+        let changed = invite.replacen(
+            "00000000000000000000000000001234",
+            "00000000000000000000000000001235",
+            1,
+        );
+        let wrong = LanSession::join_invitation(&changed, "wrong catalog").unwrap();
+        wait(|| wrong.view().error.is_some());
+        assert!(!wrong.view().connected);
+    }
+    #[test]
+    fn remote_catalog_handoff_keeps_mode_and_account_rooms_stay_separate() {
+        let pin = RoomSource::Catalog(0x991);
+        let a = LanSession::host_virtual_for_source(pin, Ipv4Addr::LOCALHOST, 0, "A").unwrap();
+        let invite = a.invitation_text().unwrap();
+        let b = LanSession::join_invitation(&invite, "B").unwrap();
+        wait(|| b.view().connected);
+        a.send(LanAction::Transfer {
+            member_id: b.view().self_id,
+        })
+        .unwrap();
+        wait(|| b.view().host_epoch().is_some() && b.invitation_text().is_some());
+        let next = b.invitation_text().unwrap();
+        assert_eq!(invitation_source(&next).unwrap(), pin);
+        let c = LanSession::join_invitation(&next, "C").unwrap();
+        wait(|| c.view().connected);
+        let ordinary = LanSession::host(Ipv4Addr::LOCALHOST, 0, "Ordinary").unwrap();
+        assert_eq!(
+            invitation_source(&ordinary.invitation_text().unwrap()).unwrap(),
+            RoomSource::NetEase
+        );
+        assert!(
+            ordinary
+                .send(LanAction::Request {
+                    song_id: CATALOG_BIT + 1
+                })
+                .is_err()
+        );
+    }
     #[test]
     fn one_parser_accepts_legacy_lan_virtual_network_and_forwarded_invites() {
         let pin = "A5".repeat(64);
@@ -2067,7 +2440,8 @@ mod tests {
                 song_id: Some(99),
                 position_ms: 0,
                 playing: true,
-                discontinuity: true
+                discontinuity: true,
+                audio: None,
             })
             .is_err()
         );
@@ -2096,6 +2470,7 @@ mod tests {
             position_ms: 32_000,
             playing: true,
             discontinuity: true,
+            audio: None,
         })
         .unwrap();
         wait(|| {
@@ -2124,6 +2499,7 @@ mod tests {
             position_ms: 32_130,
             playing: true,
             discontinuity: false,
+            audio: None,
         })
         .unwrap();
         wait(|| two.view().playback.is_some_and(|p| p.position_ms == 32_130));
@@ -2133,6 +2509,7 @@ mod tests {
             position_ms: 80_000,
             playing: true,
             discontinuity: true,
+            audio: None,
         })
         .unwrap();
         wait(|| two.view().playback.is_some_and(|p| p.revision == rev + 1));
@@ -2141,6 +2518,7 @@ mod tests {
             position_ms: 81_000,
             playing: false,
             discontinuity: false,
+            audio: None,
         })
         .unwrap();
         wait(|| two.view().estimated_position_ms == Some(81_000));
@@ -2330,6 +2708,7 @@ mod tests {
                 position_ms: 4040,
                 playing: false,
                 discontinuity: true,
+                audio: None,
             })
             .unwrap();
         wait(|| {
@@ -2910,6 +3289,7 @@ mod tests {
                     position_ms: 7654,
                     playing: false,
                     discontinuity: true,
+                    audio: None,
                 })
                 .unwrap();
             wait(|| {
@@ -2947,6 +3327,7 @@ mod tests {
             position_ms: 9876,
             playing: false,
             discontinuity: true,
+            audio: None,
         })
         .unwrap();
         let test_path = format!(

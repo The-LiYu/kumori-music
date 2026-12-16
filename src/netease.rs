@@ -2,7 +2,8 @@ use crate::{
     covers::{self, Section},
     music::{self, Origin, Result, Track},
 };
-use ncm_api_rs::{ApiClient, ApiResponse, Query};
+use md5::{Digest, Md5};
+use ncm_api_rs::{ApiClient, ApiResponse, NcmError, Query};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -11,18 +12,29 @@ use std::{
     io::{Read, Seek, Write},
     path::Path,
     ptr::{null, null_mut},
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 
 pub mod intelligence;
+pub mod linked_library;
 
 static RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, std::io::Error>> =
     OnceLock::new();
 
 fn execute(
     future: impl Future<Output = ncm_api_rs::error::Result<ApiResponse>>,
+) -> Result<ApiResponse> {
+    execute_with_error(future, |_| "网易云请求失败，请稍后重试。".to_owned())
+}
+
+fn execute_with_error(
+    future: impl Future<Output = ncm_api_rs::error::Result<ApiResponse>>,
+    error_message: impl FnOnce(NcmError) -> String,
 ) -> Result<ApiResponse> {
     let runtime = RUNTIME
         .get_or_init(|| {
@@ -36,7 +48,7 @@ fn execute(
     runtime
         .block_on(async { tokio::time::timeout(Duration::from_secs(15), future).await })
         .map_err(|_| "连接网易云超时。".to_owned())?
-        .map_err(|_| "网易云请求失败，请稍后重试。".to_owned())
+        .map_err(error_message)
 }
 
 fn body(response: ApiResponse) -> Result<Value> {
@@ -158,10 +170,139 @@ pub enum Login {
     Email(String, String),
 }
 
+fn login_code_message(code: i64, sms: bool) -> String {
+    match code {
+        501 => "网易云未找到此账号，请检查手机号或邮箱。".into(),
+        502 | 520 if sms => "网易云未接受短信验证码，请检查验证码及其有效期。".into(),
+        502 | 520 => "网易云未接受账号或密码，请检查后再试。".into(),
+        400 => "网易云拒绝此登录请求（400）。可尝试短信验证码或扫码登录。".into(),
+        8821 => "网易云要求进行安全验证。请在网易云官方客户端完成验证，或使用扫码登录。".into(),
+        403 | 415 => "网易云拒绝这次登录。若官方客户端要求安全验证，请完成验证后再试。".into(),
+        429 | 503 => "网易云暂时限制登录请求，请稍后再试。".into(),
+        _ => format!("网易云未完成请求（返回代码 {code}）。"),
+    }
+}
+
+fn login_request(
+    future: impl Future<Output = ncm_api_rs::error::Result<ApiResponse>>,
+    sms: bool,
+) -> Result<ApiResponse> {
+    let response = execute_with_error(future, |error| match error {
+        NcmError::Api { code, .. } => login_code_message(code, sms),
+        NcmError::RateLimited(_) => login_code_message(503, sms),
+        NcmError::InvalidParam(_) => login_code_message(400, sms),
+        NcmError::Timeout(_) => "连接网易云超时。".into(),
+        NcmError::Http(err) if err.is_timeout() => "连接网易云超时。".into(),
+        NcmError::Http(err) if err.is_connect() => "无法连接网易云登录服务器，请检查网络。".into(),
+        _ => "网易云登录请求失败，请稍后重试。".into(),
+    })?;
+    check_login_response(response, sms)
+}
+
+fn check_login_response(response: ApiResponse, sms: bool) -> Result<ApiResponse> {
+    let code = response.body["code"]
+        .as_i64()
+        .or_else(|| {
+            response.body["code"]
+                .as_str()
+                .and_then(|value| value.parse().ok())
+        })
+        .or_else(|| (response.status != 200).then_some(response.status))
+        .ok_or_else(|| "网易云未返回有效的登录结果。".to_owned())?;
+    if code != 200 {
+        let needs_verification = ["message", "msg"].iter().any(|key| {
+            response.body[*key].as_str().is_some_and(|message| {
+                ["行为验证码", "安全验证", "环境风险", "云盾验证"]
+                    .iter()
+                    .any(|&text| message.contains(text))
+            })
+        });
+        if needs_verification {
+            return Err(login_code_message(8821, sms));
+        }
+        return Err(login_code_message(code, sms));
+    }
+    Ok(response)
+}
+
+fn phone_login_payload(phone: &str) -> Value {
+    serde_json::json!({
+        "type": "1",
+        "https": "true",
+        "phone": phone,
+        "countrycode": "86",
+        "rememberLogin": "true",
+    })
+}
+
+fn sms_login_payload(phone: &str, code: &str) -> Value {
+    let mut payload = phone_login_payload(phone);
+    payload["captcha"] = Value::String(code.to_owned());
+    payload
+}
+
+const PHONE_LOGIN: &str = "https://music.163.com/weapi/w/login/cellphone";
+const SEND_SMS: &str = "https://music.163.com/weapi/sms/captcha/sent";
+
+fn phone_auth(endpoint: &str, mut payload: Value, sms: bool) -> Result<ApiResponse> {
+    payload["csrf_token"] = Value::String(String::new());
+    let encrypted = ncm_api_rs::crypto::weapi(&payload);
+    let form: Vec<_> = encrypted
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .redirects(0)
+        .build();
+    let response = match agent
+        .post(endpoint)
+        .set("Referer", "https://music.163.com/")
+        .set("Accept", "application/json")
+        .set(
+            "User-Agent",
+            ncm_api_rs::util::config::choose_user_agent("weapi", "pc"),
+        )
+        .send_form(&form)
+    {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(ureq::Error::Transport(_)) => {
+            return Err("无法连接网易云登录服务器，请检查网络。".into());
+        }
+    };
+    let status = i64::from(response.status());
+    if (300..400).contains(&status) {
+        return Err("网易云要求在浏览器或官方客户端继续验证，可改用扫码登录。".into());
+    }
+    let cookie = response
+        .all("Set-Cookie")
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    // The SDK remaps application codes above 599 to 400. Keep the original
+    // body for phone authentication so account challenges remain distinguishable.
+    let body =
+        serde_json::from_reader(response.into_reader().take(256 * 1024)).unwrap_or(Value::Null);
+    check_login_response(
+        ApiResponse {
+            status,
+            body,
+            cookie,
+        },
+        sms,
+    )
+}
+
 pub fn send_code(phone: &str) -> Result<()> {
-    body(execute(
-        client(None).captcha_sent(&Query::new().param("phone", phone)),
-    )?)?;
+    phone_auth(
+        SEND_SMS,
+        serde_json::json!({
+            "ctcode": "86",
+            "secrete": "music_middleuser_pclogin",
+            "cellphone": phone,
+        }),
+        true,
+    )?;
     Ok(())
 }
 
@@ -240,27 +381,23 @@ pub fn profile_avatar(session: &Session) -> Option<(covers::Cover, String)> {
 pub fn login(credentials: Login) -> Result<Session> {
     let client = client(None);
     let response = match credentials {
-        Login::Email(email, password) => execute(
+        Login::Email(email, password) => login_request(
             client.login(
                 &Query::new()
                     .param("email", &email)
                     .param("password", &password),
             ),
+            false,
         ),
-        Login::PhonePassword(phone, password) => execute(
-            client.login_cellphone(
-                &Query::new()
-                    .param("phone", &phone)
-                    .param("password", &password),
-            ),
-        ),
-        Login::PhoneCode(phone, code) => execute(
-            client.login_cellphone(&Query::new().param("phone", &phone).param("captcha", &code)),
-        ),
+        Login::PhonePassword(phone, password) => {
+            let mut payload = phone_login_payload(&phone);
+            payload["password"] = Value::String(format!("{:x}", Md5::digest(password.as_bytes())));
+            phone_auth(PHONE_LOGIN, payload, false)
+        }
+        Login::PhoneCode(phone, code) => {
+            phone_auth(PHONE_LOGIN, sms_login_payload(&phone, &code), true)
+        }
     }?;
-    if response.body["code"].as_i64() != Some(200) {
-        return body(response).and(Err("网易云未完成登录。".into()));
-    }
     finish_login(response)
 }
 
@@ -305,27 +442,40 @@ fn parse_stream(payload: Value) -> Option<String> {
     media_url(&track["url"])
 }
 
-pub fn stream(session: &Session, id: u64, quality: music::Quality) -> Result<Option<String>> {
+pub fn stream(
+    session: &Session,
+    id: u64,
+    quality: music::Quality,
+    cancelled: &AtomicBool,
+) -> Result<Option<String>> {
     let net = client(Some(session));
     let bitrate = match quality {
         music::Quality::Standard => "128000",
         music::Quality::High => "320000",
         music::Quality::Lossless => "999000",
     };
-    let legacy = execute(net.song_url(&id_query(id).param("br", bitrate)))
-        .and_then(body)
-        .map(parse_stream);
-    if matches!(legacy, Ok(Some(_))) && !matches!(quality, music::Quality::Lossless) {
-        return legacy;
+    let legacy = || {
+        execute(net.song_url(&id_query(id).param("br", bitrate)))
+            .and_then(body)
+            .map(parse_stream)
+    };
+    let modern = || {
+        execute(net.song_url_v1(&id_query(id).param("level", quality.network())))
+            .and_then(body)
+            .map(parse_stream)
+    };
+    let lossless = quality == music::Quality::Lossless;
+    let first = if lossless { modern() } else { legacy() };
+    if cancelled.load(Ordering::Acquire) {
+        return Err("已取消播放。".into());
     }
-    let modern = execute(net.song_url_v1(&id_query(id).param("level", quality.network())))
-        .and_then(body)
-        .map(parse_stream);
-    match (modern, legacy) {
-        (Ok(Some(modern)), _) => Ok(Some(modern)),
-        (_, Ok(Some(legacy))) => Ok(Some(legacy)),
+    if matches!(first, Ok(Some(_))) {
+        return first;
+    }
+    let second = if lossless { legacy() } else { modern() };
+    match (second, first) {
         (Ok(data), _) => Ok(data),
-        (Err(_), Ok(None)) => Ok(None),
+        (Err(_), Ok(data)) => Ok(data),
         (Err(error), Err(_)) => Err(error),
     }
 }
@@ -600,6 +750,93 @@ pub fn library_playlists(session: &Session) -> Result<LibraryPlaylists> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phone_login_preserves_security_challenges_instead_of_reporting_bad_parameters() {
+        use super::*;
+
+        for body in [
+            serde_json::json!({"code": 8821, "message": "需要行为验证码验证"}),
+            serde_json::json!({"code": 400, "msg": "登录需要安全验证"}),
+        ] {
+            let response = ApiResponse {
+                status: 400,
+                body,
+                cookie: Vec::new(),
+            };
+            let message = check_login_response(response, false).unwrap_err();
+            assert!(message.contains("安全验证"));
+        }
+    }
+
+    #[test]
+    #[ignore = "makes a live NetEase request with a non-dialable placeholder"]
+    fn phone_login_reaches_netease_with_placeholder_credentials() {
+        use super::*;
+
+        let result = login(Login::PhonePassword(
+            "00000000000".into(),
+            "invalid-fixture".into(),
+        ));
+        let Err(message) = result else {
+            panic!("a placeholder must not authenticate")
+        };
+        assert!(message.contains("账号或密码"), "{message}");
+    }
+
+    #[test]
+    fn sms_and_password_rejections_are_reported_by_login_method() {
+        use super::*;
+        use std::future::ready;
+
+        let payload = sms_login_payload("00000000000", "012345");
+        assert_eq!(payload["captcha"], "012345");
+        assert!(payload.get("password").is_none());
+
+        let sdk_error = NcmError::Api {
+            code: 501,
+            msg: "Unknown error".into(),
+        };
+        assert!(
+            login_request(ready(Err(sdk_error)), false)
+                .unwrap_err()
+                .contains("未找到此账号")
+        );
+
+        let rejected = ApiResponse {
+            status: 200,
+            body: serde_json::json!({"code": "502"}),
+            cookie: Vec::new(),
+        };
+        assert!(
+            login_request(ready(Ok(rejected.clone())), false)
+                .unwrap_err()
+                .contains("密码")
+        );
+        assert!(
+            login_request(ready(Ok(rejected)), true)
+                .unwrap_err()
+                .contains("验证码")
+        );
+    }
+
+    #[test]
+    fn password_login_keeps_only_authentication_cookies_from_a_successful_response() {
+        use super::*;
+        use std::future::ready;
+
+        let response = ApiResponse {
+            status: 200,
+            body: serde_json::json!({"code": "200", "profile": {"userId": 42, "nickname": "Fixture"}}),
+            cookie: vec![
+                "MUSIC_U=fixture; Path=/; Secure".into(),
+                "__csrf=fixture; Path=/".into(),
+                "other=unused; Path=/".into(),
+            ],
+        };
+        let session = finish_login(login_request(ready(Ok(response)), false).unwrap()).unwrap();
+        assert_eq!(session.user_id, 42);
+        assert_eq!(session.cookie, "MUSIC_U=fixture; __csrf=fixture");
+    }
     use super::*;
     use serde_json::json;
 
@@ -857,6 +1094,20 @@ pub fn edit(session: &Session, edit: Edit) -> Result<()> {
 }
 
 pub fn upload(session: &Session, path: &Path) -> Result<()> {
+    upload_cloud(session, path, None).map(|_| ())
+}
+
+struct CloudMetadata<'a> {
+    title: &'a str,
+    artist: &'a str,
+    album: &'a str,
+}
+
+fn upload_cloud(
+    session: &Session,
+    path: &Path,
+    metadata_override: Option<CloudMetadata<'_>>,
+) -> Result<Option<u64>> {
     use md5::{Digest, Md5};
     let mut audio = std::fs::File::open(path).map_err(|_| "无法读取要上传的音频。".to_owned())?;
     let size = audio
@@ -970,7 +1221,22 @@ pub fn upload(session: &Session, path: &Path) -> Result<()> {
             .send(audio)
             .map_err(|_| "网易云文件上传失败。".to_owned())?;
     }
-    let track = music::import(vec![path.to_owned()]).into_iter().next();
+    let verify_cloud_id = metadata_override.is_some();
+    let imported_track = metadata_override
+        .is_none()
+        .then(|| music::import(vec![path.to_owned()]).into_iter().next())
+        .flatten();
+    let cloud_metadata = metadata_override.unwrap_or_else(|| CloudMetadata {
+        title: imported_track
+            .as_ref()
+            .map_or(filename.as_ref(), |track| track.name.as_str()),
+        artist: imported_track
+            .as_ref()
+            .map_or("未知艺术家", |track| track.artist.as_str()),
+        album: imported_track
+            .as_ref()
+            .map_or("未知专辑", |track| track.album.as_str()),
+    });
     let info = body(execute(
         client.cloud_upload_info(
             &Query::new()
@@ -978,30 +1244,90 @@ pub fn upload(session: &Session, path: &Path) -> Result<()> {
                 .param("songId", &field(&check, "songId")?)
                 .param("filename", &filename)
                 .param("resourceId", &resource_id)
-                .param(
-                    "song",
-                    track
-                        .as_ref()
-                        .map_or(filename.as_ref(), |track| track.name.as_str()),
-                )
-                .param(
-                    "artist",
-                    track
-                        .as_ref()
-                        .map_or("未知艺术家", |track| track.artist.as_str()),
-                )
-                .param(
-                    "album",
-                    track
-                        .as_ref()
-                        .map_or("未知专辑", |track| track.album.as_str()),
-                ),
+                .param("song", cloud_metadata.title)
+                .param("artist", cloud_metadata.artist)
+                .param("album", cloud_metadata.album),
         ),
     )?)?;
-    body(execute(client.cloud_publish(
-        &Query::new().param("songId", &field(&info, "songId")?),
-    ))?)?;
-    Ok(())
+    let cloud_id = field(&info, "songId")?;
+    let published = body(execute(
+        client.cloud_publish(&Query::new().param("songId", &cloud_id)),
+    )?)?;
+    if !verify_cloud_id {
+        return Ok(None);
+    }
+    // The upload token resource ID and the preflight song ID are not playlist
+    // targets. Confirm the published ID in the signed-in user's cloud library.
+    let Some(candidate) = published_cloud_id(&published, &cloud_id) else {
+        return Ok(None);
+    };
+    let detail = execute(client.user_cloud_detail(&id_query(candidate))).and_then(body);
+    Ok(detail.ok().and_then(|payload| {
+        verified_cloud_id(
+            &payload,
+            candidate,
+            cloud_metadata.title,
+            cloud_metadata.artist,
+            cloud_metadata.album,
+            &hash,
+        )
+    }))
+}
+
+fn positive_song_id(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|&id| id != 0)
+}
+
+fn published_cloud_id(payload: &Value, committed_id: &str) -> Option<u64> {
+    // Newer replies can include the published private-cloud row explicitly.
+    // Never take an ID from an embedded simpleSong, which may be a different
+    // public-catalog song. Conflicting candidate IDs fail closed.
+    let paths = [
+        &payload["privateCloud"]["songId"],
+        &payload["data"]["privateCloud"]["songId"],
+        &payload["songId"],
+    ];
+    let mut candidates = paths.into_iter().filter_map(positive_song_id);
+    if let Some(id) = candidates.next() {
+        return candidates.all(|other| other == id).then_some(id);
+    }
+    committed_id.parse().ok().filter(|&id| id != 0)
+}
+
+fn verified_cloud_id(
+    payload: &Value,
+    candidate: u64,
+    name: &str,
+    artist: &str,
+    album: &str,
+    md5: &str,
+) -> Option<u64> {
+    let mut rows = payload["data"]
+        .as_array()?
+        .iter()
+        .filter(|row| positive_song_id(&row["songId"]) == Some(candidate));
+    let row = rows.next()?;
+    if rows.next().is_some() {
+        return None;
+    }
+    // Confirm the upload's display metadata on the cloud entry, not the
+    // matched public recording. Where available, corroborate the file hash.
+    let matches = |field: &str, expected: &str| {
+        row[field]
+            .as_str()
+            .filter(|actual| !actual.trim().is_empty())
+            .is_some_and(|actual| actual.trim() == expected.trim())
+    };
+    (matches("songName", name)
+        && matches("artist", artist)
+        && matches("album", album)
+        && row["md5"]
+            .as_str()
+            .is_none_or(|actual| actual.eq_ignore_ascii_case(md5)))
+    .then_some(candidate)
 }
 
 pub fn own_playlists(session: &Session) -> Result<Vec<(String, u64)>> {

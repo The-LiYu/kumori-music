@@ -1,26 +1,105 @@
-//! A reservation for the *automatic* next item, with at most one worker alive.
-//! Transport, cache policy and the user-visible queue are owned by the caller.
-
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+//! One speculative NetEase request, which foreground playback can take over.
+use crate::music::{AudioError, AudioProgress};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
 };
 
-pub(super) struct Fetch {
+pub(super) struct Fetch<T> {
     pub id: u64,
     pub cancel: Arc<AtomicBool>,
+    pub progress: Arc<AudioProgress>,
+    reply: mpsc::SyncSender<Result<T, AudioError>>,
+}
+
+impl<T> Fetch<T> {
+    pub fn finish(self, result: Result<T, AudioError>) {
+        let _ = self.reply.send(result);
+    }
+}
+
+pub(super) struct Attempt<T> {
+    cancel: Arc<AtomicBool>,
+    progress: Arc<AudioProgress>,
+    reply: mpsc::Receiver<Result<T, AudioError>>,
+    completed: bool,
+}
+
+impl<T> Attempt<T> {
+    pub fn pair(id: u64) -> (Self, Fetch<T>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AudioProgress::new());
+        let (send, reply) = mpsc::sync_channel(1);
+        (
+            Self {
+                cancel: cancel.clone(),
+                progress: progress.clone(),
+                reply,
+                completed: false,
+            },
+            Fetch {
+                id,
+                cancel,
+                progress,
+                reply: send,
+            },
+        )
+    }
+
+    pub fn take_ready(&mut self) -> Option<Result<T, AudioError>> {
+        let result = self.reply.try_recv().ok()?;
+        self.completed = true;
+        Some(result)
+    }
+
+    pub fn wait(mut self, cancelled: &AtomicBool, idle_timeout: Duration) -> Result<T, AudioError> {
+        // Taking over a prefetch gives it a foreground grace period.
+        self.progress.mark();
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("已取消播放。".into());
+            }
+            let remaining = idle_timeout.saturating_sub(self.progress.idle_for());
+            match self
+                .reply
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
+            {
+                Ok(result) => {
+                    self.completed = true;
+                    return result;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if !remaining.is_zero() || self.progress.idle_for() < idle_timeout => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(AudioError::TimedOut),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("网易云取音请求已中断。".into());
+                }
+            }
+        }
+    }
+}
+
+impl<T> Drop for Attempt<T> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.cancel.store(true, Ordering::Release);
+        }
+    }
 }
 
 struct Reservation<K, T> {
     key: K,
     next_index: usize,
-    fetch_id: Option<u64>,
-    ready: Option<T>,
+    attempt: Option<Attempt<T>>,
 }
 
 pub(super) struct Prefetch<K, T> {
     reserved: Option<Reservation<K, T>>,
-    busy: Option<Fetch>,
+    busy: Option<u64>,
     last_id: u64,
 }
 
@@ -35,10 +114,6 @@ impl<K, T> Default for Prefetch<K, T> {
 }
 
 impl<K: Eq, T> Prefetch<K, T> {
-    pub fn is_reserved(&self, key: &K) -> bool {
-        self.next_index(key).is_some()
-    }
-
     pub fn next_index(&self, key: &K) -> Option<usize> {
         self.reserved
             .as_ref()
@@ -46,77 +121,51 @@ impl<K: Eq, T> Prefetch<K, T> {
             .map(|slot| slot.next_index)
     }
 
-    /// Select the next index once per context, even without a download. This
-    /// gives shuffle a stable choice without changing manual skip behavior.
+    /// Keep shuffle's automatic choice stable until the queue context changes.
     pub fn reserve(&mut self, key: K, next_index: usize) {
-        if self.is_reserved(&key) {
-            return;
+        if self.next_index(&key).is_none() {
+            self.reserved = Some(Reservation {
+                key,
+                next_index,
+                attempt: None,
+            });
         }
-        self.clear();
-        self.reserved = Some(Reservation {
-            key,
-            next_index,
-            fetch_id: None,
-            ready: None,
-        });
     }
 
-    pub fn begin(&mut self, key: &K) -> Option<Fetch> {
-        if self.busy.is_some() {
-            return None;
-        }
+    pub fn begin(&mut self, key: &K) -> Option<Fetch<T>> {
         let slot = self.reserved.as_mut()?;
-        if &slot.key != key || slot.fetch_id.is_some() {
+        if self.busy.is_some() || &slot.key != key || slot.attempt.is_some() {
             return None;
         }
         self.last_id = self.last_id.wrapping_add(1);
-        let id = self.last_id;
-        let cancel = Arc::new(AtomicBool::new(false));
-        slot.fetch_id = Some(id);
-        self.busy = Some(Fetch {
-            id,
-            cancel: cancel.clone(),
-        });
-        Some(Fetch { id, cancel })
+        let (attempt, fetch) = Attempt::pair(self.last_id);
+        slot.attempt = Some(attempt);
+        self.busy = Some(fetch.id);
+        Some(fetch)
     }
 
-    /// Completion must be sent even on cancellation or failure. Cancelling
-    /// never frees the worker slot until its matching completion arrives.
-    pub fn complete(&mut self, id: u64, ready: Option<T>) {
-        if !self.busy.as_ref().is_some_and(|fetch| fetch.id == id) {
-            return;
-        }
-        let fetch = self.busy.take().unwrap();
-        if !fetch.cancel.load(Ordering::Acquire)
-            && let Some(slot) = &mut self.reserved
-            && slot.fetch_id == Some(id)
-        {
-            slot.ready = ready;
+    pub fn complete(&mut self, id: u64) {
+        if self.busy == Some(id) {
+            self.busy = None;
         }
     }
 
-    /// The automatic transition consumes the choice, never waits for I/O,
-    /// and cancels pending speculation before foreground playback starts.
-    pub fn take(&mut self, key: &K) -> Option<(usize, Option<T>)> {
-        let slot = self.reserved.take();
-        self.clear();
-        slot.filter(|slot| &slot.key == key)
-            .map(|slot| (slot.next_index, slot.ready))
+    pub fn take(&mut self, key: &K) -> Option<(usize, Option<Attempt<T>>)> {
+        self.reserved
+            .take()
+            .filter(|slot| &slot.key == key)
+            .map(|slot| (slot.next_index, slot.attempt))
+    }
+
+    pub fn take_for(&mut self, key: &K, index: usize) -> Option<Attempt<T>> {
+        if self.next_index(key) != Some(index) {
+            return None;
+        }
+        self.take(key)?.1
     }
 
     pub fn clear(&mut self) {
-        if let Some(fetch) = &self.busy {
-            fetch.cancel.store(true, Ordering::Release);
-        }
         self.reserved = None;
-    }
-}
-
-impl<K, T> Drop for Prefetch<K, T> {
-    fn drop(&mut self) {
-        if let Some(fetch) = &self.busy {
-            fetch.cancel.store(true, Ordering::Release);
-        }
     }
 }
 
@@ -125,74 +174,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shuffle_choice_is_stable_and_prepared_value_is_consumed_once() {
-        let mut p = Prefetch::default();
-        p.reserve(42, 7);
-        p.reserve(42, 2);
-        let f = p.begin(&42).unwrap();
-        p.complete(f.id, Some("audio"));
-        assert!(p.begin(&42).is_none());
-        assert_eq!(p.take(&42), Some((7, Some("audio"))));
-        assert!(p.take(&42).is_none());
-        assert!(!f.cancel.load(Ordering::Acquire));
+    fn matching_track_takes_over_an_in_flight_request_without_cancelling_it() {
+        let mut prefetch = Prefetch::default();
+        prefetch.reserve(42, 7);
+        prefetch.reserve(42, 2);
+        let fetch = prefetch.begin(&42).unwrap();
+        let cancel = fetch.cancel.clone();
+        let attempt = prefetch.take_for(&42, 7).unwrap();
+        prefetch.clear();
+        assert!(!cancel.load(Ordering::Acquire));
+        fetch.finish(Ok("audio"));
+        assert_eq!(
+            attempt
+                .wait(&AtomicBool::new(false), Duration::from_secs(1))
+                .unwrap(),
+            "audio"
+        );
+        assert!(!cancel.load(Ordering::Acquire));
     }
 
     #[test]
-    fn play_next_does_not_wait_when_the_download_is_not_ready() {
-        let mut p = Prefetch::<_, ()>::default();
-        p.reserve(1, 3);
-        let f = p.begin(&1).unwrap();
-        assert_eq!(p.take(&1), Some((3, None)));
-        assert!(f.cancel.load(Ordering::Acquire));
-        p.reserve(2, 4);
-        assert!(p.begin(&2).is_none());
-        p.complete(f.id, Some(()));
-        assert!(p.begin(&2).is_some());
-    }
-
-    #[test]
-    fn late_duplicate_completion_cannot_clear_or_replace_new_work() {
-        let mut p = Prefetch::default();
-        p.reserve(1, 3);
-        let old = p.begin(&1).unwrap();
-        p.reserve(2, 4);
+    fn different_track_cancels_speculation_and_stale_completion_cannot_release_a_new_worker() {
+        let mut prefetch = Prefetch::<_, ()>::default();
+        prefetch.reserve(1, 3);
+        let old = prefetch.begin(&1).unwrap();
+        assert!(prefetch.take_for(&1, 4).is_none());
+        prefetch.reserve(2, 4);
         assert!(old.cancel.load(Ordering::Acquire));
-        assert!(p.begin(&2).is_none());
-        p.complete(old.id, Some(10));
-        let new = p.begin(&2).unwrap();
-        p.complete(old.id, Some(20));
-        assert!(!new.cancel.load(Ordering::Acquire));
-        p.complete(new.id, Some(30));
-        assert_eq!(p.take(&2), Some((4, Some(30))));
+        assert!(prefetch.begin(&2).is_none());
+        prefetch.complete(old.id);
+        let new = prefetch.begin(&2).unwrap();
+        prefetch.complete(old.id);
+        prefetch.reserve(3, 5);
+        assert!(prefetch.begin(&3).is_none());
+        prefetch.complete(new.id);
+        assert!(prefetch.begin(&3).is_some());
     }
 
     #[test]
-    fn switching_context_drops_a_completed_payload_without_reuse() {
-        let mut p = Prefetch::default();
-        p.reserve(("playlist-a", 1, "high"), 5);
-        let f = p.begin(&("playlist-a", 1, "high")).unwrap();
-        p.complete(f.id, Some(8));
-        assert!(p.take(&("playlist-b", 1, "high")).is_none());
-        assert!(!p.is_reserved(&("playlist-a", 1, "high")));
+    fn no_response_cancels_the_attempt() {
+        let (attempt, fetch) = Attempt::<()>::pair(1);
+        let result = attempt.wait(&AtomicBool::new(false), Duration::from_millis(20));
+        assert!(matches!(result, Err(AudioError::TimedOut)));
+        assert!(fetch.cancel.load(Ordering::Acquire));
     }
 
     #[test]
-    fn failed_fetch_is_not_retried_every_tick() {
-        let mut p = Prefetch::<_, ()>::default();
-        p.reserve("key", 4);
-        let f = p.begin(&"key").unwrap();
-        p.complete(f.id, None);
-        assert!(p.begin(&"key").is_none());
-        assert_eq!(p.take(&"key"), Some((4, None)));
-    }
+    fn failed_prefetch_is_delivered_once_and_does_not_restart_each_tick() {
+        let mut prefetch = Prefetch::<_, ()>::default();
+        prefetch.reserve(1, 3);
+        let fetch = prefetch.begin(&1).unwrap();
+        let id = fetch.id;
+        fetch.finish(Err(AudioError::Unavailable));
+        prefetch.complete(id);
+        assert!(prefetch.begin(&1).is_none());
 
-    #[test]
-    fn source_drop_cancels_waiting_network_worker() {
-        let mut p = Prefetch::<_, ()>::default();
-        p.reserve(7, 4);
-        assert!(p.begin(&8).is_none());
-        let f = p.begin(&7).unwrap();
-        drop(p);
-        assert!(f.cancel.load(Ordering::Acquire));
+        let attempt = prefetch.take_for(&1, 3).unwrap();
+        let result = attempt.wait(&AtomicBool::new(false), Duration::from_secs(1));
+        assert!(matches!(result, Err(AudioError::Unavailable)));
+        assert!(prefetch.take_for(&1, 3).is_none());
     }
 }

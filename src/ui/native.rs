@@ -1460,6 +1460,7 @@ impl Native {
             state.artist = track.map_or_else(String::new, |track| track.artist.clone());
             state.provider = track.map_or_else(String::new, |track| match track.origin {
                 Origin::Local(_) => "本地音频".into(),
+                Origin::Authorized(_) => "授权曲库".into(),
                 _ => "网易云音乐".into(),
             });
         });
@@ -1483,7 +1484,9 @@ impl Native {
         );
         EnableWindow(
             self.button(LYRICS_ADD),
-            i32::from(track.is_some_and(|track| matches!(track.origin, Origin::NetEase(_)))),
+            i32::from(track.is_some_and(|track| {
+                matches!(track.origin, Origin::NetEase(_) | Origin::Authorized(_))
+            })),
         );
         for id in [PREVIOUS, NEXT] {
             EnableWindow(self.button(id), i32::from(track.is_some()));
@@ -1863,12 +1866,36 @@ impl Native {
         }
     }
 
+    pub unsafe fn pick_lx_script(&self) -> Option<PathBuf> {
+        use windows_sys::Win32::UI::Controls::Dialogs::*;
+        let mut buffer = vec![0u16; 32_768];
+        let filter = wide("LX 自定义源 JS\0*.js\0");
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: settings::dialog_owner(self.window),
+            lpstrFilter: filter.as_ptr(),
+            nFilterIndex: 1,
+            lpstrFile: buffer.as_mut_ptr(),
+            nMaxFile: buffer.len() as u32,
+            lpstrTitle: windows_sys::w!("选择有授权的 LX 自定义源"),
+            Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST,
+            ..zeroed()
+        };
+        if GetOpenFileNameW(&mut dialog) == 0 {
+            return None;
+        }
+        let len = buffer.iter().position(|&c| c == 0)?;
+        Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
+    }
     pub unsafe fn pick_folder(&self) -> Option<PathBuf> {
+        self.pick_directory(windows_sys::w!("选择要扫描的音乐文件夹"))
+    }
+    pub unsafe fn pick_directory(&self, title: *const u16) -> Option<PathBuf> {
         let mut name = [0u16; 260];
         let dialog = BROWSEINFOW {
-            hwndOwner: self.window,
+            hwndOwner: settings::dialog_owner(self.window),
             pszDisplayName: name.as_mut_ptr(),
-            lpszTitle: windows_sys::w!("选择要扫描的音乐文件夹"),
+            lpszTitle: title,
             ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
             ..zeroed()
         };
