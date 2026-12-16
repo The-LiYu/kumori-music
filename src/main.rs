@@ -5,14 +5,22 @@
 
 mod covers;
 mod lan_adapters;
-mod lan_bind;
 mod lan_room;
 mod lan_sync;
 mod lastfm;
 mod music;
 mod netease;
+mod port_split;
 mod ui;
 
 fn main() {
-    ui::run();
+    let mut args = std::env::args_os().skip(1);
+    if matches!(
+        (args.next(), args.next()),
+        (Some(mode), None) if mode == "--port-splitter"
+    ) {
+        ui::run_port_splitter();
+    } else {
+        ui::run();
+    }
 }

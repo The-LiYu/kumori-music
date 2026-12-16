@@ -1,8 +1,12 @@
 mod auth_state;
+mod forward_port;
+mod lan_badge_state;
 mod lan_playback;
 mod lan_room;
+mod listen_icon_vector;
 mod media_keys;
 mod native;
+mod port_split_window;
 mod prefetch;
 mod search;
 mod video;
@@ -65,7 +69,6 @@ const ONLINE_FEEDS: [Feed; 3] = [Feed::LikedAlbums, Feed::LikedArtists, Feed::Li
 const POPUP_CREATE_PLAYLIST: i32 = POPUP_ONLINE_FIRST + ONLINE_FEEDS.len() as i32;
 const POPUP_DETAIL_LAST: i32 = POPUP_DETAIL_FIRST + 3;
 const POPUP_HEART_MODE: i32 = 420;
-const POPUP_LAN_ROOM: i32 = 421;
 
 const LOCAL: i32 = 110;
 const NETEASE: i32 = 111;
@@ -265,7 +268,7 @@ enum Work {
     Prefetched(u64, Option<music::Prepared>),
     LanMetadata(u64, Track),
     LanQueueBatch(u64, Vec<Track>),
-    LanRouterIp(u64, Option<std::net::Ipv4Addr>),
+    LanRequestTitle(u64, u64, Option<String>),
     Lyrics(u64, Vec<LyricLine>),
     Qr(u64, music::Result<(String, qrcode::QrCode)>),
     QrState(u64, music::Result<QrCheck>),
@@ -2700,7 +2703,9 @@ impl App {
                     page_transition::content_ready(self.ui.window);
                 }
                 Work::LanQueueBatch(epoch, tracks) => self.lan_queue_details(epoch, tracks),
-                Work::LanRouterIp(epoch, ip) => self.lan_router_ip_ready(epoch, ip),
+                Work::LanRequestTitle(room, song, title) => {
+                    self.lan_request_title(room, song, title)
+                }
                 Work::Prefetched(id, ready) => self.prefetch.complete(id, ready),
                 Work::LanMetadata(generation, track) if generation == self.generation => {
                     if let Some(index) = self.queue.index
@@ -3201,7 +3206,12 @@ impl App {
                 self.online_command(command);
             }
             POPUP_HEART_MODE if self.screen == View::Library => self.start_intelligence(),
-            POPUP_LAN_ROOM => self.lan_window(),
+            LISTEN_ROOM => self.lan_window(),
+            LISTEN_ACCEPT | LISTEN_DENY | LISTEN_DISMISS => {
+                if let Some((review, approve)) = self.ui.take_listen_decision() {
+                    self.lan_badge_decide(review, approve);
+                }
+            }
             POPUP_DETAIL_FIRST..=POPUP_DETAIL_LAST => {
                 self.detail_menu_action(id - POPUP_DETAIL_FIRST)
             }
@@ -3829,7 +3839,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         wp as i32, ACCOUNT | SETTINGS | AUTH_LOGOUT | TRAY_QUIT | NAV_BACK | NAV_FORWARD
                             | POPUP_ONLINE_FIRST..=POPUP_CREATE_PLAYLIST
                             | POPUP_DETAIL_FIRST..=POPUP_DETAIL_LAST
-                            | POPUP_HEART_MODE | POPUP_LAN_ROOM
+                            | POPUP_HEART_MODE | LISTEN_ACCEPT | LISTEN_DENY | LISTEN_DISMISS
                     ) =>
             {
                 app.command(wp as i32)
@@ -4155,6 +4165,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         Some(0)
     });
     handled.unwrap_or_else(|| DefWindowProcW(hwnd, message, wp, lp))
+}
+
+pub fn run_port_splitter() {
+    port_split_window::run();
 }
 
 pub fn run() {

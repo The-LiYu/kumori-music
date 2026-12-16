@@ -6,7 +6,9 @@
 
 **一款用 Rust 和 Win32 写的 Windows 音乐播放器。** 在一个窗口里听本地音乐、浏览网易云歌单、看同步歌词。下载一个 EXE 即可运行，不用安装 Electron、WebView2 或 Node.js。
 
-**[下载 Windows x64 EXE](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.12/Kumori-Music-v0.1.12-Windows-x64.exe)** · [发布页与校验值](https://github.com/TheFlyFly/kumori-music/releases/tag/v0.1.12) · [源码 ZIP](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.12/Kumori-Music-v0.1.12-Source.zip) · [更新记录](CHANGELOG.md)
+**[下载 Windows x64 EXE](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.16/Kumori-Music-v0.1.16-Windows-x64.exe)** · [发布页与校验值](https://github.com/TheFlyFly/kumori-music/releases/tag/v0.1.16) · [源码 ZIP](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.16/Kumori-Music-v0.1.16-Source.zip) · [更新记录](CHANGELOG.md)
+
+v0.1.16 新增可选「端口分流」，并合入统一入房、虚拟组网自动端口和一起听通知。[本次更新](CHANGELOG.md#v0116--2026-12-16)
 
 ![Kumori Music v0.1.8 深色首页，显示两排演示歌单，以及底部封面、进度和音量控件](docs/media/home.png)
 
@@ -29,7 +31,9 @@
 
 ## 一起听
 
-从「更多 → 一起听」开房。默认使用同一局域网；需要异地时，选择「异地联机」，使用已有的虚拟组网或 TCP 转发。本机监听地址右侧的 ▼ 有 **本机 IP** 和 **Sakura 配置** 两项：前者用于路由器转发，后者用于同机 Sakura/frpc 的 `127.0.0.1`。菜单只填 IP，不改已有的有效监听端口或对外入口。没有唯一合适的内网 IP 就手填。详见[异地连接指南](docs/REMOTE.zh-CN.md)。
+点击右下角「定位当前歌曲」上方的耳机图标来开房。房主可在耳机旁接受或拒绝点歌；关闭点歌提示不会取消申请。聊天收到别人的新消息而未读时，耳机右上角显示红点。加入房间只要粘贴完整邀请，不用切换开房方式。开房默认使用同一局域网；需要异地时，选择「异地联机」，使用已有的虚拟组网或 TCP 转发。虚拟组网可只填虚拟 IPv4，Kumori 会用系统分配的端口生成完整邀请；也可手填端口。TCP 转发请在本机监听地址填真实映射目标，对外入口填转发工具给出的公网地址。公网端口只提供可选的同端口建议，不代表实际本地端口，也不会覆盖手填值。使用别人搭好的隧道时，请向搭建者索取公网 IP 或域名和端口，并确认隧道已经指向能到达开房电脑的目标。详见[异地连接指南](docs/REMOTE.zh-CN.md)。
+
+**[端口分流](docs/PORT-SPLIT.zh-CN.md)** 可选且默认关闭。保留一个已有 Sakura 公网 TCP 入口，把「一起听」和 Minecraft Java 的连接发往同一台电脑上的两个本机端口。分流器由同一 EXE 单独运行，不是通用代理，不会自动改隧道，也不支持基岩版 UDP 或跨电脑后端。
 
 - **房间加密**：参与者与开房电脑上的房间服务之间用 Noise 认证加密。开房电脑负责解密并转发，所以不是房间成员之间的群组端到端加密。即使转让房主，连接服务仍在最初开房的电脑。中间的纯 TCP 转发可观察地址、包长和时序；完整邀请含入房密钥，请私下分享。
 - **不传歌曲或登录凭据**：各电脑按自己的网易云账号和权限取得音源。绿字 `ms` 是到当前房主的网络往返延迟，不是扬声器出声差。
@@ -88,7 +92,7 @@ cargo build --release --locked
 
 ## 功能核对
 
-- v0.1.8 的 Windows 自动化测试覆盖封面展开与返回、歌词跟随、设备路由、均衡器、扫码状态和关于页。演示不等于已验证每种显卡、显示器或专业声卡。
+- Windows 自动化测试覆盖封面过渡、歌词、设备路由、均衡器、扫码、房间同步与分流。分流测试在隔离回环上使用 Java 状态协议样例和加密一起听客户端，没有使用真实 Sakura 隧道或进行实机游戏联测。界面演示不代表所有显卡、显示器或专业声卡的实际表现。
 - 网易云登录、VIP 音源、云盘及在线歌单编辑受服务和账号权限影响；Last.fm 同步需要自己的 API Key 与 Shared Secret。
 - 未迁移 UnblockNeteaseMusic 备用音源、Discord Rich Presence 和上游的全部分类及设置项。
 

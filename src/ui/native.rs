@@ -10,10 +10,15 @@ pub(super) mod cover_motion;
 mod cover_pixels;
 #[path = "cover_transition.rs"]
 pub(super) mod cover_transition;
+#[path = "listen_notice.rs"]
+mod listen_notice;
 #[path = "lyric_follow.rs"]
 pub(super) mod lyric_follow;
 #[path = "lyrics_transition.rs"]
 pub(super) mod lyrics_transition;
+pub(super) use listen_notice::{
+    LISTEN_ACCEPT, LISTEN_DENY, LISTEN_DISMISS, LISTEN_ROOM, ListenRequestNotice,
+};
 #[path = "page_transition.rs"]
 pub(super) mod page_transition;
 #[path = "pages.rs"]
@@ -242,6 +247,7 @@ pub struct Native {
     password: HWND,
     code: HWND,
     buttons: Vec<(i32, HWND)>,
+    listen_card: HWND,
     show_lyrics: bool,
     pub(super) fullscreen: Option<(u32, WINDOWPLACEMENT)>,
 }
@@ -357,6 +363,7 @@ impl Native {
             (SETTINGS, "设置"),
             (LYRICS, "打开歌词"),
             (LYRICS_EXPAND, "全屏 / 退出全屏"),
+            (LISTEN_ROOM, "一起听"),
             (LOCATE_TRACK, "定位当前歌曲"),
             (LYRICS_ADD, "添加到歌单"),
             (DETAIL_PLAY, "播放歌单"),
@@ -404,6 +411,7 @@ impl Native {
             password,
             code,
             buttons,
+            listen_card: listen_notice::create(window, instance),
             show_lyrics: false,
             fullscreen: None,
         };
@@ -447,20 +455,25 @@ impl Native {
             null(),
         );
         if !tooltip.is_null() {
-            let tool = TTTOOLINFOW {
-                cbSize: size_of::<TTTOOLINFOW>() as u32,
-                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
-                hwnd: window,
-                uId: ui.button(LOCATE_TRACK) as usize,
-                lpszText: windows_sys::w!("定位当前歌曲").cast_mut(),
-                ..zeroed()
-            };
-            SendMessageW(
-                tooltip,
-                TTM_ADDTOOLW,
-                0,
-                (&tool as *const TTTOOLINFOW) as LPARAM,
-            );
+            for (id, title) in [
+                (LOCATE_TRACK, windows_sys::w!("定位当前歌曲")),
+                (LISTEN_ROOM, windows_sys::w!("一起听")),
+            ] {
+                let tool = TTTOOLINFOW {
+                    cbSize: size_of::<TTTOOLINFOW>() as u32,
+                    uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                    hwnd: window,
+                    uId: ui.button(id) as usize,
+                    lpszText: title.cast_mut(),
+                    ..zeroed()
+                };
+                SendMessageW(
+                    tooltip,
+                    TTM_ADDTOOLW,
+                    0,
+                    (&tool as *const TTTOOLINFOW) as LPARAM,
+                );
+            }
         }
         ui.audio_sign_in(false);
         ui.clear_query();
@@ -809,13 +822,15 @@ impl Native {
         button(SHUFFLE, right - 208, footer + 13, 31, 38);
         let locate_size = 42;
         let locate_x = right + (width - right - locate_size) / 2;
+        let locate_y = footer - 63;
         button(
-            LOCATE_TRACK,
+            LISTEN_ROOM,
             locate_x,
-            footer - 63,
+            listen_notice::anchor_y(locate_y),
             locate_size,
             locate_size,
         );
+        button(LOCATE_TRACK, locate_x, locate_y, locate_size, locate_size);
         show_button(
             LOCATE_TRACK,
             !self.show_lyrics && VISUAL.with_borrow(|state| !state.provider.is_empty()),
@@ -890,6 +905,7 @@ impl Native {
             show(hwnd, form && method == LoginMethod::Phone);
         }
         show_button(AUTH_LOGOUT, account && connected);
+        listen_notice::layout(self.listen_card, self.button(LISTEN_ROOM), client, dpi);
         self.repaint_layout(false);
     }
 
@@ -1481,6 +1497,20 @@ impl Native {
         InvalidateRect(self.window, null(), 0);
     }
 
+    pub(super) unsafe fn set_listen_notice(
+        &self,
+        unread: bool,
+        request: Option<&ListenRequestNotice>,
+    ) {
+        listen_notice::set(self.listen_card, self.button(LISTEN_ROOM), unread, request);
+    }
+
+    pub(super) fn take_listen_decision(
+        &self,
+    ) -> Option<(super::lan_badge_state::Review, Option<bool>)> {
+        listen_notice::take(self.listen_card)
+    }
+
     pub(super) unsafe fn host_rtt(&self, milliseconds: Option<u64>) {
         let milliseconds = milliseconds.filter(|ms| (1..=9999).contains(ms));
         let rect = VISUAL.with_borrow_mut(|state| {
@@ -1922,7 +1952,6 @@ impl Native {
         heart_mode.divider = true;
         items.push(heart_mode);
         items.push(Item::new(POPUP_CREATE_PLAYLIST, "新建歌单…", "\u{e710}"));
-        items.push(Item::new(POPUP_LAN_ROOM, "一起听", "\u{e716}"));
         account_menu::open(
             self.window,
             self.button(ONLINE_MENU),
@@ -2589,7 +2618,10 @@ unsafe fn button_focus(hdc: HDC, draw: &DRAWITEMSTRUCT, dpi: i32) {
     let brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
     let pen = CreatePen(PS_SOLID, (2 * dpi / 96).max(1), themed(ACCENT));
     let previous = SelectObject(hdc, pen);
-    let radius = if matches!(GetDlgCtrlID(draw.hwndItem), PROFILE | LOCATE_TRACK) {
+    let radius = if matches!(
+        GetDlgCtrlID(draw.hwndItem),
+        PROFILE | LOCATE_TRACK | LISTEN_ROOM
+    ) {
         rect.right - rect.left
     } else {
         9 * dpi / 96
@@ -2852,6 +2884,10 @@ unsafe fn draw_mark(hdc: HDC, x: i32, y: i32, size: i32, dpi: i32, mark: &str, c
 }
 
 unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: i32) -> bool {
+    if id == LISTEN_ROOM {
+        listen_notice::draw_anchor(hdc, draw, state);
+        return true;
+    }
     if id == LOCATE_TRACK {
         let rect = draw.rcItem;
         let p = |n: i32| (n * state.dpi / 96).max(1);

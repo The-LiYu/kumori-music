@@ -39,6 +39,22 @@ const PROBE_PERIOD: u64 = 1200;
 const PROBE_TIMEOUT: u64 = 3000;
 const PROBE_FRESH: u64 = 4000;
 const REMOTE_LABEL: &str = "KUMORI-REMOTE/1";
+const SPLIT_LABEL: &str = "KUMORI-SPLIT/1";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RemoteRoute {
+    Direct,
+    Split,
+}
+impl RemoteRoute {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Direct => REMOTE_LABEL,
+            Self::Split => SPLIT_LABEL,
+        }
+    }
+}
+type RemoteAnnouncement = (RemoteRoute, String);
 fn now() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -127,6 +143,10 @@ pub struct RoomView {
     term: u64,
 }
 impl RoomView {
+    pub fn host_epoch(&self) -> Option<u64> {
+        (self.connected && self.role == RoomRole::Host).then_some(self.term)
+    }
+
     fn new(role: RoomRole) -> Self {
         Self {
             role,
@@ -395,8 +415,14 @@ impl RemoteEndpoint {
     fn canonical(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
+    #[cfg(test)]
     fn prologue(&self) -> Vec<u8> {
-        format!("Kumori-Remote-v3\0{REMOTE_LABEL}\0{}", self.canonical()).into_bytes()
+        self.prologue_for(RemoteRoute::Direct)
+    }
+    fn prologue_for(&self, route: RemoteRoute) -> Vec<u8> {
+        // Direct uses its original bytes exactly. The distinct route label is
+        // authenticated in the unchanged Noise handshake along with the endpoint.
+        format!("Kumori-Remote-v3\0{}\0{}", route.label(), self.canonical()).into_bytes()
     }
     fn resolve(&self, stop: &AtomicBool) -> Result<Vec<SocketAddrV4>, String> {
         if let Ok(ip) = self.host.parse::<Ipv4Addr>() {
@@ -539,8 +565,67 @@ impl RoomKey {
             .map_err(|_| ioerr())
     }
 }
+/// The explicit transport encoded by a copied invitation. Virtual-network
+/// and forwarded rooms deliberately share the same remote format and handshake.
+///
+/// Do not derive Debug: the invitation contains the room's preshared key.
+pub enum ParsedInvitation<'a> {
+    Lan { addr: SocketAddrV4, code: &'a str },
+    Remote { endpoint: String, code: &'a str },
+    Split { endpoint: String, code: &'a str },
+}
+
+/// Validate a whole clipboard invitation without touching the network. A
+/// missing or unsupported mode never falls back to another transport.
+pub fn parse_invitation(raw: &str) -> Result<ParsedInvitation<'_>, String> {
+    const FORMAT: &str = "请粘贴房主复制的完整房间邀请，不能只填邀请码。";
+    const BAD_CODE: &str = "邀请码不完整或有误，请重新向房主复制整条邀请。";
+    // An IPv4 or DNS invitation contains at most about 410 ASCII bytes.
+    // Leave ample room for spaces or newlines added by a messenger.
+    if raw.len() > 1024 {
+        return Err(FORMAT.into());
+    }
+    let mut fields = raw.split_whitespace();
+    let label = fields.next().ok_or(FORMAT)?;
+    if matches!(label, REMOTE_LABEL | SPLIT_LABEL) {
+        let endpoint = fields.next().ok_or(FORMAT)?;
+        let code = fields.next().ok_or(FORMAT)?;
+        if fields.next().is_some() {
+            return Err(FORMAT.into());
+        }
+        if !valid_code(code) {
+            return Err(BAD_CODE.into());
+        }
+        let endpoint = RemoteEndpoint::parse(endpoint)?.canonical();
+        return Ok(if label == SPLIT_LABEL {
+            ParsedInvitation::Split { endpoint, code }
+        } else {
+            ParsedInvitation::Remote { endpoint, code }
+        });
+    }
+    if label.starts_with("KUMORI-") {
+        return Err("不支持这条房间邀请的格式，请核对双方 Kumori 版本。".into());
+    }
+    let code = fields.next().ok_or(FORMAT)?;
+    if fields.next().is_some() {
+        return Err(FORMAT.into());
+    }
+    if !valid_code(code) {
+        return Err(BAD_CODE.into());
+    }
+    let addr = label
+        .parse::<SocketAddrV4>()
+        .ok()
+        .filter(|addr| addr.port() != 0 && private(*addr.ip()))
+        .ok_or("这不是有效的局域网邀请。异地房间请让房主复制完整邀请。")?;
+    Ok(ParsedInvitation::Lan { addr, code })
+}
+
+fn valid_code(code: &str) -> bool {
+    code.len() == 128 && code.bytes().all(|b| b.is_ascii_hexdigit())
+}
 fn parse_code(code: &str) -> io::Result<[u8; 64]> {
-    if code.len() != 128 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !valid_code(code) {
         return Err(ioerr());
     }
     let mut key = [0; 64];
@@ -563,7 +648,8 @@ pub struct LanSession {
     view: Arc<Mutex<RoomView>>,
     stop: Arc<AtomicBool>,
     invite: Ticket,
-    remote_endpoint: Option<String>,
+    remote_endpoint: Option<RemoteAnnouncement>,
+    bound_addr: Option<SocketAddrV4>,
 }
 impl LanSession {
     pub fn host(bind: Ipv4Addr, port: u16, nick: &str) -> Result<Self, String> {
@@ -572,7 +658,7 @@ impl LanSession {
             .into_iter()
             .find(|p| p.ip == bind)
             .ok_or("请选择本机同一局域网内有效的私有 IPv4 地址。")?;
-        Self::listen(bind, port, nick, Access::Lan(prefix), None)
+        Self::listen(bind, port, nick, |_| (Access::Lan(prefix), None))
     }
     pub fn host_remote(
         bind: Ipv4Addr,
@@ -585,18 +671,64 @@ impl LanSession {
         if !remote_local(bind) || (port == 0 && !cfg!(test)) {
             return Err("请指定本机启用的网卡 IPv4 和端口；同机 TCP 转发可监听 127.0.0.1。".into());
         }
-        let access = Access::Remote {
-            local: bind,
-            prologue: endpoint.prologue(),
-        };
-        Self::listen(bind, port, nick, access, Some(endpoint.canonical()))
+        Self::listen(bind, port, nick, |_| {
+            Self::remote_listener_parameters(bind, endpoint, RemoteRoute::Direct)
+        })
+    }
+
+    /// The backend of the optional local splitter is only on loopback.
+    /// Its invitation advertises the public entry and authenticates the split
+    /// route, not the local backend address. Starting a room never starts a splitter.
+    pub fn host_split(
+        bind: Ipv4Addr,
+        port: u16,
+        endpoint: &str,
+        nick: &str,
+    ) -> Result<Self, String> {
+        let nick = nickname(nick)?;
+        let endpoint = RemoteEndpoint::parse(endpoint)?;
+        if bind != Ipv4Addr::LOCALHOST || (port == 0 && !cfg!(test)) {
+            return Err("端口分流的一起听后端须为 127.0.0.1 和有效的本机端口。".into());
+        }
+        Self::listen(bind, port, nick, |_| {
+            Self::remote_listener_parameters(bind, endpoint, RemoteRoute::Split)
+        })
+    }
+
+    /// Host over an actively assigned virtual-network IPv4. Zero asks the OS
+    /// for a port on the room's final listener; no probe/rebind race and no scan.
+    pub fn host_virtual(bind: Ipv4Addr, port: u16, nick: &str) -> Result<Self, String> {
+        let nick = nickname(nick)?;
+        if !remote_target(bind, false) || !remote_local(bind) {
+            return Err("请输入本机已启用的虚拟网卡 IPv4，不能使用回环或空地址。".into());
+        }
+        Self::listen(bind, port, nick, |addr| {
+            let endpoint = RemoteEndpoint {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+            };
+            Self::remote_listener_parameters(*addr.ip(), endpoint, RemoteRoute::Direct)
+        })
+    }
+
+    fn remote_listener_parameters(
+        local: Ipv4Addr,
+        endpoint: RemoteEndpoint,
+        route: RemoteRoute,
+    ) -> (Access, Option<RemoteAnnouncement>) {
+        (
+            Access::Remote {
+                local,
+                prologue: endpoint.prologue_for(route),
+            },
+            Some((route, endpoint.canonical())),
+        )
     }
     fn listen(
         bind: Ipv4Addr,
         port: u16,
         nick: String,
-        access: Access,
-        remote_endpoint: Option<String>,
+        parameters: impl FnOnce(SocketAddrV4) -> (Access, Option<RemoteAnnouncement>),
     ) -> Result<Self, String> {
         let listener =
             TcpListener::bind((bind, port)).map_err(|_| "无法监听所选本机地址和端口。")?;
@@ -607,20 +739,34 @@ impl LanSession {
         else {
             return Err("房间必须使用 IPv4。".into());
         };
+        // Derive the remote handshake endpoint from the address of this
+        // reserved listener, not from the user's tentative port (which may be 0).
+        let (access, remote_endpoint) = parameters(addr);
         let keys = RoomKey::fresh().map_err(|_| "无法生成安全邀请码。")?;
         let ticket = Some((addr, keys.invite(), keys.expires));
-        Self::spawn(RoomRole::Host, ticket, remote_endpoint, move |ctx| {
+        let mut session = Self::spawn(RoomRole::Host, ticket, remote_endpoint, move |ctx| {
             Room::new(nick, keys).run(listener, access, &ctx)
-        })
+        })?;
+        session.bound_addr = Some(addr);
+        Ok(session)
     }
     pub fn join_remote(endpoint: &str, code: &str, nick: &str) -> Result<Self, String> {
+        Self::join_remote_for(endpoint, code, nick, RemoteRoute::Direct)
+    }
+
+    fn join_remote_for(
+        endpoint: &str,
+        code: &str,
+        nick: &str,
+        route: RemoteRoute,
+    ) -> Result<Self, String> {
         let nick = nickname(nick)?;
         let endpoint = RemoteEndpoint::parse(endpoint)?;
         let code = parse_code(code.trim()).map_err(|_| "请复制完整的异地加密邀请。")?;
         Self::spawn(
             RoomRole::Guest,
             None,
-            Some(endpoint.canonical()),
+            Some((route, endpoint.canonical())),
             move |ctx| {
                 let targets = endpoint.resolve(&ctx.stop)?;
                 let budget = Instant::now() + Duration::from_secs(8);
@@ -636,7 +782,7 @@ impl LanSession {
                     }
                     // Dial only the numeric address we validated. Never resolve
                     // the name again between checking it and opening this stream.
-                    if let Ok(stream) = TcpStream::connect_timeout(&address.into(), timeout) {
+                    if let Ok(mut stream) = TcpStream::connect_timeout(&address.into(), timeout) {
                         if ctx.stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
@@ -648,16 +794,43 @@ impl LanSession {
                         if !remote_local(*local.ip()) {
                             return Err("异地连接的本机网卡已不可用。".into());
                         }
+                        if route == RemoteRoute::Split {
+                            // This is only a public route marker. The host
+                            // still verifies the invitation through Noise.
+                            stream
+                                .set_write_timeout(Some(Duration::from_secs(2)))
+                                .and_then(|()| stream.write_all(crate::port_split::KUMORI_PREFACE))
+                                .and_then(|()| stream.set_write_timeout(None))
+                                .map_err(|_| "无法向端口分流入口发送连接标记。")?;
+                        }
                         let access = Access::Remote {
                             local: *local.ip(),
-                            prologue: endpoint.prologue(),
+                            prologue: endpoint.prologue_for(route),
                         };
                         return guest(stream, address, access, code, nick, &ctx);
                     }
                 }
-                Err("无法连接异地房间，请核对虚拟网络或 TCP 转发入口是否可达。".into())
+                Err(match route {
+                    RemoteRoute::Direct => {
+                        "无法连接异地房间，请核对虚拟网络或 TCP 转发入口是否可达。"
+                    }
+                    RemoteRoute::Split => {
+                        "无法连接端口分流入口，请确认房主已启动端口分流并核对转发目标。"
+                    }
+                }
+                .into())
             },
         )
+    }
+    /// The only join entry point the UI needs. No UI mode is read here.
+    pub fn join_invitation(raw: &str, nick: &str) -> Result<Self, String> {
+        match parse_invitation(raw)? {
+            ParsedInvitation::Lan { addr, code } => Self::join(addr, code, nick),
+            ParsedInvitation::Remote { endpoint, code } => Self::join_remote(&endpoint, code, nick),
+            ParsedInvitation::Split { endpoint, code } => {
+                Self::join_remote_for(&endpoint, code, nick, RemoteRoute::Split)
+            }
+        }
     }
     pub fn join(address: SocketAddrV4, code: &str, nick: &str) -> Result<Self, String> {
         let nick = nickname(nick)?;
@@ -686,7 +859,7 @@ impl LanSession {
     fn spawn(
         role: RoomRole,
         ticket: Option<(SocketAddrV4, String, u64)>,
-        remote_endpoint: Option<String>,
+        remote_endpoint: Option<RemoteAnnouncement>,
         f: impl FnOnce(Worker) -> Result<(), String> + Send + 'static,
     ) -> Result<Self, String> {
         let view = Arc::new(Mutex::new(RoomView::new(role)));
@@ -717,7 +890,13 @@ impl LanSession {
             stop,
             invite,
             remote_endpoint,
+            bound_addr: None,
         })
+    }
+    /// The creator's OS-assigned listening address, available before the
+    /// worker's first room snapshot. Guests never expose a listening address.
+    pub fn bound_addr(&self) -> Option<SocketAddrV4> {
+        self.bound_addr
     }
     pub fn is_remote(&self) -> bool {
         self.remote_endpoint.is_some()
@@ -728,7 +907,7 @@ impl LanSession {
             .ok()?
             .as_ref()
             .map(|(addr, code, _)| match &self.remote_endpoint {
-                Some(endpoint) => format!("{REMOTE_LABEL} {endpoint} {code}"),
+                Some((route, endpoint)) => format!("{} {endpoint} {code}", route.label()),
                 None => format!("{addr} {code}"),
             })
     }
@@ -762,6 +941,29 @@ impl LanSession {
             .try_send((v.term, action))
             .map_err(|_| "房间已关闭或操作过于频繁。".into())
     }
+    /// Local UI approvals use the authority actually displayed on the button.
+    /// Never retag an old approval with a newer transfer term.
+    pub fn send_review(&self, epoch: u64, request_id: u64, approve: bool) -> Result<(), String> {
+        let v = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        if v.host_epoch() != Some(epoch) {
+            return Err("房主权限已变化，未处理这条点歌申请。".into());
+        }
+        if !v.requests.iter().any(|request| request.id == request_id) {
+            return Err("这条点歌申请已处理或失效。".into());
+        }
+        if approve && v.queue.len() >= MAX_QUEUE {
+            return Err("已批准队列已满，请先播放其中一首。".into());
+        }
+        let action = if approve {
+            LanAction::Approve { request_id }
+        } else {
+            LanAction::Reject { request_id }
+        };
+        self.actions
+            .try_send((epoch, action))
+            .map_err(|_| "房间已关闭或操作过于频繁。".into())
+    }
+
     pub fn view(&self) -> RoomView {
         let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if !v.connected
@@ -1754,10 +1956,104 @@ mod tests {
     }
 
     #[test]
+    fn one_parser_accepts_legacy_lan_virtual_network_and_forwarded_invites() {
+        let pin = "A5".repeat(64);
+        let lan = format!("  192.168.4.15:48370\r\n{pin}  ");
+        match parse_invitation(&lan).ok().unwrap() {
+            ParsedInvitation::Lan { addr, code } => {
+                assert_eq!(addr.to_string(), "192.168.4.15:48370");
+                assert_eq!(code, pin);
+            }
+            _ => panic!("LAN invite routed into another transport"),
+        }
+
+        for (pasted, canonical) in [
+            ("100.85.4.9:48370", "100.85.4.9:48370"),
+            ("192.168.4.15:48370", "192.168.4.15:48370"),
+            (
+                "My-Forwarder.Example.NET:04837",
+                "my-forwarder.example.net:4837",
+            ),
+        ] {
+            let remote = format!("{REMOTE_LABEL}\t{pasted}\u{3000}{pin}\n");
+            match parse_invitation(&remote).ok().unwrap() {
+                ParsedInvitation::Remote { endpoint, code } => {
+                    assert_eq!(endpoint, canonical);
+                    assert_eq!(code, pin);
+                }
+                _ => panic!("direct remote invite routed into another transport"),
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_or_wrong_mode_invites_fail_before_any_join_worker() {
+        let pin = "a5".repeat(64);
+        let bad = [
+            String::new(),
+            pin.clone(),
+            format!("KUMORI-REMOTE/2 10.50.1.3:48370 {pin}"),
+            format!("{REMOTE_LABEL} 10.50.1.3:48370 {pin} extra"),
+            format!("{REMOTE_LABEL} https://example.net:443 {pin}"),
+            format!("{REMOTE_LABEL} EXAMPLE.NET:0 {pin}"),
+            format!("{REMOTE_LABEL} example.net:4837 {}Z", &pin[..127]),
+            format!("{REMOTE_LABEL} example.net:4837 {}", &pin[..126]),
+            format!("100.85.4.9:48370 {pin}"),
+            format!("dispatcher.example.net:4847 {pin}"),
+            format!("192.168.4.15:0 {pin}"),
+            format!("192.168.4.15:48370 {pin} {}", " ".repeat(1024)),
+        ];
+        for raw in bad {
+            assert!(parse_invitation(&raw).is_err());
+            assert!(LanSession::join_invitation(&raw, "no-room-dial").is_err());
+        }
+    }
+
+    #[test]
+    fn virtual_host_auto_ports_remain_bound_and_invites_join_each_room() {
+        let one = LanSession::host_virtual(Ipv4Addr::LOCALHOST, 0, "virtual-one").unwrap();
+        let two = LanSession::host_virtual(Ipv4Addr::LOCALHOST, 0, "virtual-two").unwrap();
+        let a = one.bound_addr().unwrap();
+        let b = two.bound_addr().unwrap();
+        assert_ne!(a.port(), 0);
+        assert_ne!(b.port(), 0);
+        assert_ne!(a, b);
+        assert!(TcpListener::bind(a).is_err());
+        assert!(TcpListener::bind(b).is_err());
+        for (host, addr, nick) in [(&one, a, "peer-one"), (&two, b, "peer-two")] {
+            let invite = host.invitation_text().unwrap();
+            let Some(ParsedInvitation::Remote { endpoint, .. }) = parse_invitation(&invite).ok()
+            else {
+                panic!("virtual invite missing remote mode");
+            };
+            assert_eq!(endpoint, addr.to_string());
+            let guest = LanSession::join_invitation(&invite, nick).unwrap();
+            assert_eq!(guest.bound_addr(), None);
+            wait(|| guest.view().members.len() == 2);
+            assert_eq!(guest.view().members[1].nick, nick);
+            assert!(TcpListener::bind(addr).is_err());
+        }
+    }
+
+    #[test]
+    fn virtual_host_retains_explicit_port_and_does_not_fallback_on_occupied_port() {
+        let fixture = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = fixture.local_addr().unwrap().port();
+        assert!(LanSession::host_virtual(Ipv4Addr::LOCALHOST, port, "blocked").is_err());
+        drop(fixture);
+        let host = LanSession::host_virtual(Ipv4Addr::LOCALHOST, port, "manual").unwrap();
+        assert_eq!(host.bound_addr().unwrap().port(), port);
+        let invite = host.invitation_text().unwrap();
+        assert!(invite.starts_with(&format!("{REMOTE_LABEL} 127.0.0.1:{port} ")));
+        assert!(LanSession::host_virtual(Ipv4Addr::LOCALHOST, port, "still-blocked").is_err());
+        assert!(LanSession::host_virtual(Ipv4Addr::UNSPECIFIED, 0, "no-bind").is_err());
+    }
+
+    #[test]
     fn live_room_two_guests_request_review_queue_clock_seek_and_disconnect() {
         let host = LanSession::host(Ipv4Addr::LOCALHOST, 0, "房主").unwrap();
         let (addr, code) = host.invite().unwrap();
-        let one = LanSession::join(addr, &code, "访客一").unwrap();
+        let one = LanSession::join_invitation(&host.invitation_text().unwrap(), "访客一").unwrap();
         let two = LanSession::join(addr, &code, "访客二").unwrap();
         wait(|| {
             host.view().members.len() == 3
@@ -1852,6 +2148,68 @@ mod tests {
         wait(|| host.view().members.len() == 2 && one.view().members.len() == 2);
         drop(host);
         wait(|| !one.view().connected && one.view().error.is_some());
+    }
+
+    #[test]
+    fn exact_review_cannot_survive_handoff_or_process_two_requests_at_once() {
+        with_host(|creator, address, invite| {
+            let guest = LanSession::join(address, invite, "Guest").unwrap();
+            wait(|| guest.view().connected && creator.view().members.len() == 2);
+            guest.send(LanAction::Request { song_id: 345 }).unwrap();
+            wait(|| creator.view().requests.len() == 1);
+            thread::sleep(Duration::from_millis(520));
+            guest.send(LanAction::Request { song_id: 346 }).unwrap();
+            wait(|| creator.view().requests.len() == 2);
+            let old = creator.view();
+            let epoch = old.host_epoch().unwrap();
+            let a = old.requests.iter().find(|r| r.song_id == 345).unwrap().id;
+            let b = old.requests.iter().find(|r| r.song_id == 346).unwrap().id;
+            let member = guest.view().self_id;
+            assert!(guest.send_review(epoch, a, true).is_err());
+            creator
+                .send(LanAction::Transfer { member_id: member })
+                .unwrap();
+            wait(|| creator.view().host_epoch().is_none() && guest.view().host_epoch().is_some());
+            assert!(creator.send_review(epoch, a, false).is_err());
+            let creator_id = creator.view().self_id;
+            guest
+                .send(LanAction::Transfer {
+                    member_id: creator_id,
+                })
+                .unwrap();
+            wait(|| {
+                creator
+                    .view()
+                    .host_epoch()
+                    .is_some_and(|current| current != epoch)
+            });
+            let current = creator.view().host_epoch().unwrap();
+            assert!(creator.send_review(epoch, a, false).is_err());
+            assert!(creator.send_review(current, b + 50, false).is_err());
+            creator.send_review(current, b, true).unwrap();
+            wait(|| creator.view().queue.iter().any(|r| r.id == b));
+            assert!(creator.send_review(current, b, true).is_err());
+            assert_eq!(
+                creator
+                    .view()
+                    .requests
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<_>>(),
+                vec![a]
+            );
+            creator.send_review(current, a, false).unwrap();
+            wait(|| creator.view().requests.is_empty());
+            assert_eq!(
+                creator
+                    .view()
+                    .queue
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<_>>(),
+                vec![b]
+            );
+        });
     }
 
     fn with_host(test: impl FnOnce(&LanSession, SocketAddrV4, &str)) {
@@ -2347,6 +2705,145 @@ mod tests {
         assert!(room.probes.is_empty());
     }
 
+    #[test]
+    fn split_invitation_and_java_status_share_only_the_fixed_local_ingress() {
+        use crate::port_split::{Config, Service};
+
+        fn put_varint(buf: &mut Vec<u8>, mut n: u32) {
+            loop {
+                let byte = (n & 0x7f) as u8;
+                n >>= 7;
+                buf.push(byte | if n == 0 { 0 } else { 0x80 });
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+
+        fn frame(id: u8, data: &[u8]) -> Vec<u8> {
+            let mut result = Vec::new();
+            put_varint(&mut result, (data.len() + 1) as u32);
+            result.push(id);
+            result.extend_from_slice(data);
+            result
+        }
+
+        // All listeners and clients in this test are owned loopback fixtures.
+        // Exercise an ordinary Java handshake, status request and ping.
+        let ip = Ipv4Addr::LOCALHOST;
+        let java = TcpListener::bind((ip, 0)).unwrap();
+        let reserved_entry = TcpListener::bind((ip, 0)).unwrap();
+        let entry = reserved_entry.local_addr().unwrap();
+        let host = LanSession::host_split(ip, 0, &entry.to_string(), "creator").unwrap();
+        let invitation = host.invitation_text().unwrap();
+        assert!(matches!(
+            parse_invitation(&invitation).unwrap(),
+            ParsedInvitation::Split { endpoint, .. } if endpoint == entry.to_string()
+        ));
+        let endpoint = RemoteEndpoint::parse(&entry.to_string()).unwrap();
+        assert_ne!(
+            endpoint.prologue_for(RemoteRoute::Split),
+            endpoint.prologue()
+        );
+        assert_ne!(endpoint.prologue_for(RemoteRoute::Split), DOMAIN);
+
+        let mut handshake = Vec::new();
+        put_varint(&mut handshake, 765);
+        let name = b"localhost";
+        put_varint(&mut handshake, name.len() as u32);
+        handshake.extend_from_slice(name);
+        handshake.extend_from_slice(&entry.port().to_be_bytes());
+        put_varint(&mut handshake, 1);
+        let mut initial = frame(0, &handshake);
+        initial.extend(frame(0, &[]));
+
+        let status_json = br#"{"version":{"name":"fixture","protocol":765},"players":{"max":5,"online":0},"description":{"text":"loopback"}}"#;
+        let mut status_body = Vec::new();
+        put_varint(&mut status_body, status_json.len() as u32);
+        status_body.extend_from_slice(status_json);
+        let status = frame(0, &status_body);
+        let ping = frame(1, &42u64.to_be_bytes());
+
+        let (expected_initial, expected_status, expected_ping) =
+            (initial.clone(), status.clone(), ping.clone());
+        let java_port = java.local_addr().unwrap().port();
+        java.set_nonblocking(true).unwrap();
+        let backend = thread::spawn(move || {
+            let mut con = None;
+            wait(|| {
+                if let Ok((stream, peer)) = java.accept() {
+                    assert!(peer.ip().is_loopback());
+                    con = Some(stream);
+                    true
+                } else {
+                    false
+                }
+            });
+            let mut peer = con.unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let mut received = vec![0; expected_initial.len()];
+            peer.read_exact(&mut received).unwrap();
+            assert_eq!(received, expected_initial);
+            peer.write_all(&expected_status).unwrap();
+            let mut received = vec![0; expected_ping.len()];
+            peer.read_exact(&mut received).unwrap();
+            assert_eq!(received, expected_ping);
+            peer.write_all(&expected_ping).unwrap();
+            match peer.read(&mut [0; 1]) {
+                Ok(0) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ) => {}
+                other => panic!("splitter did not close its owned Java connection: {other:?}"),
+            }
+        });
+
+        drop(reserved_entry);
+        let mut splitter = Service::start(Config {
+            ingress_port: entry.port(),
+            kumori_port: host.bound_addr().unwrap().port(),
+            java_port,
+        })
+        .unwrap();
+        let mut game = TcpStream::connect_timeout(&entry, Duration::from_secs(2)).unwrap();
+        game.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        game.write_all(&initial).unwrap();
+        let guest = LanSession::join_invitation(&invitation, "listener").unwrap();
+        wait(|| host.view().members.len() == 2 && guest.view().connected);
+        let mut got = vec![0; status.len()];
+        game.read_exact(&mut got).unwrap();
+        assert_eq!(got, status);
+        guest
+            .send(LanAction::Chat {
+                text: "split room normal chat".into(),
+            })
+            .unwrap();
+        wait(|| {
+            host.view()
+                .messages
+                .iter()
+                .any(|m| m.text == "split room normal chat")
+        });
+        // This is a supported-error compatibility check against this test's
+        // own endpoints. Old direct invites cannot select the new split route.
+        let direct_label = invitation.replacen(SPLIT_LABEL, REMOTE_LABEL, 1);
+        let old = LanSession::join_invitation(&direct_label, "direct").unwrap();
+        wait(|| old.view().error.is_some());
+        assert!(!old.view().connected);
+        assert_eq!(host.view().members.len(), 2);
+        // Closing the player-owned room closes music, not the independent Java pipe.
+        drop(host);
+        wait(|| !guest.view().connected);
+        game.write_all(&ping).unwrap();
+        let mut pong = vec![0; ping.len()];
+        game.read_exact(&mut pong).unwrap();
+        assert_eq!(pong, ping);
+        splitter.stop();
+        backend.join().unwrap();
+    }
+
     // Transparent test-only forwarder. It is hard-wired to loopback and one
     // local TCP connection, has no Kumori keys, and only records test bytes.
     fn blind_copy(mut src: TcpStream, mut dst: TcpStream) -> Vec<u8> {
@@ -2380,9 +2877,9 @@ mod tests {
                 *endpoint.parse::<SocketAddrV4>().unwrap().ip(),
                 Ipv4Addr::LOCALHOST
             );
-            let code = parts.next().unwrap();
+            assert!(parts.next().is_some());
             assert!(parts.next().is_none());
-            let guest = LanSession::join_remote(endpoint, code, "process-guest").unwrap();
+            let guest = LanSession::join_invitation(&text, "process-guest").unwrap();
             wait(|| {
                 guest.view().playlist == [5601, 5602, 5601]
                     && guest.view().host_rtt_ms.is_some()

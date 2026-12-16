@@ -1,15 +1,16 @@
 //! Adapter between the WIN32 app's own account/player and the LAN timeline.
+use super::lan_badge_state::{self, Review};
 use super::*;
 use crate::lan_adapters::{RoomList, placeholder};
 use crate::lan_room::{LanAction, LanSession, RoomRole, RoomView};
 use crate::lan_sync::{Alignment, alignment};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddrV4;
 
 pub(super) const MESSAGE: u32 = WM_APP + 4;
 pub(super) const TIMER_ID: usize = 0x4b4d;
 const POLL_MS: u32 = 80;
 const METADATA_BATCH: usize = 100;
-static ROUTER_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static BADGE_ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static QUEUE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(super) struct Personal {
@@ -20,6 +21,10 @@ pub(super) struct Personal {
 #[derive(Default)]
 pub(super) struct Controller {
     session: Option<LanSession>,
+    badge: lan_badge_state::State,
+    badge_room: u64,
+    request_titles: HashMap<u64, Option<String>>,
+    request_title_lookup: Option<u64>,
     pub(super) personal: Option<Personal>,
     message: String,
     source: Option<u64>,
@@ -35,35 +40,12 @@ pub(super) struct Controller {
     published: Option<RoomList>,
     received: Option<RoomList>,
     bind_hint: String,
-    router_ip: Option<Ipv4Addr>,
-    router_lookup: Option<u64>,
+    virtual_listen_addr: Option<SocketAddrV4>,
     metadata_epoch: u64,
     metadata_at: Option<Instant>,
     metadata_inflight: bool,
     attempted: HashSet<u64>,
     promote_pending: Option<(u64, Instant, u64, bool)>,
-}
-
-fn invitation(raw: &str) -> Result<(SocketAddrV4, &str), String> {
-    let mut fields = raw.split_whitespace();
-    let address = fields
-        .next()
-        .and_then(|part| part.parse::<SocketAddrV4>().ok());
-    let code = fields.next();
-    match (address, code, fields.next()) {
-        (Some(address), Some(code), None) if address.ip().is_private() && address.port() != 0 => {
-            Ok((address, code))
-        }
-        _ => Err("请粘贴完整的房主邀请：局域网 IPv4:端口 和邀请码。".into()),
-    }
-}
-
-fn remote_invitation(raw: &str) -> Result<(&str, &str), String> {
-    let mut fields = raw.split_whitespace();
-    match (fields.next(), fields.next(), fields.next(), fields.next()) {
-        (Some("KUMORI-REMOTE/1"), Some(endpoint), Some(code), None) => Ok((endpoint, code)),
-        _ => Err("请粘贴完整的异地邀请（以 KUMORI-REMOTE/1 开头）。".into()),
-    }
 }
 
 impl App {
@@ -86,34 +68,9 @@ impl App {
         }
         let dark = self.ui.room_uses_dark_theme();
         if lan_room::open(self.ui.window, dark, MESSAGE) {
-            if self.lan.session.is_none() && self.lan.router_lookup.is_none() {
-                let epoch = ROUTER_EPOCH.fetch_add(1, Ordering::Relaxed);
-                self.lan.router_ip = None;
-                self.lan.router_lookup = Some(epoch);
-                // Windows enumerates configured adapters locally. Keep the
-                // lookup off the UI thread; do not dial Internet or a router.
-                self.send_work(move |tx, hwnd| {
-                    complete(
-                        tx,
-                        hwnd,
-                        Work::LanRouterIp(epoch, crate::lan_bind::router_ip()),
-                    );
-                });
-            }
             self.lan_refresh();
         } else {
             self.set_status("无法打开一起听窗口。");
-        }
-    }
-
-    pub(super) unsafe fn lan_router_ip_ready(&mut self, epoch: u64, ip: Option<Ipv4Addr>) {
-        if self.lan.router_lookup != Some(epoch) {
-            return;
-        }
-        self.lan.router_lookup = None;
-        if self.lan.session.is_none() {
-            self.lan.router_ip = ip;
-            self.lan_refresh();
         }
     }
 
@@ -126,12 +83,23 @@ impl App {
                     nickname,
                     remote,
                     endpoint,
+                    split,
                 } if self.lan.session.is_none() => {
+                    let virtual_host = remote && !split && endpoint.is_empty();
                     let session = bind
                         .parse::<SocketAddrV4>()
                         .map_err(|_| "请输入本机监听的 IPv4:端口。".to_owned())
                         .and_then(|addr| {
-                            if remote {
+                            if split {
+                                LanSession::host_split(
+                                    *addr.ip(),
+                                    addr.port(),
+                                    &endpoint,
+                                    &nickname,
+                                )
+                            } else if virtual_host {
+                                LanSession::host_virtual(*addr.ip(), addr.port(), &nickname)
+                            } else if remote {
                                 LanSession::host_remote(
                                     *addr.ip(),
                                     addr.port(),
@@ -142,22 +110,18 @@ impl App {
                                 LanSession::host(*addr.ip(), addr.port(), &nickname)
                             }
                         });
-                    self.lan_attach(session);
+                    self.lan_attach(session, virtual_host);
+                }
+                Action::OpenSplitter => {
+                    if port_split_window::launch().is_err() {
+                        self.lan.message = "无法打开独立的端口分流窗口。".into();
+                    }
                 }
                 Action::Join {
-                    invitation: raw,
+                    invitation,
                     nickname,
-                    remote,
                 } if self.lan.session.is_none() => {
-                    let session = if remote {
-                        remote_invitation(&raw).and_then(|(endpoint, key)| {
-                            LanSession::join_remote(endpoint, key, &nickname)
-                        })
-                    } else {
-                        invitation(&raw)
-                            .and_then(|(addr, key)| LanSession::join(addr, key, &nickname))
-                    };
-                    self.lan_attach(session);
+                    self.lan_attach(LanSession::join_invitation(&invitation, &nickname), false);
                 }
                 Action::Leave => {
                     let continues = self.lan.session.as_ref().is_some_and(|s| {
@@ -201,14 +165,11 @@ impl App {
                     }
                 }
                 Action::Decide {
+                    epoch,
                     request_id,
                     approve,
                 } => {
-                    self.lan_send(if approve {
-                        LanAction::Approve { request_id }
-                    } else {
-                        LanAction::Reject { request_id }
-                    });
+                    self.lan_submit_review(epoch, request_id, approve);
                 }
                 Action::PlayApproved => {
                     if !self.lan_play_approved() {
@@ -221,10 +182,15 @@ impl App {
         self.lan_refresh();
     }
 
-    unsafe fn lan_attach(&mut self, session: Result<LanSession, String>) {
+    unsafe fn lan_attach(&mut self, session: Result<LanSession, String>, virtual_host: bool) {
         match session {
             Ok(session) => {
                 self.lan.message.clear();
+                self.lan.virtual_listen_addr = virtual_host.then(|| session.bound_addr()).flatten();
+                self.lan.badge.clear();
+                self.lan.badge_room = BADGE_ROOM.fetch_add(1, Ordering::Relaxed);
+                self.lan.request_titles.clear();
+                self.lan.request_title_lookup = None;
                 self.lan.session = Some(session);
                 if SetTimer(self.ui.window, TIMER_ID, POLL_MS, None) == 0 {
                     self.lan_leave("无法启动一起听计时器，房间已关闭。");
@@ -813,11 +779,139 @@ impl App {
         }
     }
 
-    unsafe fn lan_refresh(&self) {
+    fn lan_submit_review(&mut self, epoch: u64, id: u64, approve: bool) -> bool {
+        let result = self.lan.session.as_ref().map_or_else(
+            || Err("房间已退出，未处理这条点歌申请。".into()),
+            |session| session.send_review(epoch, id, approve),
+        );
+        match result {
+            Ok(()) => {
+                self.lan.message.clear();
+                true
+            }
+            Err(error) => {
+                self.lan.message = error;
+                false
+            }
+        }
+    }
+
+    pub(super) unsafe fn lan_badge_decide(&mut self, review: Review, decision: Option<bool>) {
+        if review.room != self.lan.badge_room || !self.lan.badge.authorizes(review) {
+            self.lan_refresh();
+            return;
+        }
+        let Some(approve) = decision else {
+            self.lan.badge.dismiss(review);
+            self.lan_refresh();
+            return;
+        };
+        if self.lan_submit_review(review.epoch, review.request_id, approve) {
+            self.lan.badge.submitted(review, Instant::now());
+        } else {
+            let error = self.lan.message.clone();
+            self.set_status(&error);
+        }
+        self.lan_refresh();
+    }
+
+    fn lan_notice_title(&mut self, song_id: u64) -> String {
+        let known = self
+            .queue
+            .tracks
+            .iter()
+            .chain(&self.online)
+            .chain(&self.library.favorites)
+            .find(|track| track.origin == Origin::NetEase(song_id) && track.milliseconds != 0)
+            .map(|track| track.name.clone());
+        if let Some(known) = known.filter(|s| !s.trim().is_empty()) {
+            return known;
+        }
+        if let Some(Some(name)) = self.lan.request_titles.get(&song_id) {
+            return name.clone();
+        }
+        if self.lan.request_title_lookup.is_none()
+            && !self.lan.request_titles.contains_key(&song_id)
+        {
+            self.lan.request_title_lookup = Some(song_id);
+            let room = self.lan.badge_room;
+            let session = self.session.clone();
+            self.send_work(move |tx, hwnd| {
+                let title = netease::collection_tracks(&[song_id], session.as_ref())
+                    .ok()
+                    .and_then(|songs| {
+                        songs
+                            .into_iter()
+                            .find(|s| s.origin == Origin::NetEase(song_id))
+                    })
+                    .map(|s| {
+                        s.name
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(120)
+                            .collect::<String>()
+                    })
+                    .filter(|s| !s.trim().is_empty());
+                complete(tx, hwnd, Work::LanRequestTitle(room, song_id, title));
+            });
+        }
+        format!("网易云歌曲 #{song_id}")
+    }
+
+    pub(super) unsafe fn lan_request_title(&mut self, room: u64, song: u64, title: Option<String>) {
+        if self.lan.badge_room != room || self.lan.request_title_lookup != Some(song) {
+            return;
+        }
+        self.lan.request_title_lookup = None;
+        self.lan.request_titles.insert(song, title);
+        self.lan_refresh();
+    }
+
+    unsafe fn lan_refresh_badge(&mut self, view: Option<&RoomView>) {
+        let Some(view) = view.filter(|v| v.connected && v.self_id != 0) else {
+            self.lan.badge.clear();
+            self.ui.set_listen_notice(false, None);
+            return;
+        };
+        let (room_foreground, chat_readable) = lan_room::chat_presence(self.ui.window);
+        let foreground = GetForegroundWindow();
+        let may_popup = !room_foreground
+            && foreground == self.ui.window
+            && IsWindowVisible(self.ui.window) != 0
+            && IsIconic(self.ui.window) == 0;
+        self.lan.badge.update(
+            lan_badge_state::Input {
+                room: self.lan.badge_room,
+                self_id: view.self_id,
+                host_epoch: view.host_epoch(),
+                chat_readable,
+                may_popup,
+                now: Instant::now(),
+            },
+            view.messages.iter().map(|m| (m.id, m.member_id)),
+            view.requests.iter().map(|r| r.id),
+        );
+        self.lan
+            .request_titles
+            .retain(|id, _| view.requests.iter().any(|r| r.song_id == *id));
+        let notice = self.lan.badge.popup().and_then(|review| {
+            let request = view.requests.iter().find(|r| r.id == review.request_id)?;
+            Some(ListenRequestNotice {
+                review,
+                title: self.lan_notice_title(request.song_id),
+                requester: Some(request.by.clone()),
+            })
+        });
+        self.ui
+            .set_listen_notice(self.lan.badge.unread(), notice.as_ref());
+    }
+
+    unsafe fn lan_refresh(&mut self) {
+        let mut live_view = None;
         let mut model = lan_room::Model::default();
         model.status.clone_from(&self.lan.message);
         model.bind_hint.clone_from(&self.lan.bind_hint);
-        model.router_ip = self.lan.router_ip;
+        model.listen_addr = self.lan.virtual_listen_addr;
         model.default_nick = self
             .session
             .as_ref()
@@ -841,6 +935,7 @@ impl App {
             {
                 model.invitation = invite;
             }
+            model.host_epoch = view.host_epoch();
             model.members = view.members.clone();
             model.self_id = view.self_id;
             model.messages = view.messages.clone();
@@ -885,33 +980,9 @@ impl App {
                     "房间已就绪，正在等房主播放网易云歌曲。".into()
                 };
             }
+            live_view = Some(view);
         }
         lan_room::update(self.ui.window, &model);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{invitation, remote_invitation};
-
-    #[test]
-    fn invitations_allow_only_one_private_endpoint_and_one_code() {
-        assert!(invitation("192.168.3.18:39397 ABCDEFG").is_ok());
-        assert!(invitation("192.168.3.18:39397 wrong extra").is_err());
-        assert!(invitation("192.168.3.18:0 code").is_err());
-        assert!(invitation("https://example.org 123456").is_err());
-        assert!(invitation("8.8.8.8:443 000000").is_err());
-    }
-
-    #[test]
-    fn remote_invite_does_not_silently_join_through_lan() {
-        let invite = "KUMORI-REMOTE/1 friend.example:21200 code";
-        assert_eq!(
-            remote_invitation(invite).unwrap(),
-            ("friend.example:21200", "code")
-        );
-        assert!(invitation(invite).is_err());
-        assert!(remote_invitation("192.168.0.10:48370 code").is_err());
-        assert!(remote_invitation(&format!("{invite} padding")).is_err());
+        self.lan_refresh_badge(live_view.as_ref());
     }
 }
