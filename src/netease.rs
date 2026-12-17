@@ -13,7 +13,7 @@ use std::{
     path::Path,
     ptr::{null, null_mut},
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -161,7 +161,17 @@ pub(crate) fn dpapi(bytes: &mut [u8], encrypt: bool) -> std::io::Result<Vec<u8>>
 }
 
 fn client(session: Option<&Session>) -> ApiClient {
-    ncm_api_rs::create_client(session.map(|session| session.cookie.clone()))
+    static CLIENTS: OnceLock<Mutex<HashMap<Option<String>, ApiClient>>> = OnceLock::new();
+    let cookie = session.map(|session| session.cookie.clone());
+    let clients = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut clients = match clients.lock() {
+        Ok(clients) => clients,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    clients
+        .entry(cookie.clone())
+        .or_insert_with(|| ncm_api_rs::create_client(cookie))
+        .clone()
 }
 
 pub enum Login {
