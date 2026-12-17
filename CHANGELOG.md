@@ -1,5 +1,15 @@
 # 更新记录
 
+## v0.1.23 · 2026-12-17
+
+直接运行 **Kumori-Music-v0.1.23-Windows-x64.exe**，不用解压或安装；需要源码请单独下载 **Kumori-Music-v0.1.23-Source.zip**。升级前先从系统托盘退出旧版。
+
+- 修复最大化时，窗口顶边被其他面板遮挡或切换焦点后可能出现第二层 Windows 标题栏的问题。
+- 保留普通窗口圆角、最大化方角、吸附及按钮行为。本次不更改 QQ，也不限制其他窗口正常覆盖。
+- 保留 [README 功能动图](https://github.com/TheFlyFly/kumori-music/blob/v0.1.23/README.md#v0122-功能演示)。
+
+正式包由 GitHub Actions 在 Windows 上运行自动化测试后使用 MSVC 构建；未在用户的实际 QQ 环境手动复测。
+
 ## v0.1.22 · 2026-12-17
 
 直接运行 **Kumori-Music-v0.1.22-Windows-x64.exe**，不用解压或安装；需要源码请单独下载 **Kumori-Music-v0.1.22-Source.zip**。升级前先从系统托盘退出旧版。

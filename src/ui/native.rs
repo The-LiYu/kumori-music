@@ -4082,6 +4082,7 @@ unsafe fn triangle(hdc: HDC, x: i32, y: i32, size: i32, color: u32) {
 }
 
 pub unsafe fn paint(hwnd: HWND) {
+    titlebar::repair_exposed_header(hwnd);
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
     paint_view(hdc, ps.rcPaint, true, Some(hwnd), true);

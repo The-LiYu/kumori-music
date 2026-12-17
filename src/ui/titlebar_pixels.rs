@@ -95,6 +95,17 @@ impl Placement {
     }
 }
 
+/// A maximized inline frame owns the entire top client band. The system's
+/// hidden caption does not own part of this width, even on focus changes.
+pub(super) fn player_header_bottom(m: Metrics, client_width: i32) -> i32 {
+    let (controls, top) = Placement::Player.controls(m, client_width + 2 * m.side);
+    top - m.side + controls.bar
+}
+
+pub(super) fn header_exposed(top: i32, bottom: i32, header_bottom: i32) -> bool {
+    bottom > 0 && top < header_bottom && top < bottom
+}
+
 /// Only the top toolbar moves. Preserve the original right inset when it
 /// already provides enough room for all three controls on a wide screen.
 pub(super) fn toolbar_right(width: i32, right: i32) -> i32 {
@@ -192,6 +203,21 @@ pub(super) fn paint_button(
 mod tests {
     use super::*;
 
+    #[test]
+    fn maximized_title_repair_covers_caption_not_song_or_lyrics_content() {
+        for dpi in [96, 120, 144, 168, 192, 240, 288] {
+            let m = Metrics::new(dpi, true);
+            assert_eq!(m.radius, 0);
+            for width in [860, 1280, 1920, 2560, 3840, 7680] {
+                let end = player_header_bottom(m, width);
+                assert!(end >= m.px(47) && end <= m.px(51));
+                assert!(header_exposed(0, 1, end));
+                assert!(header_exposed(end - 1, end + 2, end));
+                assert!(!header_exposed(end, end + 30, end));
+                assert!(!header_exposed(0, 0, end));
+            }
+        }
+    }
     #[test]
     fn alpha_fringe_and_opaque_window_are_exactly_the_card_curve() {
         for dpi in [96, 120, 144, 168, 192, 240, 288, 384] {

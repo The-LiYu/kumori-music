@@ -6,9 +6,9 @@
 
 ### Windows x64 下载
 
-**[下载 Windows x64 EXE](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.22/Kumori-Music-v0.1.22-Windows-x64.exe)** · [发布页与校验值](https://github.com/TheFlyFly/kumori-music/releases/tag/v0.1.22) · [源码 ZIP](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.22/Kumori-Music-v0.1.22-Source.zip) · [更新记录](CHANGELOG.md)
+**[下载 Windows x64 EXE](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.23/Kumori-Music-v0.1.23-Windows-x64.exe)** · [发布页与校验值](https://github.com/TheFlyFly/kumori-music/releases/tag/v0.1.23) · [源码 ZIP](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.23/Kumori-Music-v0.1.23-Source.zip) · [更新记录](CHANGELOG.md)
 
-v0.1.22 新增四套系统主题预设，修复关闭设置时误最小化主窗，并缩短一起听加入／创建面板。[本次更新](CHANGELOG.md#v0122--2026-12-17)
+v0.1.23 修复窗口最大化时，顶边被 QQ 等面板遮挡后偶尔露出第二层系统标题栏的问题。[本次更新](CHANGELOG.md#v0123--2026-12-17)
 
 - **一起听**新增统一的入房入口，开房时可分别配置局域网、虚拟组网和 TCP 转发。点击窗口外也可保留房间窗口。
 - **房间音源**可由房主通过 LX 取音。成员使用房主提供的播放地址，无需导入相同的脚本。LX 不可用时，各端改用自己的在线来源。

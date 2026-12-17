@@ -423,6 +423,58 @@ fn button_colors(state: &Chrome, b: Button, bg: u32, text: u32, ink: u32) -> (u3
     }
 }
 
+/// Called before BeginPaint so a small exposed rectangle (for example an
+/// auto-hidden panel uncovering the top edge) can restore the whole header.
+/// No synchronous redraw, no z-order change, and no repaint of the song area.
+pub(super) unsafe fn repair_exposed_header(hwnd: HWND) {
+    let Some(state) = lookup(hwnd) else { return };
+    if !maximized_player_frame(hwnd, &state) {
+        return;
+    }
+    let Some(header) = maximized_header(hwnd) else {
+        return;
+    };
+    let mut damage = RECT::default();
+    if GetUpdateRect(hwnd, &mut damage, 0) != 0
+        && super::titlebar_pixels::header_exposed(damage.top, damage.bottom, header.bottom)
+        && (damage.left > header.left
+            || damage.right < header.right
+            || damage.top > header.top
+            || damage.bottom < header.bottom)
+    {
+        invalidate_maximized_header(hwnd, &header);
+    }
+}
+
+unsafe fn maximized_player_frame(hwnd: HWND, state: &Chrome) -> bool {
+    state.placement == Placement::Player
+        && framed(hwnd)
+        && IsZoomed(hwnd) != 0
+        && IsWindowVisible(hwnd) != 0
+        && IsIconic(hwnd) == 0
+}
+
+unsafe fn maximized_header(hwnd: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    if GetClientRect(hwnd, &mut r) == 0 || r.right <= 0 || r.bottom <= 0 {
+        return None;
+    }
+    r.bottom = r.bottom.min(super::titlebar_pixels::player_header_bottom(
+        metrics(hwnd),
+        r.right,
+    ));
+    Some(r)
+}
+
+unsafe fn invalidate_maximized_header(hwnd: HWND, header: &RECT) {
+    RedrawWindow(
+        hwnd,
+        header,
+        null_mut(),
+        RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
+    );
+}
+
 unsafe fn paint(hwnd: HWND, state: &Chrome) {
     if !framed(hwnd) || IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 {
         return;
@@ -435,6 +487,12 @@ unsafe fn paint(hwnd: HWND, state: &Chrome) {
     let m = metrics(hwnd);
     let colors = state.palette();
     if state.placement != Placement::Caption {
+        if maximized_player_frame(hwnd, state) {
+            if let Some(header) = maximized_header(hwnd) {
+                invalidate_maximized_header(hwnd, &header);
+            }
+            return;
+        }
         // The native border is only the thin anti-aliased surround.
         if m.side > 0 {
             let dc = GetWindowDC(hwnd);
@@ -933,6 +991,13 @@ unsafe extern "system" fn procedure(
             if wp == 0 {
                 state.hot.set(None);
             }
+            // The maximized player has no native non-client pixels on screen;
+            // allow the activation change without invoking classic caption
+            // drawing. Normal and minimized windows keep their old path.
+            if maximized_player_frame(hwnd, &state) {
+                paint(hwnd, &state);
+                return 1;
+            }
             let result = DefSubclassProc(hwnd, msg, wp, -1);
             paint(hwnd, &state);
             return result;
@@ -1022,6 +1087,111 @@ unsafe extern "system" fn procedure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maximized_header_handles_focus_and_narrow_top_edge_exposure() {
+        thread_local! { static SYSTEM_NCA: Cell<usize> = const { Cell::new(0) }; }
+        unsafe extern "system" fn owner_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_NCACTIVATE {
+                SYSTEM_NCA.with(|n| n.set(n.get() + 1));
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let class = windows_sys::w!("Kumori.MaximizedHeaderTest");
+            let definition = WNDCLASSW {
+                hInstance: instance,
+                lpszClassName: class,
+                lpfnWndProc: Some(owner_proc),
+                ..zeroed()
+            };
+            assert_ne!(RegisterClassW(&definition), 0);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class,
+                null(),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                30,
+                32,
+                634,
+                452,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            player(hwnd, rgb(31, 34, 38), rgb(220, 226, 230), rgb(30, 34, 37));
+            ShowWindow(hwnd, SW_MAXIMIZE);
+            assert_ne!(IsZoomed(hwnd), 0);
+            let header = maximized_header(hwnd).expect("maximized player header");
+            assert_eq!(metrics(hwnd).radius, 0);
+            for flag in [0, 1, 0] {
+                ValidateRect(hwnd, null());
+                let calls = SYSTEM_NCA.with(Cell::get);
+                assert_eq!(SendMessageW(hwnd, WM_NCACTIVATE, flag, 0), 1);
+                assert_eq!(
+                    SYSTEM_NCA.with(Cell::get),
+                    calls,
+                    "native caption must not paint"
+                );
+                let mut damage = RECT::default();
+                assert_ne!(GetUpdateRect(hwnd, &mut damage, 0), 0);
+                assert!(damage.left <= 0 && damage.right >= header.right);
+            }
+            for narrow in [
+                RECT {
+                    left: 11,
+                    top: 0,
+                    right: 14,
+                    bottom: 3,
+                },
+                RECT {
+                    left: header.right - 9,
+                    top: 2,
+                    right: header.right,
+                    bottom: 4,
+                },
+            ] {
+                ValidateRect(hwnd, null());
+                InvalidateRect(hwnd, &narrow, 0);
+                repair_exposed_header(hwnd);
+                let mut damage = RECT::default();
+                assert_ne!(GetUpdateRect(hwnd, &mut damage, 0), 0);
+                assert_eq!(
+                    [damage.left, damage.top, damage.right, damage.bottom],
+                    [header.left, header.top, header.right, header.bottom]
+                );
+            }
+            ValidateRect(hwnd, null());
+            let body = RECT {
+                left: 11,
+                top: header.bottom + 10,
+                right: 14,
+                bottom: header.bottom + 16,
+            };
+            InvalidateRect(hwnd, &body, 0);
+            repair_exposed_header(hwnd);
+            let mut damage = RECT::default();
+            assert_ne!(GetUpdateRect(hwnd, &mut damage, 0), 0);
+            assert_eq!(
+                damage.top, body.top,
+                "lyric scroll shouldn't repaint the caption"
+            );
+            let hot = lookup(hwnd).unwrap();
+            assert!(
+                caption_command(hot.placement, Button::Maximize, true).1 == SC_RESTORE as usize
+            );
+            DestroyWindow(hwnd);
+            UnregisterClassW(class, instance);
+        }
+    }
 
     #[test]
     fn sheet_close_and_player_buttons_use_separate_commands() {
