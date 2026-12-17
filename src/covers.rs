@@ -5,6 +5,7 @@ use std::{
     fs::{self},
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     sync::{
         OnceLock,
         atomic::{AtomicU32, Ordering},
@@ -13,10 +14,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+#[derive(Clone)]
 pub struct Cover {
     pub width: i32,
     pub height: i32,
-    pub bgra: Vec<u8>,
+    pub bgra: Arc<[u8]>,
 }
 
 #[derive(Clone)]
@@ -241,7 +243,7 @@ fn trim() {
     }
 }
 
-fn decode(bytes: &[u8], size: u32) -> Option<Cover> {
+pub(crate) fn decode(bytes: &[u8], size: u32) -> Option<Cover> {
     let mut image = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -259,7 +261,7 @@ fn decode(bytes: &[u8], size: u32) -> Option<Cover> {
     Some(Cover {
         width: width as i32,
         height: height as i32,
-        bgra,
+        bgra: bgra.into(),
     })
 }
 
@@ -304,10 +306,6 @@ pub fn artist_card(item: &serde_json::Value) -> Option<Tile> {
             .map(str::to_owned),
         target: TileTarget::Artist(id),
     })
-}
-
-pub fn track_image(track: &Track) -> Option<Cover> {
-    track_artwork(track, 192)
 }
 
 pub fn track_artwork(track: &Track, size: u32) -> Option<Cover> {

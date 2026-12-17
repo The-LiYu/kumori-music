@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- A Windows tray-sized mark: soft-corner porcelain tile, blue play glyph. -->
+  <defs>
+    <linearGradient id="tile" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#e8edf7"/>
+    </linearGradient>
+    <linearGradient id="play" x1="0" x2="0.8" y1="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#63a6ff"/>
+      <stop offset="1" stop-color="#3156d7"/>
+    </linearGradient>
+    <path id="triangle" d="M95 87Q95 77 104 83L171 121Q180 128 171 135L104 173Q95 179 95 169Z"/>
+  </defs>
+  <path fill="#0c1328" opacity=".22" d="M87 25H169C214 25 236 47 236 92V166C236 211 214 233 169 233H87C42 233 20 211 20 166V92C20 47 42 25 87 25Z"/>
+  <path fill="url(#tile)" stroke="#fff" stroke-opacity=".65" stroke-width="2" d="M87 21H169C214 21 236 43 236 88V162C236 207 214 229 169 229H87C42 229 20 207 20 162V88C20 43 42 21 87 21Z"/>
+  <use href="#triangle" fill="#283c94" opacity=".18" transform="translate(0,4)"/>
+  <use href="#triangle" fill="url(#play)"/>
+</svg>

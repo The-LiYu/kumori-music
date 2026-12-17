@@ -83,10 +83,14 @@ impl SearchVisual {
                 let gap = 22;
                 let w = (room - 11 - gap * (columns as i32 - 1)) / columns as i32;
                 let art = match kind {
-                    SearchType::Artist => w * 82 / 100,
+                    SearchType::Artist => artist_cards::artwork_size(w),
                     _ => w,
                 };
-                let h = art + if kind == SearchType::Artist { 41 } else { 53 };
+                let h = if kind == SearchType::Artist {
+                    artist_cards::card_height(w)
+                } else {
+                    art + 53
+                };
                 for index in 0..tracks.len().min(limit) {
                     items.push(Item {
                         kind,
@@ -546,6 +550,13 @@ unsafe fn paint_result(hdc: HDC, state: &Visual, item: Item) {
             );
         }
         let text_x = x + 95;
+        let external = matches!(track.origin, Origin::Authorized(_));
+        if external {
+            let tag = rect(state, text_x, y + 12, 38, 18);
+            rounded(hdc, tag, p(6), CONTROL);
+            text(hdc, "授权", tag, state.small, PINK, DT_CENTER);
+        }
+        let text_x = text_x + if external { 45 } else { 0 };
         let album_x = x + w * 61 / 100;
         write(
             &track.name,
@@ -589,28 +600,27 @@ unsafe fn paint_result(hdc: HDC, state: &Visual, item: Item) {
         }
         return;
     }
-    let artist = kind == SearchType::Artist;
-    let art_x = if artist { x + (w - art) / 2 } else { x };
-    let art_w = if artist { art } else { w };
-    let radius = if artist { p(art) } else { p(15) };
-    let artwork = rect(state, art_x, y, art_w, art);
+    if kind == SearchType::Artist {
+        artist_cards::paint_card(hdc, state, &track.name, cover, [x, y, w], hovered);
+        return;
+    }
+    let artwork = rect(state, x, y, w, art);
     if let Some(cover) = cover {
-        cover_image(hdc, cover, artwork, radius);
+        cover_image(hdc, cover, artwork, p(15));
     } else {
-        rounded(hdc, artwork, radius, CONTROL);
-        let mark = if artist { "\u{e77b}" } else { "\u{e8d6}" };
+        rounded(hdc, artwork, p(15), CONTROL);
         draw_mark(
             hdc,
-            art_x + art_w / 2,
+            x + w / 2,
             y + art / 2,
             25,
             state.dpi,
-            mark,
+            "\u{e8d6}",
             MUTED,
         );
     }
-    if hovered && !artist {
-        let cx = art_x + art_w / 2;
+    if hovered {
+        let cx = x + w / 2;
         let cy = y + art / 2;
         circle(hdc, p(cx - 22), p(cy - 22), p(44), rgb(82, 65, 116));
         triangle(hdc, p(cx - 6), p(cy - 8), p(16), rgb(255, 255, 255));
@@ -623,9 +633,7 @@ unsafe fn paint_result(hdc: HDC, state: &Visual, item: Item) {
         23,
         state.bold,
         if hovered { PINK } else { TEXT },
-        if artist { DT_CENTER } else { 0 },
+        0,
     );
-    if !artist {
-        write(&track.artist, x, y + art + 29, w, 18, state.small, MUTED, 0);
-    }
+    write(&track.artist, x, y + art + 29, w, 18, state.small, MUTED, 0);
 }

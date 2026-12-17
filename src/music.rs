@@ -1,27 +1,31 @@
 use lofty::{file::TaggedFileExt, prelude::*, probe::Probe};
-use rodio::cpal::traits::{DeviceTrait, HostTrait};
-use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
+use rodio::{Decoder, OutputStream, Sink, Source};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{BufReader, Read, Seek, SeekFrom, Write},
-    os::windows::fs::FileExt,
+    io::{BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    thread,
     time::{Duration, Instant},
 };
 use url::Url;
+
+pub mod equalizer;
+mod progressive;
+pub mod replay_gain;
+pub use progressive::{CommitCache, Prepared};
 
 pub type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Origin {
     Local(PathBuf),
+    /// Stable, non-URL identifier from a locally selected authorized catalog.
+    Authorized(u64),
     NetEase(u64),
     Playlist(u64),
     Album(u64),
@@ -107,9 +111,13 @@ pub struct Library {
     pub volume: i32,
     pub preferences: Preferences,
     pub playback: Option<SavedPlayback>,
+    // The stable release ignores this separate key. Its own playback queue
+    // never contains variants it cannot deserialize.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_playback: Option<SavedPlayback>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SavedPlayback {
     pub tracks: Vec<Track>,
     pub index: usize,
@@ -132,6 +140,7 @@ pub enum Appearance {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Accent {
     #[default]
+    #[serde(alias = "Rose")]
     Mint,
     Sunset,
     Ocean,
@@ -193,6 +202,26 @@ pub const SHORTCUTS: [Shortcut; 7] = [
     },
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationMode {
+    #[default]
+    System,
+    Always,
+    Off,
+}
+
+impl AnimationMode {
+    pub const fn allows(self, system_animations: bool, high_contrast: bool) -> bool {
+        !high_contrast
+            && match self {
+                Self::System => system_animations,
+                Self::Always => true,
+                Self::Off => false,
+            }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -204,10 +233,30 @@ pub struct Preferences {
     pub other_lyric_reading: Option<bool>,
     pub global_shortcuts: bool,
     pub close_to_tray: bool,
+    // Retain the v0.1.5 Boolean so downgrading doesn't reset saved data.
+    animations: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    animation_mode: Option<AnimationMode>,
     pub local_keys: [Shortcut; 7],
     pub global_keys: [Shortcut; 7],
     pub cache_mib: u32,
     pub output_device: Option<String>,
+    pub equalizer: equalizer::Equalizer,
+    pub replay_gain: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_digest: Option<String>,
+    pub lx_quality: Quality,
+    pub lx_disabled: bool,
+    pub solo_lx_first: bool,
+    pub catalog_builtin: bool,
+    #[cfg(windows)]
+    #[serde(default)]
+    pub lx_metadata: Vec<crate::lx_source::recognize::Details>,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lx_source: Option<crate::lx_source::enabled::Selection>,
 }
 
 impl Default for Preferences {
@@ -221,6 +270,8 @@ impl Default for Preferences {
             other_lyric_reading: None,
             global_shortcuts: false,
             close_to_tray: true,
+            animations: true,
+            animation_mode: None,
             local_keys: SHORTCUTS,
             global_keys: SHORTCUTS.map(|key| Shortcut {
                 modifiers: key.modifiers | 1,
@@ -228,11 +279,56 @@ impl Default for Preferences {
             }),
             cache_mib: 512,
             output_device: None,
+            equalizer: Default::default(),
+            replay_gain: false,
+            catalog_path: None,
+            catalog_digest: None,
+            lx_quality: Quality::Lossless,
+            lx_disabled: false,
+            solo_lx_first: false,
+            catalog_builtin: false,
+            #[cfg(windows)]
+            lx_metadata: Vec::new(),
+            #[cfg(windows)]
+            lx_source: None,
         }
     }
 }
 
 impl Preferences {
+    #[cfg(windows)]
+    pub(crate) fn prefer_lx_for_solo(&self) -> bool {
+        self.solo_lx_first && self.active_lx().is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn active_lx(&self) -> Option<&crate::lx_source::enabled::Selection> {
+        if self.lx_disabled {
+            return None;
+        }
+        let builtin = crate::lx_source::enabled::builtin();
+        self.lx_source
+            .as_ref()
+            .filter(|selection| {
+                !builtin.is_some_and(|source| source.details.sha256 == selection.details.sha256)
+                    && selection.path.as_deref().is_some_and(Path::is_file)
+            })
+            .or(builtin)
+    }
+
+    pub fn animation_mode(&self) -> AnimationMode {
+        self.animation_mode.unwrap_or(if self.animations {
+            AnimationMode::System
+        } else {
+            AnimationMode::Off
+        })
+    }
+
+    pub fn set_animation_mode(&mut self, mode: AnimationMode) {
+        self.animation_mode = Some(mode);
+        self.animations = mode != AnimationMode::Off;
+    }
+
     pub fn show_other_lyric_reading(&self) -> bool {
         self.other_lyric_reading
             .unwrap_or(self.lyric_reading != LyricReading::Off)
@@ -247,6 +343,7 @@ impl Default for Library {
             volume: 75,
             preferences: Preferences::default(),
             playback: None,
+            catalog_playback: None,
         }
     }
 }
@@ -687,7 +784,34 @@ pub fn online_lyrics(id: u64) -> Vec<LyricLine> {
 #[derive(Debug)]
 pub enum AudioError {
     Unavailable,
+    TimedOut,
     Other(String),
+}
+
+impl AudioError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::Unavailable => "在线音频不可用。".into(),
+            Self::TimedOut => "等待在线音频响应超时。".into(),
+            Self::Other(message) => message,
+        }
+    }
+}
+
+pub(crate) struct AudioProgress(Mutex<Instant>);
+
+impl AudioProgress {
+    pub(crate) fn new() -> Self {
+        Self(Mutex::new(Instant::now()))
+    }
+
+    pub(crate) fn mark(&self) {
+        *self.0.lock().unwrap() = Instant::now();
+    }
+
+    pub(crate) fn idle_for(&self) -> Duration {
+        self.0.lock().unwrap().elapsed()
+    }
 }
 
 impl From<&str> for AudioError {
@@ -696,188 +820,65 @@ impl From<&str> for AudioError {
     }
 }
 
-const AUDIO_LIMIT: u64 = 96 * 1024 * 1024;
-const STREAM_HEAD: u64 = 192 * 1024;
-
-pub enum Audio {
-    Ready(File),
-    Live(Live),
+pub fn open_local(path: &Path) -> std::result::Result<Prepared, AudioError> {
+    let file = File::open(path).map_err(|_| "无法打开文件，文件可能已移动。")?;
+    Ok(Prepared::File(file, replay_gain::track_gain(path)))
 }
 
-impl Audio {
-    pub fn ready(file: File) -> Self {
-        Self::Ready(file)
+#[cfg(windows)]
+pub(crate) fn open_lx_audio(
+    cancelled: Arc<AtomicBool>,
+    request: impl FnOnce() -> std::result::Result<ureq::Response, AudioError>,
+) -> std::result::Result<Prepared, AudioError> {
+    let connection = progressive::Connection::acquire(&cancelled)?;
+    let response = request()?;
+    if response.status() != 200
+        || !crate::authorized::lx_audio_type(response.header("Content-Type"))
+    {
+        return Err("LX 音源没有返回可播放的音频。".into());
     }
-
-    fn fresh(&self) -> std::io::Result<Self> {
-        Ok(match self {
-            Self::Ready(file) => {
-                let mut handle = file.try_clone()?;
-                handle.seek(SeekFrom::Start(0))?;
-                Self::Ready(handle)
-            }
-            Self::Live(live) => Self::Live(live.fresh()),
-        })
-    }
-
-    fn buffering(&self) -> bool {
-        matches!(self, Self::Live(live) if !live.complete())
-    }
-
-    pub fn remember(&mut self, keep: &Keep) {
-        if let Self::Ready(file) = self {
-            if file.rewind().is_ok() {
-                let _ = keep.cache.put(file, keep.user, keep.song, keep.quality);
-            }
-        }
-    }
+    progressive::prepare(response, cancelled, true, None, connection, None)
 }
 
-impl Read for Audio {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Ready(file) => file.read(buffer),
-            Self::Live(live) => live.read(buffer),
-        }
-    }
-}
+pub(crate) const NETEASE_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
 
-impl Seek for Audio {
-    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
-        match self {
-            Self::Ready(file) => file.seek(from),
-            Self::Live(live) => live.seek(from),
-        }
-    }
-}
-
-struct LiveInner {
-    len: u64,
-    done: bool,
-    failed: bool,
-}
-
-struct LiveState {
-    inner: Mutex<LiveInner>,
-    ready: Condvar,
-}
-
-impl LiveState {
-    fn lock(&self) -> std::sync::MutexGuard<'_, LiveInner> {
-        self.inner.lock().unwrap_or_else(|error| error.into_inner())
-    }
-
-    fn snapshot(&self) -> (u64, bool, bool) {
-        let inner = self.lock();
-        (inner.len, inner.done, inner.failed)
-    }
-
-    fn grow(&self, len: u64) {
-        self.lock().len = len;
-        self.ready.notify_all();
-    }
-
-    fn finish(&self) {
-        self.lock().done = true;
-        self.ready.notify_all();
-    }
-
-    fn fail(&self) {
-        self.lock().failed = true;
-        self.ready.notify_all();
-    }
-}
-
-pub struct Live {
-    file: Arc<File>,
-    state: Arc<LiveState>,
-    pos: u64,
-    total: Option<u64>,
-}
-
-impl Live {
-    fn fresh(&self) -> Self {
-        Self {
-            file: Arc::clone(&self.file),
-            state: Arc::clone(&self.state),
-            pos: 0,
-            total: self.total,
-        }
-    }
-
-    fn complete(&self) -> bool {
-        let (_, done, failed) = self.state.snapshot();
-        done || failed
-    }
-
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            let (len, done, failed) = self.state.snapshot();
-            if self.pos < len {
-                let want = (len - self.pos).min(buffer.len() as u64) as usize;
-                let count = self.file.seek_read(&mut buffer[..want], self.pos)?;
-                if count == 0 {
-                    return Ok(0);
-                }
-                self.pos += count as u64;
-                return Ok(count);
-            }
-            if failed {
-                return Err(std::io::Error::other("音频下载中断。"));
-            }
-            if done {
-                return Ok(0);
-            }
-            let guard = self.state.lock();
-            let _ = self
-                .state
-                .ready
-                .wait_timeout(guard, Duration::from_millis(200));
-        }
-    }
-
-    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
-        let target = match from {
-            SeekFrom::Start(offset) => offset as i64,
-            SeekFrom::Current(offset) => self.pos as i64 + offset,
-            SeekFrom::End(offset) => match self.total {
-                Some(total) => total as i64 + offset,
-                None => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "音频长度未知。",
-                    ));
-                }
-            },
-        };
-        self.pos = target.max(0) as u64;
-        Ok(self.pos)
-    }
-}
-
-fn request_audio(
-    track: &Track,
-    direct: Option<&str>,
-) -> std::result::Result<ureq::Response, AudioError> {
-    let id = match &track.origin {
-        Origin::NetEase(id) => id,
-        _ => return Err("请选择可播放的歌曲。".into()),
-    };
-    let http = agent();
-    let request = if let Some(direct) = direct {
-        http.get(direct)
+pub(crate) fn open_online(
+    id: u64,
+    cancelled: Arc<AtomicBool>,
+    stream: Option<&str>,
+    allow_streaming: bool,
+    cache: Option<CommitCache>,
+    progress: Option<Arc<AudioProgress>>,
+) -> std::result::Result<Prepared, AudioError> {
+    let connection = progressive::Connection::acquire(&cancelled)?;
+    // Slow but steadily arriving audio must not time out merely because the
+    // whole song takes more than the metadata request deadline to transfer.
+    static HTTP: OnceLock<ureq::Agent> = OnceLock::new();
+    let http = HTTP.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(NETEASE_IDLE_TIMEOUT)
+            .timeout_read(NETEASE_IDLE_TIMEOUT)
+            .timeout_write(Duration::from_secs(8))
+            .redirects(6)
+            .build()
+    });
+    let request = if let Some(stream) = stream {
+        http.get(stream)
     } else {
         http.get(&format!("{NETEASE}/song/media/outer/url"))
             .query("id", &format!("{id}.mp3"))
     };
-    let response = match request.call() {
+    let response = match request.set("Accept-Encoding", "identity").call() {
         Ok(response) => response,
         Err(ureq::Error::Status(401 | 403 | 404 | 451, _)) => return Err(AudioError::Unavailable),
+        Err(ureq::Error::Transport(error)) if is_io_timeout(&error) => {
+            return Err(AudioError::TimedOut);
+        }
         Err(_) => return Err("无法获取音频，请检查网络。".into()),
     };
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("已取消播放。".into());
+    }
     let media_type = response.content_type().to_ascii_lowercase();
     if !media_type.starts_with("audio/")
         && !matches!(
@@ -887,165 +888,40 @@ fn request_audio(
     {
         return Err(AudioError::Unavailable);
     }
-    Ok(response)
+    if let Some(progress) = &progress {
+        progress.mark();
+    }
+    progressive::prepare(
+        response,
+        cancelled,
+        allow_streaming,
+        cache,
+        connection,
+        progress,
+    )
 }
 
-pub fn open_track(
-    track: &Track,
-    cancelled: &AtomicBool,
-    direct: Option<&str>,
-) -> std::result::Result<Audio, AudioError> {
-    if let Origin::Local(path) = &track.origin {
-        return File::open(path)
-            .map(Audio::ready)
-            .map_err(|_| "无法打开文件，文件可能已移动。".into());
-    }
-    if cancelled.load(Ordering::Relaxed) {
-        return Err("已取消播放。".into());
-    }
-    let response = request_audio(track, direct)?;
-    let mut received = 0;
-    let mut reader = response.into_reader();
-    let mut file = tempfile::tempfile().map_err(|_| "无法创建临时音频文件。")?;
-    let mut chunk = [0; 32 * 1024];
-    while !cancelled.load(Ordering::Relaxed) {
-        let count = reader.read(&mut chunk).map_err(|_| "音频下载中断。")?;
-        if count == 0 {
-            if received == 0 {
-                return Err(AudioError::Unavailable);
-            }
-            file.rewind().map_err(|_| "无法读取临时音频。")?;
-            return Ok(Audio::ready(file));
+fn is_io_timeout(error: &dyn std::error::Error) -> bool {
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            )
+        }) {
+            return true;
         }
-        received += count as u64;
-        if received > AUDIO_LIMIT {
-            return Err("在线音频超过了 96 MB 的单曲缓存上限。".into());
-        }
-        file.write_all(&chunk[..count])
-            .map_err(|_| "无法写入临时音频。")?;
+        cause = error.source();
     }
-    Err("已取消播放。".into())
+    false
 }
-
-#[derive(Clone)]
-pub struct Keep {
-    pub cache: Cache,
-    pub user: u64,
-    pub song: u64,
-    pub quality: Quality,
-}
-
-pub fn stream_track(
-    track: &Track,
-    cancelled: &Arc<AtomicBool>,
-    direct: Option<&str>,
-    keep: Option<Keep>,
-) -> std::result::Result<Audio, AudioError> {
-    if cancelled.load(Ordering::Relaxed) {
-        return Err("已取消播放。".into());
-    }
-    let response = request_audio(track, direct)?;
-    let total = response
-        .header("Content-Length")
-        .and_then(|value| value.trim().parse::<u64>().ok());
-    if total.is_some_and(|len| len > AUDIO_LIMIT) {
-        return Err("在线音频超过了 96 MB 的单曲缓存上限。".into());
-    }
-    let write = tempfile::tempfile().map_err(|_| "无法创建临时音频文件。")?;
-    let read = Arc::new(write.try_clone().map_err(|_| "无法创建临时音频文件。")?);
-    let state = Arc::new(LiveState {
-        inner: Mutex::new(LiveInner {
-            len: 0,
-            done: false,
-            failed: false,
-        }),
-        ready: Condvar::new(),
-    });
-    {
-        let state = Arc::clone(&state);
-        let cancelled = Arc::clone(cancelled);
-        thread::spawn(move || {
-            let mut reader = response.into_reader();
-            let mut chunk = vec![0; 32 * 1024];
-            let mut offset = 0;
-            loop {
-                if cancelled.load(Ordering::Relaxed) {
-                    state.fail();
-                    return;
-                }
-                match reader.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        if offset + count as u64 > AUDIO_LIMIT
-                            || write.seek_write(&chunk[..count], offset).is_err()
-                        {
-                            state.fail();
-                            return;
-                        }
-                        offset += count as u64;
-                        state.grow(offset);
-                    }
-                    Err(_) => {
-                        state.fail();
-                        return;
-                    }
-                }
-            }
-            if offset == 0 {
-                state.fail();
-                return;
-            }
-            state.finish();
-            if let Some(keep) = keep {
-                let mut handle = write;
-                if handle.rewind().is_ok() {
-                    let _ = keep.cache.put(&mut handle, keep.user, keep.song, keep.quality);
-                }
-            }
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let (len, done, failed) = state.snapshot();
-        if failed {
-            return Err("音频下载中断。".into());
-        }
-        if len >= total.unwrap_or(STREAM_HEAD).min(STREAM_HEAD) || done {
-            break;
-        }
-        if cancelled.load(Ordering::Relaxed) {
-            return Err("已取消播放。".into());
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    if state.snapshot().0 == 0 {
-        return Err(AudioError::Unavailable);
-    }
-    Ok(Audio::Live(Live {
-        file: read,
-        state,
-        pos: 0,
-        total,
-    }))
-}
-
 static CACHE_LOCK: Mutex<()> = Mutex::new(());
 
+#[derive(Clone)]
 pub struct Cache {
     folder: PathBuf,
     limit: u64,
-}
-
-impl Clone for Cache {
-    fn clone(&self) -> Self {
-        Self {
-            folder: self.folder.clone(),
-            limit: self.limit,
-        }
-    }
 }
 
 impl Cache {
@@ -1133,111 +1009,180 @@ impl Cache {
 
 struct Active {
     sink: Sink,
-    _stream: OutputStream,
+    stream: OutputStream,
     base: Duration,
-    paused: bool,
+    progressive: Option<progressive::Observer>,
 }
 
 pub struct Player {
-    audio: Audio,
+    input: Prepared,
     active: Option<Active>,
     pub duration: Duration,
     position: Duration,
     volume: i32,
     device: Option<String>,
+    equalizer: equalizer::Control,
+    gain: Arc<AtomicU32>,
 }
 
-pub fn output_devices() -> Vec<String> {
-    rodio::cpal::default_host()
-        .output_devices()
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|device| device.name().ok())
-        .collect()
-}
+mod output;
+pub use output::output_devices;
 
 impl Player {
     pub fn open(
-        audio: Audio,
+        input: Prepared,
         duration_hint: u64,
         volume: i32,
         position: u64,
         device: Option<String>,
+        equalizer: equalizer::Equalizer,
+        replay_gain: bool,
+    ) -> Result<Self> {
+        Self::open_with_policy(
+            input,
+            duration_hint,
+            volume,
+            position,
+            device,
+            equalizer,
+            replay_gain,
+            true,
+            false,
+        )
+    }
+
+    pub fn open_with_state(
+        input: Prepared,
+        duration_hint: u64,
+        volume: i32,
+        position: u64,
+        device: Option<String>,
+        equalizer: equalizer::Equalizer,
+        replay_gain: bool,
+        playing: bool,
+    ) -> Result<Self> {
+        Self::open_with_policy(
+            input,
+            duration_hint,
+            volume,
+            position,
+            device,
+            equalizer,
+            replay_gain,
+            playing,
+            true,
+        )
+    }
+
+    fn open_with_policy(
+        input: Prepared,
+        duration_hint: u64,
+        volume: i32,
+        position: u64,
+        device: Option<String>,
+        equalizer: equalizer::Equalizer,
+        replay_gain: bool,
+        playing: bool,
+        synchronize: bool,
     ) -> Result<Self> {
         let mut player = Self {
-            audio,
+            input,
             active: None,
             duration: Duration::from_millis(duration_hint),
             position: Duration::from_millis(position),
             volume,
             device,
+            equalizer: equalizer::Control::new(equalizer),
+            gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
         };
-        player.resume()?;
+        player.set_replay_gain(replay_gain);
+        if playing {
+            player.resume_with_policy(synchronize)?;
+        }
         Ok(player)
     }
 
-    fn decoder(&mut self) -> Result<Decoder<BufReader<Audio>>> {
-        self.audio
-            .fresh()
-            .map(BufReader::new)
+    fn decoder(file: &mut File) -> Result<Decoder<BufReader<File>>> {
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.try_clone())
             .map_err(|_| "无法读取音频文件。".to_owned())
-            .and_then(|audio| {
-                Decoder::try_from(audio).map_err(|error| format!("无法解码此文件（{error}）。"))
+            .and_then(|file| {
+                Decoder::try_from(file).map_err(|error| format!("无法解码此文件（{error}）。"))
             })
     }
 
     pub fn resume(&mut self) -> Result<()> {
-        if let Some(active) = self.active.as_mut() {
-            if active.paused {
-                active.sink.play();
-                active.paused = false;
-            }
+        self.resume_with_policy(false)
+    }
+
+    pub fn resume_synchronized(&mut self) -> Result<()> {
+        self.resume_with_policy(true)
+    }
+
+    fn resume_with_policy(&mut self, synchronize: bool) -> Result<()> {
+        if self.active.is_some() {
             return Ok(());
         }
-        let mut decoder = self.decoder()?;
-        self.duration = decoder
-            .total_duration()
-            .filter(|time| !time.is_zero())
-            .unwrap_or(self.duration);
         if !self.duration.is_zero() && self.position >= self.duration {
+            if synchronize {
+                return Err("该曲目在本机版本的时长短于房间进度。".into());
+            }
             self.position = Duration::ZERO;
         }
-        if !self.position.is_zero() && decoder.try_seek(self.position).is_err() {
-            decoder = self.decoder()?;
-            self.position = Duration::ZERO;
-        }
-        let selected = self.device.as_ref().and_then(|name| {
-            rodio::cpal::default_host()
-                .output_devices()
-                .ok()?
-                .find(|device| device.name().ok().as_ref() == Some(name))
-        });
-        let mut stream = if let Some(device) = selected {
-            OutputStreamBuilder::from_device(device)
-                .and_then(|builder| builder.open_stream_or_fallback())
-        } else {
-            OutputStreamBuilder::open_default_stream()
-        }
-        .map_err(|_| "找不到可用的音频输出设备。".to_owned())?;
+        let mut stream = output::open(self.device.as_deref())?;
         stream.log_on_drop(false);
         let sink = Sink::connect_new(stream.mixer());
         sink.set_volume(self.volume as f32 / 100.0);
-        sink.append(decoder);
+        let progressive = match &mut self.input {
+            Prepared::File(file, _) => {
+                let mut decoder = Self::decoder(file)?;
+                self.duration = decoder
+                    .total_duration()
+                    .filter(|time| !time.is_zero())
+                    .unwrap_or(self.duration);
+                if !self.duration.is_zero() && self.position >= self.duration {
+                    if synchronize {
+                        return Err("该曲目在本机版本的时长短于房间进度。".into());
+                    }
+                    self.position = Duration::ZERO;
+                }
+                if !self.position.is_zero() && decoder.try_seek(self.position).is_err() {
+                    if synchronize {
+                        return Err("该音源不支持跳到房间进度，无法跟播。".into());
+                    }
+                    decoder = Self::decoder(file)?;
+                    self.position = Duration::ZERO;
+                }
+                let source = replay_gain::Gain::new(decoder, self.gain.clone());
+                sink.append(equalizer::Filtered::new(source, self.equalizer.clone()));
+                None
+            }
+            Prepared::Progressive(input) => {
+                let source = input
+                    .source(self.position)
+                    .map_err(|error| error.message())?;
+                let observer = source.observer();
+                sink.append(equalizer::Filtered::new(source, self.equalizer.clone()));
+                Some(observer)
+            }
+        };
         self.active = Some(Active {
             sink,
-            _stream: stream,
+            stream,
             base: self.position,
-            paused: false,
+            progressive,
         });
         Ok(())
     }
 
     pub fn position(&self) -> Duration {
-        let position = self
-            .active
-            .as_ref()
-            .map_or(self.position, |active| active.base + active.sink.get_pos());
+        let position = self.active.as_ref().map_or(self.position, |active| {
+            active.base
+                + active
+                    .progressive
+                    .as_ref()
+                    .map_or_else(|| active.sink.get_pos(), progressive::Observer::position)
+        });
         if self.duration.is_zero() {
             position
         } else {
@@ -1246,34 +1191,51 @@ impl Player {
     }
 
     pub fn pause(&mut self) {
-        if self.audio.buffering()
-            && let Some(active) = self.active.as_mut()
-        {
-            active.sink.pause();
-            active.paused = true;
-            return;
-        }
         self.position = self.position();
         self.active = None;
     }
 
     pub fn playing(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|active| !active.paused)
+        self.active.is_some()
     }
 
     pub fn finished(&self) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|active| !active.paused && active.sink.empty())
+            .is_some_and(|active| active.sink.empty())
+    }
+
+    pub fn buffering(&self) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|a| a.progressive.as_ref())
+            .is_some_and(|p| p.progress.buffering.load(Ordering::Relaxed))
+    }
+
+    pub fn stream_error(&self) -> Option<String> {
+        self.active
+            .as_ref()
+            .and_then(|a| a.progressive.as_ref())
+            .and_then(|p| p.progress.error())
     }
 
     pub fn seek(&mut self, position: Duration) -> Result<()> {
-        if self.audio.buffering() {
-            return Err("音频仍在缓冲，稍后再定位。".to_owned());
-        }
         if let Some(active) = &mut self.active {
+            if let Prepared::Progressive(input) = &mut self.input {
+                let source = input.source(position).map_err(|err| err.message())?;
+                let observer = source.observer();
+                let replacement = Sink::connect_new(active.stream.mixer());
+                replacement.set_volume(self.volume as f32 / 100.0);
+                active.sink.stop();
+                active.sink = replacement;
+                active
+                    .sink
+                    .append(equalizer::Filtered::new(source, self.equalizer.clone()));
+                active.base = position;
+                active.progressive = Some(observer);
+                self.position = position;
+                return Ok(());
+            }
             // Sink remembers the underlying source position after a seek.
             active
                 .sink
@@ -1283,6 +1245,18 @@ impl Player {
         }
         self.position = position;
         Ok(())
+    }
+
+    pub fn set_replay_gain(&self, enabled: bool) {
+        let factor = match self.input {
+            Prepared::File(_, gain) if enabled => gain,
+            _ => 1.0,
+        };
+        self.gain.store(factor.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_equalizer(&self, eq: equalizer::Equalizer) {
+        self.equalizer.set(eq);
     }
 
     pub fn set_volume(&mut self, volume: i32) {
@@ -1296,16 +1270,22 @@ impl Player {
         if self.device == device {
             return Ok(());
         }
-        if self.audio.buffering() && self.playing() {
-            return Err("音频仍在缓冲，请稍后再切换输出设备。".to_owned());
+        if !self.playing() {
+            self.device = device;
+            return Ok(());
         }
-        let playing = self.playing();
-        if playing {
-            self.pause();
-        }
-        self.device = device;
-        if playing {
-            self.resume()?;
+        // ASIO can hold only one driver at a time. Drop the old stream first,
+        // then restore its device and position if the new stream fails to open.
+        self.pause();
+        let previous = std::mem::replace(&mut self.device, device);
+        let position = self.position;
+        if let Err(error) = self.resume() {
+            self.device = previous;
+            self.position = position;
+            return match self.resume() {
+                Ok(()) => Err(error),
+                Err(restore) => Err(format!("{error} 原输出也无法恢复：{restore}")),
+            };
         }
         Ok(())
     }
@@ -1319,6 +1299,100 @@ pub fn time(milliseconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn solo_lx_priority_is_opt_in_and_requires_an_active_source() {
+        let legacy: Preferences = serde_json::from_str(r#"{"lx_disabled":false}"#).unwrap();
+        assert!(!legacy.prefer_lx_for_solo());
+        let preferences = Preferences {
+            solo_lx_first: true,
+            ..legacy
+        };
+        let json = serde_json::to_vec(&preferences).unwrap();
+        let mut restored: Preferences = serde_json::from_slice(&json).unwrap();
+        assert!(restored.solo_lx_first);
+        assert_eq!(
+            restored.prefer_lx_for_solo(),
+            restored.active_lx().is_some()
+        );
+        restored.lx_disabled = true;
+        assert!(!restored.prefer_lx_for_solo());
+    }
+
+    #[test]
+    fn interface_motion_migrates_legacy_boolean_and_persists_three_choices() {
+        for (json, expected) in [
+            (r#"{}"#, AnimationMode::System),
+            (r#"{"animations":true}"#, AnimationMode::System),
+            (r#"{"animations":false}"#, AnimationMode::Off),
+        ] {
+            let p: Preferences = serde_json::from_str(json).unwrap();
+            assert_eq!(p.animation_mode(), expected);
+        }
+
+        let mut library = Library::default();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library.json");
+        for mode in [
+            AnimationMode::System,
+            AnimationMode::Always,
+            AnimationMode::Off,
+        ] {
+            library.preferences.set_animation_mode(mode);
+            save(&path, &library).unwrap();
+            let restored: Library = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+            assert_eq!(restored.preferences.animation_mode(), mode);
+            let legacy: serde_json::Value =
+                serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+            assert_eq!(
+                legacy["preferences"]["animations"],
+                mode != AnimationMode::Off
+            );
+        }
+    }
+
+    #[test]
+    fn motion_policy_is_independent_of_system_only_when_explicitly_enabled() {
+        use AnimationMode::{Always, Off, System};
+        for system in [true, false] {
+            assert_eq!(System.allows(system, false), system);
+            assert!(Always.allows(system, false));
+            assert!(!Off.allows(system, false));
+            for mode in [System, Always, Off] {
+                assert!(!mode.allows(system, true));
+            }
+        }
+    }
+
+    #[test]
+    fn visual_rollback_reads_the_previous_rose_palette_without_resetting_library() {
+        let library: Library = serde_json::from_str(
+            r#"{"volume":37,"preferences":{"accent":"Rose","animations":false,"cache_mib":128,"output_device":"USB DAC"}}"#,
+        )
+        .unwrap();
+        assert_eq!(library.preferences.accent, Accent::Mint);
+        assert_eq!(library.volume, 37);
+        assert_eq!(library.preferences.animation_mode(), AnimationMode::Off);
+        assert_eq!(library.preferences.cache_mib, 128);
+        assert_eq!(
+            library.preferences.output_device.as_deref(),
+            Some("USB DAC")
+        );
+        assert_eq!(
+            serde_json::to_string(&library.preferences.accent).unwrap(),
+            r#""Mint""#
+        );
+    }
+
+    #[test]
+    fn existing_preferences_keep_their_device_and_bypass_eq() {
+        let prefs: Preferences =
+            serde_json::from_str(r#"{"output_device":"Headphones","cache_mib":128}"#).unwrap();
+        assert_eq!(prefs.output_device.as_deref(), Some("Headphones"));
+        assert_eq!(prefs.cache_mib, 128);
+        assert_eq!(prefs.equalizer, equalizer::Equalizer::default());
+    }
 
     #[test]
     fn parses_shared_playlist_links() {
@@ -1390,149 +1464,5 @@ mod tests {
         assert_eq!(lines[1].spans[1].romaji, "wa");
         assert_eq!(lines[2].spans[0].romaji, "");
         assert_eq!(lines[2].spans.last().unwrap().kana, "ふたり");
-    }
-
-    #[test]
-    fn streams_growing_audio_and_reports_the_end() {
-        let file = tempfile::tempfile().expect("temp file");
-        let writer = file.try_clone().expect("clone");
-        let state = Arc::new(LiveState {
-            inner: Mutex::new(LiveInner {
-                len: 0,
-                done: false,
-                failed: false,
-            }),
-            ready: Condvar::new(),
-        });
-        let mut audio = Audio::Live(Live {
-            file: Arc::new(file),
-            state: Arc::clone(&state),
-            pos: 0,
-            total: Some(8),
-        });
-        let worker = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(50));
-            writer.seek_write(b"abcd", 0).expect("write head");
-            state.grow(4);
-            thread::sleep(Duration::from_millis(50));
-            writer.seek_write(b"efgh", 4).expect("write tail");
-            state.grow(8);
-            state.finish();
-        });
-        let mut whole = Vec::new();
-        audio.read_to_end(&mut whole).expect("read stream");
-        worker.join().expect("writer");
-        assert_eq!(whole, b"abcdefgh");
-        assert_eq!(audio.seek(SeekFrom::Start(2)).expect("rewind"), 2);
-        let mut part = [0; 2];
-        audio.read_exact(&mut part).expect("read tail");
-        assert_eq!(&part, b"cd");
-        assert_eq!(audio.seek(SeekFrom::End(0)).expect("end"), 8);
-        let mut rest = [0; 4];
-        assert_eq!(audio.read(&mut rest).expect("eof"), 0);
-    }
-
-    #[test]
-    #[ignore = "touches the network"]
-    fn streams_a_real_song_over_the_network() {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let mut started = None;
-        for id in [347230u64, 1901371647, 1330348068, 186016] {
-            let track = Track {
-                origin: Origin::NetEase(id),
-                name: String::new(),
-                artist: String::new(),
-                album: String::new(),
-                milliseconds: 240_000,
-                art: None,
-                artists: Vec::new(),
-                album_id: None,
-            };
-            let watch = Instant::now();
-            match stream_track(&track, &cancelled, None, None) {
-                Ok(audio) => {
-                    eprintln!("id {id}: first bytes after {:?}", watch.elapsed());
-                    started = Some((id, audio));
-                    break;
-                }
-                Err(error) => eprintln!("id {id}: {error:?}"),
-            }
-        }
-        let Some((id, audio)) = started else {
-            panic!("no playable track");
-        };
-        let mut decoder = Decoder::try_from(BufReader::new(audio)).expect("decoder");
-        let mut samples = 0;
-        let watch = Instant::now();
-        while samples < 44_100 * 2 * 3 {
-            match decoder.next() {
-                Some(_) => samples += 1,
-                None => break,
-            }
-        }
-        eprintln!(
-            "id {id}: {samples} samples in {:?}, duration {:?}",
-            watch.elapsed(),
-            decoder.total_duration()
-        );
-        assert!(samples > 44_100 * 2);
-    }
-
-    #[test]
-    fn decodes_wav_from_a_growing_file() {
-        const RATE: u32 = 8_000;
-        const SAMPLES: u32 = 8_000;
-        let mut wav = Vec::new();
-        let data = SAMPLES * 2;
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + data).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&RATE.to_le_bytes());
-        wav.extend_from_slice(&(RATE * 2).to_le_bytes());
-        wav.extend_from_slice(&2u16.to_le_bytes());
-        wav.extend_from_slice(&16u16.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data.to_le_bytes());
-        for index in 0..SAMPLES {
-            let value = (index as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin();
-            wav.extend_from_slice(&((value * 8000.0) as i16).to_le_bytes());
-        }
-        let file = tempfile::tempfile().expect("temp file");
-        let writer = file.try_clone().expect("clone");
-        let state = Arc::new(LiveState {
-            inner: Mutex::new(LiveInner {
-                len: 0,
-                done: false,
-                failed: false,
-            }),
-            ready: Condvar::new(),
-        });
-        let audio = Audio::Live(Live {
-            file: Arc::new(file),
-            state: Arc::clone(&state),
-            pos: 0,
-            total: Some(wav.len() as u64),
-        });
-        let voice = wav.clone();
-        let worker = thread::spawn(move || {
-            let mut offset = 0;
-            for chunk in voice.chunks(1024) {
-                writer
-                    .seek_write(chunk, offset as u64)
-                    .expect("write chunk");
-                offset += chunk.len();
-                state.grow(offset as u64);
-                thread::sleep(Duration::from_millis(2));
-            }
-            state.finish();
-        });
-        let decoded: usize = Decoder::try_from(BufReader::new(audio))
-            .expect("decoder")
-            .count();
-        worker.join().expect("writer");
-        assert_eq!(decoded, SAMPLES as usize);
     }
 }

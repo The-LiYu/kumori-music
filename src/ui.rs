@@ -1,5 +1,16 @@
+mod auth_state;
+mod authorized_link;
+mod catalog;
+use crate::catalog_tracks;
+mod forward_port;
+mod lan_badge_state;
+mod lan_playback;
+mod lan_room;
+mod listen_icon_vector;
 mod media_keys;
 mod native;
+mod port_split_window;
+mod prefetch;
 mod search;
 mod video;
 
@@ -8,8 +19,8 @@ use crate::netease::{self, Feed, HomeFeed, Login, QrCheck, SearchType, Session};
 use crate::{
     lastfm,
     music::{
-        self, Accent, Appearance, Library, LyricLine, LyricReading, Origin, Player, Quality,
-        Shortcut, Track,
+        self, Accent, AnimationMode, Appearance, Library, LyricLine, LyricReading,
+        NETEASE_IDLE_TIMEOUT, Origin, Player, Quality, Shortcut, Track,
     },
 };
 use native::*;
@@ -44,14 +55,24 @@ use windows_sys::Win32::{
 };
 
 const WORK: u32 = WM_APP + 1;
+const ACTIVATE: u32 = WM_APP + 4;
+const STREAM_BUFFERING: &str = "网络较慢，正在缓冲当前歌曲…";
 const SEEK_CANCEL: u32 = 0xfffe;
 const TRAY: u32 = WM_APP + 2;
 const MEDIA: u32 = WM_APP + 3;
-const ACTIVATE: u32 = WM_APP + 4;
 const TIMER: usize = 1;
 const QR_TIMER: usize = 2;
+const QR_POLL_MS: u32 = 2300;
 const LYRICS_FOLLOW_TIMER: usize = 4;
 const GALLERY_RETRY_TIMER: usize = 5;
+const POPUP_ONLINE_FIRST: i32 = 400;
+const POPUP_DETAIL_FIRST: i32 = 430;
+// Home covers expose Daily and Radio. The Library bar already exposes
+// the playlist gallery, Cloud and Recent; keep only distinct entry points here.
+const ONLINE_FEEDS: [Feed; 3] = [Feed::LikedAlbums, Feed::LikedArtists, Feed::LikedVideos];
+const POPUP_CREATE_PLAYLIST: i32 = POPUP_ONLINE_FIRST + ONLINE_FEEDS.len() as i32;
+const POPUP_DETAIL_LAST: i32 = POPUP_DETAIL_FIRST + 3;
+const POPUP_HEART_MODE: i32 = 420;
 
 const LOCAL: i32 = 110;
 const NETEASE: i32 = 111;
@@ -69,7 +90,6 @@ const SAVE_ROW: i32 = 126;
 const ONLINE_MENU: i32 = 127;
 const SEARCH_CLEAR: i32 = 182;
 const SEARCH_TABS: [i32; 5] = [183, 184, 185, 186, 187];
-const BACK: i32 = 128;
 const PREVIOUS: i32 = 130;
 const TOGGLE: i32 = 131;
 const NEXT: i32 = 132;
@@ -147,9 +167,8 @@ impl View {
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum LoginMethod {
-    #[default]
-    Qr,
     Phone,
+    #[default]
     Email,
 }
 
@@ -161,8 +180,10 @@ enum OnlineCommand {
 
 #[derive(Clone, Copy)]
 enum RowAction {
+    SaveOriginal,
     Next,
     Enqueue,
+    LanRequest,
     Remove,
     Favorite,
     Follow,
@@ -177,14 +198,22 @@ enum RowAction {
 
 #[derive(Clone, Copy)]
 enum Setting {
+    CatalogLxImport,
+    CatalogLxToggle,
+    LxQuality(Quality),
+    SoloLxFirst,
+    CatalogBuiltin,
+    CatalogOpen,
     Appearance(Appearance),
     Accent(Accent),
     Quality(Quality),
+    ReplayGain,
     Translation,
     Reading(LyricReading),
     OtherReading,
     Global,
     CloseBehavior(bool),
+    Animation(AnimationMode),
     Shortcut(usize, bool),
     ResetShortcuts,
     CacheLimit,
@@ -192,7 +221,6 @@ enum Setting {
     LastFmAuthorize,
     LastFmFinish,
     LastFmDisconnect,
-    AudioDevice,
 }
 
 const HOTKEY_BASE: i32 = 300;
@@ -206,7 +234,7 @@ const KEY_NAMES: [&str; 7] = [
     "隐藏 / 打开",
 ];
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Mode {
     #[default]
     Sequential,
@@ -236,6 +264,8 @@ impl Mode {
 }
 
 enum Work {
+    Link(authorized_link::Event),
+    Catalog(catalog::Event),
     Imported(Vec<Track>, bool),
     Search(u64, music::Result<(String, Vec<Track>)>),
     SearchResults(u64, SearchType, music::Result<Vec<Track>>),
@@ -247,7 +277,13 @@ enum Work {
     CollectionBatch(u64, music::Result<Vec<Track>>),
     CollectionComplete(u64),
     CloudLikes(u64, music::Result<HashSet<u64>>),
-    Audio(u64, std::result::Result<music::Audio, music::AudioError>),
+    Audio(u64, std::result::Result<music::Prepared, music::AudioError>),
+    LxAudio(u64, crate::lan_room::RoomAudio, bool),
+    SoloLxFallback(u64, &'static str),
+    Prefetched(u64),
+    LanMetadata(u64, Track),
+    LanQueueBatch(u64, Vec<Track>),
+    LanRequestTitle(u64, u64, Option<String>),
     Lyrics(u64, Vec<LyricLine>),
     Qr(u64, music::Result<(String, qrcode::QrCode)>),
     QrState(u64, music::Result<QrCheck>),
@@ -256,6 +292,10 @@ enum Work {
     Liked(u64, u64, bool, music::Result<()>),
     Video(u64, String, music::Result<String>),
     Radio(music::Result<(String, Vec<Track>)>),
+    Intelligence(
+        (u64, u64),
+        music::Result<netease::intelligence::IntelligenceList>,
+    ),
     Edited(music::Result<()>, bool),
     PickPlaylist(u64, music::Result<Vec<(String, u64)>>),
     CloudUpload(usize, Vec<String>),
@@ -264,10 +304,12 @@ enum Work {
     HomeSection(u64, HomeFeed, music::Result<Section>),
     GalleryCover(u64, String, Option<Cover>),
     TrackCover(u64, Cover),
-    ProfileAvatar(u64, Cover),
-    LibraryPlaylists(u64, music::Result<Section>),
+    ProfileAvatar(u64, Cover, String),
+    LibraryPlaylists(u64, music::Result<netease::LibraryPlaylists>),
+    LibraryPlaylistEdit(u64, u64, music::Result<()>),
 }
 
+#[derive(Clone)]
 struct Queue {
     tracks: Vec<Track>,
     index: Option<usize>,
@@ -306,6 +348,9 @@ enum ArtistAlbumState {
     Failed,
 }
 
+type PrefetchKey = (u64, u64, Mode, Option<u64>, Quality);
+type OnlineAttempt = prefetch::Attempt<music::Prepared>;
+
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Default)]
@@ -328,6 +373,9 @@ impl SaveTimer {
 }
 
 struct App {
+    catalog: Option<Arc<crate::authorized::Catalog>>,
+    links: authorized_link::State,
+    catalog_state: catalog::State,
     ui: Native,
     state_file: PathBuf,
     library: Library,
@@ -346,18 +394,25 @@ struct App {
     collection_cancel: Option<Arc<AtomicBool>>,
     linked_back: Vec<(Origin, String, i32)>,
     saved_detail_scroll: Option<i32>,
+    gallery_cover_back: Option<cover_transition::Anchor>,
+    collection_motion: cover_motion::Route,
     cloud_likes: Option<HashSet<u64>>,
     likes_loading: bool,
     likes_pending: HashSet<u64>,
     session: Option<Session>,
     avatar_generation: u64,
+    intelligence_request: Option<(u64, u64)>,
     auth_method: LoginMethod,
-    auth_generation: u64,
-    auth_busy: bool,
+    qr_request: auth_state::Request,
+    form_request: auth_state::Request,
     qr_key: Option<String>,
     video_generation: u64,
     visible_tracks: Vec<usize>,
     queue: Queue,
+    lan: lan_playback::Controller,
+    prefetch: prefetch::Prefetch<PrefetchKey, music::Prepared>,
+    prefetch_revision: u64,
+    timer_interval: Cell<u32>,
     mode: Mode,
     player: Option<Player>,
     pending: Option<Arc<AtomicBool>>,
@@ -383,7 +438,7 @@ struct App {
     lastfm_generation: u64,
     lastfm_track: Option<(Track, u64, u64)>,
     sections: Vec<Option<Section>>,
-    my_playlists: Option<Section>,
+    my_playlists: Option<netease::LibraryPlaylists>,
     library_generation: u64,
     library_loading: bool,
     gallery_pending: HashSet<(u64, String)>,
@@ -402,6 +457,10 @@ struct App {
     auto_skip: usize,
 }
 
+fn can_navigate_back(online: bool, history: bool, linked: bool, previous_feed: bool) -> bool {
+    history || (online && (linked || previous_feed))
+}
+
 impl App {
     unsafe fn new(window: HWND) -> Self {
         let state_file = music::data_path();
@@ -417,15 +476,21 @@ impl App {
             Err(_) => (Library::default(), "无法打开保存的曲库。".into()),
         };
         library.volume = library.volume.clamp(0, 100);
+        native::set_animation_preference(library.preferences.animation_mode());
         let session = Session::read(&state_file);
         let lastfm = lastfm::Account::load(&state_file);
         let playback = library
-            .playback
+            .catalog_playback
             .take()
+            .filter(|_| library.preferences.catalog_digest.is_some())
+            .or_else(|| library.playback.clone())
             .filter(|playback| playback.index < playback.tracks.len());
         let ui = Native::new(window, library.volume);
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
+            catalog: None,
+            links: Default::default(),
+            catalog_state: Default::default(),
             ui,
             state_file,
             library,
@@ -444,14 +509,17 @@ impl App {
             collection_cancel: None,
             linked_back: Vec::new(),
             saved_detail_scroll: None,
+            gallery_cover_back: None,
+            collection_motion: cover_motion::Route::Page,
             cloud_likes: None,
             likes_loading: false,
             likes_pending: HashSet::new(),
             session,
             avatar_generation: 0,
-            auth_method: LoginMethod::Qr,
-            auth_generation: 0,
-            auth_busy: false,
+            intelligence_request: None,
+            auth_method: LoginMethod::default(),
+            qr_request: auth_state::Request::default(),
+            form_request: auth_state::Request::default(),
             qr_key: None,
             video_generation: 0,
             visible_tracks: Vec::new(),
@@ -463,6 +531,10 @@ impl App {
                 collection: None,
                 collection_epoch: None,
             },
+            lan: Default::default(),
+            prefetch: Default::default(),
+            prefetch_revision: 0,
+            timer_interval: Cell::new(0),
             mode: Mode::default(),
             player: None,
             pending: None,
@@ -547,6 +619,7 @@ impl App {
         app.register_shortcuts();
         app.rebuild(None);
         app.load_home();
+        app.restore_catalog();
         app.refresh_player();
         app
     }
@@ -565,6 +638,20 @@ impl App {
             View::Favorites => &self.library.favorites,
             View::Queue => &self.queue.tracks,
             View::Account => &[],
+        }
+    }
+
+    fn followed_artist_view(&self) -> bool {
+        self.screen == View::Online && self.feed == Some(Feed::LikedArtists)
+    }
+
+    unsafe fn open_followed_artist(&mut self, id: u64) {
+        if let Some(track) = self
+            .online
+            .iter()
+            .find(|track| track.origin == Origin::Artist(id))
+        {
+            self.open_track_link(track.origin.clone(), track.name.clone());
         }
     }
 
@@ -604,6 +691,7 @@ impl App {
             View::Online => &self.online_title,
             View::Search => "搜索",
             View::Favorites => "收藏",
+            View::Queue if self.lan_guest() => "一起听 · 房主队列",
             View::Queue => "播放队列",
             View::Account => "网易云账号",
         };
@@ -614,7 +702,16 @@ impl App {
             View::Favorites if self.library.favorites.is_empty() => {
                 "选中歌曲后点「收藏」，即可在这里找到它。"
             }
+            View::Queue
+                if self.lan_guest() && self.lan_catalog() && self.queue.tracks.is_empty() =>
+            {
+                "等待房主选择已授权录音。"
+            }
+            View::Queue if self.lan_guest() && self.queue.tracks.is_empty() => {
+                "等待房主选择网易云歌曲。"
+            }
             View::Queue if self.queue.tracks.is_empty() => "播放一首歌后，所在列表会成为播放队列。",
+            View::Online if self.followed_artist_view() => "没有关注的歌手。",
             View::Online if self.online_title == "搜索网易云" => {
                 "输入歌曲、歌手，或粘贴网易云公开歌单链接。"
             }
@@ -622,6 +719,10 @@ impl App {
         };
         self.ui
             .cloud_tools(self.screen == View::Online && self.feed == Some(Feed::Cloud));
+        let enter_artists = self.ui.followed_artists(
+            self.followed_artist_view()
+                .then_some(self.online.as_slice()),
+        );
         self.ui.song_list(
             self.screen,
             title,
@@ -635,15 +736,25 @@ impl App {
         self.ui
             .rows(track_rows, selected, title, empty, self.screen);
         self.request_detail_thumbnails();
-        self.ui.back_available(self.back.is_some());
+        self.refresh_navigation();
         self.refresh_detail_likes();
         if self.screen.gallery() {
             self.render_sections();
         }
         self.refresh_commands();
+        if self.followed_artist_view() {
+            if enter_artists && GetForegroundWindow() == self.ui.window && !self.ui.lyrics_open() {
+                SetFocus(self.ui.window);
+            }
+            self.request_gallery_covers();
+        }
     }
 
     unsafe fn view(&mut self, screen: View) {
+        self.view_with_motion(screen, cover_motion::Route::Page);
+    }
+
+    unsafe fn view_with_motion(&mut self, screen: View, motion: cover_motion::Route) {
         if self.screen == screen {
             return;
         }
@@ -652,12 +763,24 @@ impl App {
             self.past.remove(0);
         }
         self.forward.clear();
-        self.set_view(screen);
+        self.set_view_with_motion(screen, motion);
     }
 
     unsafe fn set_view(&mut self, screen: View) {
+        self.set_view_with_motion(screen, cover_motion::Route::Page);
+    }
+
+    unsafe fn set_view_with_motion(&mut self, screen: View, motion: cover_motion::Route) {
         if self.screen == screen {
             return;
+        }
+        if motion.uses_page_fade() {
+            self.ui.begin_page_transition();
+        } else {
+            page_transition::cancel(self.ui.window);
+            if motion == cover_motion::Route::CollectionInstant {
+                cover_transition::cancel(self.ui.window);
+            }
         }
         if self.screen == View::Account {
             self.clear_auth();
@@ -667,13 +790,13 @@ impl App {
         }
         if self.screen == View::Online {
             self.linked_back.clear();
+            self.gallery_cover_back = None;
         }
         self.screen = screen;
         self.locate_pending = None;
         self.gallery_retry.clear();
         KillTimer(self.ui.window, GALLERY_RETRY_TIMER);
-        self.ui
-            .navigation(!self.past.is_empty(), !self.forward.is_empty());
+        self.refresh_navigation();
         self.filter.clear();
         self.ui.clear_query();
         if screen == View::Search {
@@ -694,10 +817,26 @@ impl App {
             self.render_search();
         } else if screen == View::Library {
             self.open_library();
+        } else if screen == View::Account && self.session.is_none() {
+            self.refresh_qr();
         }
     }
 
+    unsafe fn refresh_navigation(&self) {
+        self.ui.navigation(
+            can_navigate_back(
+                self.screen == View::Online,
+                !self.past.is_empty(),
+                !self.linked_back.is_empty(),
+                self.back.is_some(),
+            ),
+            !self.forward.is_empty(),
+        );
+    }
+
     unsafe fn step_navigation(&mut self, forward: bool) {
+        let leaving_collection =
+            self.screen == View::Online && !self.collection_motion.uses_page_fade();
         if !forward
             && self.screen == View::Online
             && let Some((origin, name, scroll)) = self.linked_back.pop()
@@ -706,8 +845,25 @@ impl App {
             self.saved_detail_scroll = Some(scroll);
             return;
         }
-        if !forward && self.screen == View::Online && self.back.is_some() {
-            self.command(BACK);
+        if !forward
+            && self.screen == View::Online
+            && let Some((title, tracks, feed)) = self.back.take()
+        {
+            if leaving_collection {
+                page_transition::cancel(self.ui.window);
+                cover_transition::cancel(self.ui.window);
+            } else {
+                self.ui.begin_page_transition();
+            }
+            self.search_generation += 1;
+            self.clear_collection();
+            self.playlist = None;
+            self.feed = feed;
+            self.ui.cloud_tools(feed == Some(Feed::Cloud));
+            self.online_title = title;
+            self.online = tracks;
+            self.set_status("");
+            self.rebuild(None);
             return;
         }
         let (from, to) = if forward {
@@ -717,7 +873,25 @@ impl App {
         };
         if let Some(screen) = from.pop() {
             to.push(self.screen);
-            self.set_view(screen);
+            let anchor = (!forward && self.screen == View::Online)
+                .then(|| self.gallery_cover_back.take())
+                .flatten()
+                .filter(|anchor| {
+                    anchor.view == screen
+                        && self
+                            .collection
+                            .as_ref()
+                            .is_none_or(|origin| *origin == anchor.origin)
+                });
+            if let Some(anchor) = &anchor {
+                self.ui.begin_return_cover(anchor);
+            }
+            let motion = cover_motion::Route::back_to_gallery(anchor.is_some(), leaving_collection);
+            self.set_view_with_motion(screen, motion);
+            if let Some(anchor) = &anchor {
+                self.ui.restore_gallery_cover_scroll(anchor);
+                self.request_gallery_covers();
+            }
         }
     }
 
@@ -744,7 +918,10 @@ impl App {
 
     unsafe fn request_gallery_covers(&mut self) {
         KillTimer(self.ui.window, GALLERY_RETRY_TIMER);
-        if self.suspended || !self.screen.gallery() || self.ui.lyrics_open() {
+        if self.suspended
+            || (!self.screen.gallery() && !self.followed_artist_view())
+            || self.ui.lyrics_open()
+        {
             return;
         }
         let mut next_retry: Option<Instant> = None;
@@ -787,7 +964,10 @@ impl App {
 
     unsafe fn render_sections(&mut self) {
         let sections = if self.screen == View::Library {
-            self.my_playlists.iter().cloned().collect()
+            self.my_playlists
+                .iter()
+                .map(|library| library.section.clone())
+                .collect()
         } else if self.screen == View::Explore {
             let index = self.explore_feed.section();
             self.sections
@@ -821,10 +1001,73 @@ impl App {
         self.request_gallery_covers();
     }
 
-    unsafe fn tile_action(&mut self, target: TileTarget, title: String, play: bool) {
+    unsafe fn library_playlist_context(
+        &mut self,
+        id: u64,
+        title: String,
+        anchor: Option<cover_transition::Anchor>,
+    ) {
+        let kind = self
+            .my_playlists
+            .as_ref()
+            .and_then(|library| library.kinds.get(&id))
+            .copied();
+        let mut labels = vec!["打开歌单", "播放歌单"];
+        match kind {
+            Some(netease::LibraryPlaylistKind::Custom) => labels.push("删除自建歌单…"),
+            Some(netease::LibraryPlaylistKind::Subscribed) => labels.push("取消收藏…"),
+            _ => {}
+        }
+        match self.ui.library_card_menu(&labels) {
+            Some(choice @ 0..=1) => {
+                self.tile_action(TileTarget::Playlist(id), title, choice == 1, anchor)
+            }
+            Some(2) => {
+                let Some(session) = self.session.clone() else {
+                    return;
+                };
+                let (prompt, action) = match kind {
+                    Some(netease::LibraryPlaylistKind::Custom) => (
+                        format!("删除网易云歌单「{title}」？"),
+                        netease::Edit::Delete(id),
+                    ),
+                    Some(netease::LibraryPlaylistKind::Subscribed) => (
+                        format!("取消收藏歌单「{title}」？"),
+                        netease::Edit::Follow(Origin::Playlist(id), false),
+                    ),
+                    _ => return,
+                };
+                if self.ui.confirm(&prompt) {
+                    self.set_status("正在同步网易云歌单…");
+                    let epoch = self.avatar_generation;
+                    self.send_work(move |tx, hwnd| {
+                        complete(
+                            tx,
+                            hwnd,
+                            Work::LibraryPlaylistEdit(epoch, id, netease::edit(&session, action)),
+                        )
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unsafe fn tile_action(
+        &mut self,
+        target: TileTarget,
+        title: String,
+        play: bool,
+        anchor: Option<cover_transition::Anchor>,
+    ) {
         if let Some(origin) = target.origin() {
             self.back = None;
-            self.open_collection(origin, title);
+            if let Some(anchor) = &anchor {
+                self.ui.begin_gallery_cover(anchor);
+            }
+            let motion = cover_motion::Route::collection(anchor.is_some());
+            self.open_collection_with_motion(origin, title, motion);
+            self.gallery_cover_back = anchor;
             self.play_on_arrival = play;
         } else {
             self.view(View::Online);
@@ -849,11 +1092,19 @@ impl App {
         let item = self.selection().and_then(|index| self.source().get(index));
         self.ui.selection_state(
             item.is_some(),
-            item.is_some_and(|track| matches!(track.origin, Origin::Local(_) | Origin::NetEase(_))),
+            item.is_some_and(|track| {
+                matches!(
+                    track.origin,
+                    Origin::Local(_) | Origin::NetEase(_) | Origin::Authorized(_)
+                )
+            }),
             item.is_some_and(|track| {
                 !matches!(
                     track.origin,
-                    Origin::Local(_) | Origin::NetEase(_) | Origin::Video(_)
+                    Origin::Local(_)
+                        | Origin::NetEase(_)
+                        | Origin::Authorized(_)
+                        | Origin::Video(_)
                 )
             }),
             item.is_some_and(|track| self.is_liked(&track.origin)),
@@ -863,28 +1114,6 @@ impl App {
     unsafe fn set_status(&mut self, status: impl Into<String>) {
         self.status = status.into();
         self.ui.status(&self.status);
-    }
-
-    unsafe fn save(&mut self) {
-        self.library.playback = self.queue.index.map(|index| music::SavedPlayback {
-            tracks: self.queue.tracks.clone(),
-            index,
-            source_id: self.queue.source_id,
-            collection: self.queue.collection.clone(),
-            position_ms: self.player.as_ref().map_or(self.restore_at, |player| {
-                player.position().as_millis() as u64
-            }),
-            shuffle: self.shuffle,
-            mode: match self.mode {
-                Mode::Loop => 1,
-                Mode::Repeat => 2,
-                _ => 0,
-            },
-        });
-        if music::save(&self.state_file, &self.library).is_err() {
-            self.set_status("曲库或音量设置保存失败。");
-        }
-        self.volume_dirty = false;
     }
 
     fn save_soon(&mut self) {
@@ -897,6 +1126,55 @@ impl App {
         }
         self.save_timer.clear();
         self.save();
+    }
+
+    unsafe fn save(&mut self) {
+        let (queue, position_ms) = self.lan.personal.as_ref().map_or_else(
+            || {
+                (
+                    &self.queue,
+                    self.player.as_ref().map_or(self.restore_at, |player| {
+                        player.position().as_millis() as u64
+                    }),
+                )
+            },
+            |personal| (&personal.queue, personal.position_ms),
+        );
+        // v0.1.16 must still be able to parse the user's library after a preview.
+        // Keep source entries and temporary room metadata out of the legacy queue.
+        let saved = |tracks: Vec<Track>, index: usize| music::SavedPlayback {
+            tracks,
+            index,
+            source_id: queue.source_id,
+            collection: queue.collection.clone(),
+            position_ms,
+            shuffle: self.shuffle,
+            mode: match self.mode {
+                Mode::Loop => 1,
+                Mode::Repeat => 2,
+                _ => 0,
+            },
+        };
+        if let Some(index) = queue.index
+            && queue
+                .tracks
+                .get(index)
+                .is_some_and(|t| matches!(t.origin, Origin::Authorized(_)))
+        {
+            self.library.catalog_playback = Some(saved(queue.tracks.clone(), index));
+        } else {
+            self.library.catalog_playback = None;
+            if let Some((tracks, index)) = catalog_tracks::saved_queue(&queue.tracks, queue.index) {
+                self.library.playback = Some(saved(tracks, index));
+            } else if self.library.preferences.catalog_digest.is_none() && !queue.tracks.is_empty()
+            {
+                self.library.playback = None;
+            }
+        }
+        if music::save(&self.state_file, &self.library).is_err() {
+            self.set_status("曲库或音量设置保存失败。");
+        }
+        self.volume_dirty = false;
     }
 
     unsafe fn add(&mut self, paths: Vec<PathBuf>, auto: bool) {
@@ -916,6 +1194,7 @@ impl App {
             cancel.store(true, Ordering::Relaxed);
         }
         self.collection = None;
+        self.collection_motion = cover_motion::Route::Page;
         self.detail_cover_url = None;
         self.detail_thumbnails_pending.clear();
         self.saved_detail_scroll = None;
@@ -951,7 +1230,21 @@ impl App {
     }
 
     unsafe fn open_collection(&mut self, origin: Origin, title: String) {
+        self.open_collection_with_motion(origin, title, cover_motion::Route::CollectionInstant);
+    }
+
+    unsafe fn open_collection_with_motion(
+        &mut self,
+        origin: Origin,
+        title: String,
+        motion: cover_motion::Route,
+    ) {
+        page_transition::cancel(self.ui.window);
+        if motion == cover_motion::Route::CollectionInstant {
+            cover_transition::cancel(self.ui.window);
+        }
         self.reset_collection_request();
+        self.collection_motion = motion;
         self.feed = None;
         self.playlist = match origin {
             Origin::Playlist(id) => Some(id),
@@ -964,11 +1257,12 @@ impl App {
         self.online.clear();
         self.online_title.clone_from(&title);
         self.play_on_arrival = false;
-        self.ui.begin_detail(&title, art_id);
+        self.ui
+            .begin_detail(&title, art_id, matches!(origin, Origin::Artist(_)));
         if self.screen == View::Online {
             self.rebuild(None);
         } else {
-            self.view(View::Online);
+            self.view_with_motion(View::Online, motion);
         }
         self.set_status("");
         self.search_generation += 1;
@@ -1099,6 +1393,7 @@ impl App {
         if let Some(ids) = &self.cloud_likes {
             liked.extend(ids.iter().copied().map(Origin::NetEase));
         }
+        self.linked_hearts(&mut liked);
         liked
     }
 
@@ -1109,6 +1404,13 @@ impl App {
     }
 
     fn is_liked(&self, origin: &Origin) -> bool {
+        if let Origin::Authorized(id) = origin {
+            return self.linked_id(*id).is_some_and(|song| {
+                self.cloud_likes
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&song))
+            });
+        }
         if let Origin::NetEase(id) = origin {
             return self
                 .cloud_likes
@@ -1147,26 +1449,40 @@ impl App {
     }
 
     unsafe fn detail_menu(&mut self) {
-        let Some(origin) = self.collection.clone() else {
+        if self.collection.is_none() {
             return;
-        };
+        }
         let mut labels = vec!["加入播放队列", "收藏 / 关注", "取消收藏 / 关注"];
         if self.ui.detail_has_description() {
             labels.push("查看简介");
         }
-        match self.ui.detail_menu(&labels) {
-            Some(0) if self.queue.tracks.is_empty() && !self.online.is_empty() => {
+        self.ui.detail_menu(&labels);
+    }
+
+    unsafe fn detail_menu_action(&mut self, choice: i32) {
+        let Some(origin) = self.collection.clone() else {
+            return;
+        };
+        if !self.ui.detail_open() {
+            return;
+        }
+        match choice {
+            0 if self.lan_guest() => {
+                self.set_status("一起听期间请选中单曲向房主点歌。");
+            }
+            0 if self.queue.tracks.is_empty() && !self.online.is_empty() => {
                 self.ui.select_index(0);
                 self.play_selected(true);
             }
-            Some(0) => {
+            0 => {
+                self.clear_prefetch();
                 self.queue.tracks.extend(self.online.iter().cloned());
                 self.set_status("已添加到播放队列。");
                 self.save_soon();
             }
-            Some(1) => self.edit_playlist(netease::Edit::Follow(origin, true), false),
-            Some(2) => self.edit_playlist(netease::Edit::Follow(origin, false), false),
-            Some(3) => self.ui.detail_description(),
+            1 => self.edit_playlist(netease::Edit::Follow(origin, true), false),
+            2 => self.edit_playlist(netease::Edit::Follow(origin, false), false),
+            3 => self.ui.detail_description(),
             _ => {}
         }
     }
@@ -1187,13 +1503,16 @@ impl App {
     unsafe fn online_command(&mut self, command: OnlineCommand) {
         match command {
             OnlineCommand::Feed(feed) => {
-                if self.session.is_none() && !matches!(feed, Feed::Recommended | Feed::Charts) {
+                if self.session.is_none() {
                     self.view(View::Account);
                     self.set_status("登录后即可使用此功能。");
                     return;
                 }
+                self.ui.begin_page_transition();
+                page_transition::hold_for_content(self.ui.window);
                 let session = self.session.clone();
                 self.back = None;
+                self.gallery_cover_back = None;
                 self.playlist = None;
                 self.feed = Some(feed);
                 self.online.clear();
@@ -1222,6 +1541,31 @@ impl App {
         }
     }
 
+    unsafe fn start_intelligence(&mut self) {
+        if self.lan_guest() {
+            self.set_status("一起听期间由房主选歌，请先退出房间再开启心动模式。");
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            self.require_login();
+            self.set_status("心动模式需要登录网易云。");
+            return;
+        };
+        let request = (self.avatar_generation, self.generation);
+        if self.intelligence_request == Some(request) {
+            return;
+        }
+        self.intelligence_request = Some(request);
+        self.set_status("正在从「我喜欢的音乐」获取心动推荐…");
+        self.send_work(move |tx, hwnd| {
+            complete(
+                tx,
+                hwnd,
+                Work::Intelligence(request, netease::intelligence::recommendations(&session)),
+            );
+        });
+    }
+
     unsafe fn play_row(&mut self) {
         self.play_selected(false);
     }
@@ -1245,9 +1589,27 @@ impl App {
             }
             _ => {}
         }
+        if self.lan_guest() {
+            match item.origin {
+                Origin::NetEase(_) | Origin::Authorized(_) => self.request_track(&item),
+                _ => self.set_status("请从房间所用的曲库点歌，不会共享本地文件。"),
+            }
+            return;
+        }
         if self.screen == View::Queue {
             self.start(index);
         } else if let Some(row) = self.visible_tracks.iter().position(|&i| i == index) {
+            let key = self.prefetch_key();
+            let prepared = self
+                .prefetch
+                .next_index(&key)
+                .filter(|&next| {
+                    self.queue
+                        .tracks
+                        .get(next)
+                        .is_some_and(|track| track.origin == item.origin)
+                })
+                .and_then(|next| self.prefetch.take_for(&key, next));
             self.queue.radio = self.screen == View::Online && self.feed == Some(Feed::Radio);
             self.queue.collection_epoch = (self.screen == View::Online
                 && self.collection.is_some())
@@ -1262,6 +1624,7 @@ impl App {
                 .clone()
                 .filter(|_| self.screen == View::Online)
                 .map(|origin| (origin, self.online_title.clone()));
+            self.clear_prefetch();
             self.queue.tracks = self
                 .visible_tracks
                 .iter()
@@ -1272,7 +1635,7 @@ impl App {
             } else {
                 0
             };
-            self.start_with_fallback(row, remaining);
+            self.start_with_prepared(row, remaining, prepared);
         }
     }
 
@@ -1341,6 +1704,10 @@ impl App {
     }
 
     unsafe fn play_video(&mut self, id: u64, name: String) {
+        if self.lan_guest() {
+            self.set_status("请先离开一起听房间，再单独播放 MV。");
+            return;
+        }
         let session = self.session.clone();
         self.video_generation += 1;
         let generation = self.video_generation;
@@ -1363,6 +1730,10 @@ impl App {
     }
 
     unsafe fn favorite_track(&mut self, track: Track) {
+        if let Origin::Authorized(id) = track.origin {
+            self.link_favorite(id);
+            return;
+        }
         let liked = self.is_liked(&track.origin);
         if let Origin::NetEase(id) = track.origin {
             let Some(session) = self.session.clone() else {
@@ -1414,6 +1785,44 @@ impl App {
     }
 
     unsafe fn start_with_fallback(&mut self, index: usize, remaining: usize) {
+        self.start_with_prepared(index, remaining, None);
+    }
+
+    unsafe fn start_with_prepared(
+        &mut self,
+        index: usize,
+        remaining: usize,
+        prepared: Option<OnlineAttempt>,
+    ) {
+        if self.lan_guest() {
+            return;
+        }
+        let key = self.prefetch_key();
+        let prepared = prepared.or_else(|| self.prefetch.take_for(&key, index));
+        self.start_audio_in_queue(index, remaining, prepared);
+    }
+
+    unsafe fn start_audio_in_queue(
+        &mut self,
+        index: usize,
+        remaining: usize,
+        prepared: Option<OnlineAttempt>,
+    ) {
+        self.start_audio_with_source(index, remaining, prepared, true);
+    }
+
+    unsafe fn start_audio_with_source(
+        &mut self,
+        index: usize,
+        remaining: usize,
+        prepared: Option<OnlineAttempt>,
+        allow_lx: bool,
+    ) {
+        use crate::lan_room::RoomAudio;
+        self.clear_prefetch();
+        if !self.allow_room_selection(index) {
+            return;
+        }
         let Some(track) = self.queue.tracks.get(index).cloned() else {
             return;
         };
@@ -1437,8 +1846,9 @@ impl App {
         if !self.suspended {
             let item = track.clone();
             let size = if self.ui.lyrics_open() { 512 } else { 192 };
+            let catalog = self.catalog.clone();
             self.send_work(move |tx, hwnd| {
-                if let Some(art) = covers::track_artwork(&item, size) {
+                if let Some(art) = catalog::cover(catalog.as_deref(), &item, size) {
                     complete(tx, hwnd, Work::TrackCover(generation, art));
                 }
             });
@@ -1446,24 +1856,64 @@ impl App {
         let pending = Arc::new(AtomicBool::new(false));
         self.pending = Some(pending.clone());
         let lyric_origin = track.origin.clone();
+        let lx_host = self.lan_lx() && !self.lan_guest();
+        if self.lan_lx() {
+            self.lan.lx_audio = None;
+        }
+        let lx_selection = if allow_lx && matches!(lyric_origin, Origin::NetEase(_)) {
+            self.library.preferences.active_lx()
+        } else {
+            None
+        };
+        let solo = !self.lan_active();
+        let solo_lx_first = solo && self.library.preferences.prefer_lx_for_solo();
+        let lx_source = if lx_host || solo_lx_first {
+            lx_selection.cloned()
+        } else {
+            None
+        };
+        let solo_lx = if solo && !solo_lx_first {
+            lx_selection.cloned()
+        } else {
+            None
+        };
+        let shared_lx = if allow_lx && self.lan_lx() && self.lan_guest() {
+            match &self.lan.follow_audio {
+                Some(RoomAudio::Lx(url)) => Some(url.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let attempting_lx = lx_source.is_some() || shared_lx.is_some();
+        self.catalog_state.lx_playing = attempting_lx;
+        self.catalog_state.solo_lx_reason = None;
         if self.screen == View::Queue {
             self.rebuild(Some(index));
         }
         self.set_status(match track.origin {
+            Origin::Authorized(_) => "正在核对授权曲目与原始音频…",
             Origin::Local(_) => "正在打开音频…",
+            Origin::NetEase(_) if attempting_lx => "正在通过 LX 音源获取音频…",
             _ => "正在缓冲在线音频…",
         });
         self.refresh_player();
+        self.lan_publish(true);
+        if let Origin::Authorized(id) = lyric_origin {
+            self.start_catalog_audio(generation, id, pending);
+            return;
+        }
         let session = self.session.clone();
         let quality = self.library.preferences.quality;
+        let lx_quality = self.library.preferences.lx_quality;
         let cache = music::Cache::new(&self.state_file, self.library.preferences.cache_mib);
-        let stream = self.restore_at == 0;
+        let catalog = self.catalog.clone();
         self.send_work(move |tx, hwnd| match &lyric_origin {
             Origin::Local(path) => {
                 complete(
                     tx.clone(),
                     hwnd,
-                    Work::Audio(generation, music::open_track(&track, &pending, None)),
+                    Work::Audio(generation, music::open_local(path)),
                 );
                 complete(
                     tx,
@@ -1474,37 +1924,146 @@ impl App {
             Origin::NetEase(id) => {
                 let id = *id;
                 let lyric_tx = tx.clone();
+                let lyric_track = track.clone();
                 thread::spawn(move || {
                     complete(
                         lyric_tx,
                         hwnd,
-                        Work::Lyrics(generation, music::online_lyrics(id)),
+                        Work::Lyrics(
+                            generation,
+                            catalog::lyrics_or_else(
+                                catalog.as_deref(),
+                                &lyric_track,
+                                music::online_lyrics(id),
+                            ),
+                        ),
                     )
                 });
-                let user_id = session.as_ref().map_or(0, Session::id);
-                let keep = music::Keep {
-                    cache: cache.clone(),
-                    user: user_id,
-                    song: id,
-                    quality,
-                };
-                let audio = if let Some(file) = cache.open(user_id, id, quality) {
-                    Ok(music::Audio::ready(file))
-                } else {
-                    get_online_audio(
+                if let Some(selection) = solo_lx {
+                    let primary = wait_for_netease(
+                        prepared,
+                        &pending,
+                        NETEASE_IDLE_TIMEOUT,
+                        move |cancelled, progress| {
+                            get_online_audio(
+                                id,
+                                cancelled,
+                                session.as_ref(),
+                                quality,
+                                cache,
+                                Some(progress),
+                            )
+                        },
+                    );
+                    let audio = match primary {
+                        Ok(audio) => Ok(audio),
+                        Err(_) if pending.load(Ordering::Acquire) => return,
+                        Err(error @ music::AudioError::Other(_)) => Err(error),
+                        Err(netease_error) => {
+                            let reason = if matches!(netease_error, music::AudioError::Unavailable)
+                            {
+                                "网易云未提供可播音源"
+                            } else {
+                                "网易云音源响应超时"
+                            };
+                            complete(tx.clone(), hwnd, Work::SoloLxFallback(generation, reason));
+                            match crate::lx_source::enabled::play(
+                                selection,
+                                &track,
+                                id,
+                                lx_quality,
+                                pending.clone(),
+                            ) {
+                                Ok((audio, url)) => {
+                                    complete(
+                                        tx.clone(),
+                                        hwnd,
+                                        Work::LxAudio(generation, RoomAudio::Lx(url), false),
+                                    );
+                                    Ok(audio)
+                                }
+                                Err(lx_error) => Err(music::AudioError::Other(format!(
+                                    "网易云：{}；LX：{}",
+                                    netease_error.message(),
+                                    lx_error.message(),
+                                ))),
+                            }
+                        }
+                    };
+                    if !pending.load(Ordering::Acquire) {
+                        complete(tx, hwnd, Work::Audio(generation, audio));
+                    }
+                    return;
+                }
+                let lx = if let Some(selection) = lx_source {
+                    Some(crate::lx_source::enabled::play(
+                        selection,
                         &track,
                         id,
+                        lx_quality,
+                        pending.clone(),
+                    ))
+                } else {
+                    shared_lx.map(|url| {
+                        crate::lx_source::enabled::open_shared(&url, pending.clone())
+                            .map(|audio| (audio, url))
+                    })
+                };
+                if pending.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(Ok((audio, url))) = lx {
+                    complete(
+                        tx.clone(),
+                        hwnd,
+                        Work::LxAudio(generation, RoomAudio::Lx(url), false),
+                    );
+                    complete(tx, hwnd, Work::Audio(generation, Ok(audio)));
+                    return;
+                }
+                if lx_host || attempting_lx {
+                    complete(
+                        tx.clone(),
+                        hwnd,
+                        Work::LxAudio(generation, RoomAudio::NetEase, attempting_lx || !allow_lx),
+                    );
+                }
+                let audio = if prepared.is_some() {
+                    wait_for_netease(
+                        prepared,
                         &pending,
-                        session.as_ref(),
-                        quality,
-                        stream,
-                        keep,
+                        NETEASE_IDLE_TIMEOUT,
+                        move |cancelled, progress| {
+                            get_online_audio(
+                                id,
+                                cancelled,
+                                session.as_ref(),
+                                quality,
+                                cache,
+                                Some(progress),
+                            )
+                        },
                     )
+                } else {
+                    get_online_audio(id, pending, session.as_ref(), quality, cache, None)
                 };
                 complete(tx, hwnd, Work::Audio(generation, audio));
             }
             _ => {}
         });
+    }
+
+    unsafe fn retry_lx_with_netease(&mut self, position_ms: u64) -> bool {
+        if !self.catalog_state.lx_playing {
+            return false;
+        }
+        let Some(index) = self.queue.index else {
+            return false;
+        };
+        self.start_audio_with_source(index, self.auto_skip, None, false);
+        self.restore_at = position_ms;
+        self.set_status("LX 音源不可用，正在切换到网易云…");
+        true
     }
 
     unsafe fn require_login(&mut self) {
@@ -1528,8 +2087,10 @@ impl App {
     }
 
     unsafe fn add_now_to_playlist(&mut self) {
-        if let Some(Origin::NetEase(id)) = self.current().map(|track| track.origin.clone()) {
-            self.pick_song_playlist(id);
+        match self.current().map(|track| track.origin.clone()) {
+            Some(Origin::NetEase(id)) => self.pick_song_playlist(id),
+            Some(Origin::Authorized(id)) => self.link_playlist(id),
+            _ => {}
         }
     }
 
@@ -1557,16 +2118,36 @@ impl App {
     }
 
     unsafe fn row_context(&mut self, index: usize, track: Track) {
-        let audio = matches!(track.origin, Origin::Local(_) | Origin::NetEase(_));
+        let audio = matches!(
+            track.origin,
+            Origin::Local(_) | Origin::NetEase(_) | Origin::Authorized(_)
+        );
         let mut actions = Vec::new();
         if audio {
-            actions.extend([
-                ("下一首播放", RowAction::Next),
-                ("加入队列末尾", RowAction::Enqueue),
-                ("切换收藏", RowAction::Favorite),
-            ]);
-            if self.screen == View::Queue && self.queue.index != Some(index) {
+            if self.lan_guest() {
+                if matches!(track.origin, Origin::NetEase(_) | Origin::Authorized(_)) {
+                    actions.push(("向房主点这首歌", RowAction::LanRequest));
+                }
+            } else {
+                actions.extend([
+                    ("下一首播放", RowAction::Next),
+                    ("加入队列末尾", RowAction::Enqueue),
+                ]);
+            }
+            actions.push(("切换收藏", RowAction::Favorite));
+            if !self.lan_guest() && self.screen == View::Queue && self.queue.index != Some(index) {
                 actions.push(("从队列移除", RowAction::Remove));
+            }
+            if let Origin::Authorized(id) = track.origin {
+                actions.push(("添加到我的歌单…", RowAction::AddToPlaylist));
+                if self
+                    .catalog
+                    .as_ref()
+                    .and_then(|cat| cat.get(id))
+                    .is_some_and(|r| r.allow_download)
+                {
+                    actions.push(("保存授权原音频…", RowAction::SaveOriginal));
+                }
             }
             if matches!(track.origin, Origin::NetEase(_)) {
                 actions.push(("添加到我的歌单…", RowAction::AddToPlaylist));
@@ -1599,7 +2180,20 @@ impl App {
             return;
         };
         match action {
+            RowAction::Next | RowAction::Enqueue | RowAction::Remove if self.lan_guest() => return,
+            RowAction::Remove
+                if self.queue.tracks.get(index).map(|t| &t.origin) != Some(&track.origin) =>
+            {
+                return;
+            }
+            RowAction::LanRequest => self.request_track(&track),
+            RowAction::SaveOriginal => {
+                if let Origin::Authorized(id) = track.origin {
+                    self.save_catalog_audio(id);
+                }
+            }
             RowAction::Next | RowAction::Enqueue => {
+                self.clear_prefetch();
                 let first = matches!(action, RowAction::Next);
                 if self.queue.tracks.is_empty() {
                     self.queue.tracks.push(track);
@@ -1618,6 +2212,7 @@ impl App {
                 }
             }
             RowAction::Remove => {
+                self.clear_prefetch();
                 self.queue.tracks.remove(index);
                 self.queue.index = self
                     .queue
@@ -1640,11 +2235,11 @@ impl App {
                     }
                 }
             }
-            RowAction::AddToPlaylist => {
-                if let Origin::NetEase(id) = track.origin {
-                    self.pick_song_playlist(id);
-                }
-            }
+            RowAction::AddToPlaylist => match track.origin {
+                Origin::NetEase(id) => self.pick_song_playlist(id),
+                Origin::Authorized(id) => self.link_playlist(id),
+                _ => {}
+            },
             RowAction::RemoveFromPlaylist => {
                 if let (Some(playlist), Origin::NetEase(song)) = (self.playlist, track.origin) {
                     if self
@@ -1693,94 +2288,109 @@ impl App {
         }
     }
 
-    unsafe fn clear_auth(&mut self) {
-        self.auth_generation += 1;
-        self.auth_busy = false;
+    unsafe fn clear_qr(&mut self) {
+        self.qr_request.invalidate();
         self.qr_key = None;
         KillTimer(self.ui.window, QR_TIMER);
         self.ui.qr(None);
+        self.ui.qr_status("");
+    }
+
+    unsafe fn clear_auth(&mut self) {
+        self.clear_qr();
+        self.form_request.invalidate();
+        self.ui.account_status("");
     }
 
     unsafe fn auth_method(&mut self, method: LoginMethod) {
-        self.clear_auth();
+        if self.auth_method == method || self.session.is_some() || self.screen != View::Account {
+            return;
+        }
+        // Do not regenerate a valid QR code merely because the right-hand
+        // form changed. Only that form's in-flight response is stale.
+        self.form_request.invalidate();
         self.auth_method = method;
         self.ui.clear_credentials();
-        self.ui.account(
-            method,
-            self.session
-                .as_ref()
-                .map(|session| session.nickname.as_str()),
-        );
-        self.set_status("");
+        self.ui.account(method, None);
+        self.ui.account_status("");
+    }
+
+    unsafe fn refresh_qr(&mut self) {
+        if self.screen != View::Account || self.session.is_some() || self.suspended {
+            return;
+        }
+        // A poll can be replaced by a refresh. Repeated clicks during the
+        // initial network request are ignored to avoid a request storm.
+        if self.qr_request.is_busy() && self.qr_key.is_none() {
+            return;
+        }
+        self.clear_qr();
+        let Some(epoch) = self.qr_request.start() else {
+            return;
+        };
+        self.ui.qr_status("正在获取二维码…");
+        self.send_work(move |tx, hwnd| complete(tx, hwnd, Work::Qr(epoch, netease::qr_start())));
     }
 
     unsafe fn authenticate(&mut self) {
-        if self.auth_busy || self.session.is_some() {
-            return;
-        }
-        if self.auth_method == LoginMethod::Qr {
-            self.clear_auth();
-            self.auth_busy = true;
-            self.set_status("正在向网易云获取二维码…");
-            let epoch = self.auth_generation;
-            self.send_work(move |tx, hwnd| {
-                complete(tx, hwnd, Work::Qr(epoch, netease::qr_start()))
-            });
+        if self.screen != View::Account
+            || self.session.is_some()
+            || self.suspended
+            || self.form_request.is_busy()
+        {
             return;
         }
         let (name, password, code) = self.ui.credentials();
-        let name = name.trim().to_owned();
-        let code = code.trim().to_owned();
-        let credentials = match self.auth_method {
-            LoginMethod::Email if name.contains('@') && !password.is_empty() => {
-                Login::Email(name, password)
-            }
-            LoginMethod::Phone if valid_phone(&name) && !code.is_empty() => {
-                Login::PhoneCode(name, code)
-            }
-            LoginMethod::Phone if valid_phone(&name) && !password.is_empty() => {
-                Login::PhonePassword(name, password)
-            }
-            _ => {
-                self.set_status("请填写账号和密码或验证码。");
+        let credentials = match login_input(self.auth_method, name, password, code) {
+            Ok(credentials) => credentials,
+            Err(error) => {
+                self.ui.account_status(error);
                 return;
             }
         };
+        let Some(epoch) = self.form_request.start() else {
+            return;
+        };
         self.ui.clear_secret_fields();
-        self.auth_busy = true;
-        self.set_status("正在登录…");
-        let epoch = self.auth_generation;
+        self.ui.account_status("正在登录…");
         self.send_work(move |tx, hwnd| {
             complete(tx, hwnd, Work::Login(epoch, netease::login(credentials)))
         });
     }
 
     unsafe fn check_qr(&mut self) {
-        if self.auth_busy || self.suspended || self.screen != View::Account {
+        if self.suspended || self.screen != View::Account || self.session.is_some() {
             return;
         }
         let Some(key) = self.qr_key.clone() else {
             return;
         };
-        self.auth_busy = true;
-        let epoch = self.auth_generation;
+        let Some(epoch) = self.qr_request.start() else {
+            return;
+        };
         self.send_work(move |tx, hwnd| {
             complete(tx, hwnd, Work::QrState(epoch, netease::qr_check(&key)))
         });
     }
 
     unsafe fn sms(&mut self) {
-        if self.auth_busy {
+        if self.screen != View::Account
+            || self.auth_method != LoginMethod::Phone
+            || self.session.is_some()
+            || self.suspended
+            || self.form_request.is_busy()
+        {
             return;
         }
         let phone = self.ui.account_name().trim().to_owned();
         if !valid_phone(&phone) {
-            self.set_status("请输入 11 位中国大陆手机号。");
+            self.ui.account_status("请输入 11 位中国大陆手机号。");
             return;
         }
-        self.auth_busy = true;
-        self.set_status("正在申请发送验证码…");
-        let epoch = self.auth_generation;
+        let Some(epoch) = self.form_request.start() else {
+            return;
+        };
+        self.ui.account_status("正在申请发送验证码…");
         self.send_work(move |tx, hwnd| {
             complete(tx, hwnd, Work::Sms(epoch, netease::send_code(&phone)))
         });
@@ -1792,8 +2402,8 @@ impl App {
         if let Some(session) = self.session.clone() {
             let generation = self.avatar_generation;
             self.send_work(move |tx, hwnd| {
-                if let Some(avatar) = netease::profile_avatar(&session) {
-                    complete(tx, hwnd, Work::ProfileAvatar(generation, avatar));
+                if let Some((avatar, url)) = netease::profile_avatar(&session) {
+                    complete(tx, hwnd, Work::ProfileAvatar(generation, avatar, url));
                 }
             });
         }
@@ -1804,8 +2414,10 @@ impl App {
         self.ui.clear_credentials();
         let saved = session.save(&self.state_file).is_ok();
         self.ui.account(self.auth_method, Some(&session.nickname));
+        self.clear_prefetch();
         self.session = Some(session);
         self.load_avatar();
+        self.load_links();
         self.reset_cloud_likes();
         self.library_generation += 1;
         self.library_loading = false;
@@ -1822,6 +2434,7 @@ impl App {
         } else {
             "已登录，但无法在本机保存登录状态。"
         });
+        self.lan_retry_after_login();
         if retry && let Some(index) = self.queue.index {
             self.start(index);
         }
@@ -1832,10 +2445,12 @@ impl App {
             self.set_status("无法删除保存的登录状态。");
             return;
         }
+        self.clear_prefetch();
         if let Some(session) = self.session.take() {
             thread::spawn(move || netease::logout(session));
         }
         self.load_avatar();
+        self.load_links();
         self.reset_cloud_likes();
         self.library_generation += 1;
         self.library_loading = false;
@@ -1845,11 +2460,109 @@ impl App {
         self.online.clear();
         self.feed = None;
         self.back = None;
-        self.auth_method(LoginMethod::Qr);
+        self.clear_auth();
+        self.ui.clear_credentials();
+        self.auth_method = LoginMethod::default();
+        self.ui.account(self.auth_method, None);
+        self.refresh_qr();
         self.set_status("已退出本机的网易云账号。");
     }
 
+    fn clear_prefetch(&mut self) {
+        self.prefetch_revision = self.prefetch_revision.wrapping_add(1);
+        self.prefetch.clear();
+    }
+
+    fn effective_mode(&self) -> Mode {
+        if self.shuffle && !matches!(self.mode, Mode::Repeat) {
+            Mode::Shuffle
+        } else {
+            self.mode
+        }
+    }
+
+    fn prefetch_key(&self) -> PrefetchKey {
+        (
+            self.generation,
+            self.prefetch_revision,
+            self.effective_mode(),
+            self.session.as_ref().map(Session::id),
+            self.library.preferences.quality,
+        )
+    }
+
+    fn prefetch_next(&mut self) {
+        if self.lan_guest() || self.lan_catalog() {
+            return;
+        }
+        let Some(player) = self.player.as_ref() else {
+            return;
+        };
+        if !player.playing()
+            || player.buffering()
+            || player.duration.is_zero()
+            || player.duration.saturating_sub(player.position()) > Duration::from_secs(40)
+            || self.library.preferences.cache_mib == 0
+            || self.lan_lx()
+            || !self.lan_active() && self.library.preferences.prefer_lx_for_solo()
+            || self.queue.radio && self.queue.index == self.queue.tracks.len().checked_sub(1)
+        {
+            return;
+        }
+        let key = self.prefetch_key();
+        let next = if let Some(next) = self.prefetch.next_index(&key) {
+            next
+        } else {
+            let Some(next) = self.queue.step(true, true, key.2) else {
+                return;
+            };
+            self.prefetch.reserve(key, next);
+            next
+        };
+        let Some(Track {
+            origin: Origin::NetEase(id),
+            ..
+        }) = self.queue.tracks.get(next)
+        else {
+            return;
+        };
+        let id = *id;
+        if self
+            .current()
+            .is_some_and(|track| track.origin == Origin::NetEase(id))
+        {
+            return;
+        }
+        let Some(fetch) = self.prefetch.begin(&key) else {
+            return;
+        };
+        let session = self.session.clone();
+        let cache = music::Cache::new(&self.state_file, self.library.preferences.cache_mib);
+        self.send_work(move |tx, hwnd| {
+            let attempt_id = fetch.id;
+            let ready = get_online_audio(
+                id,
+                fetch.cancel.clone(),
+                session.as_ref(),
+                key.4,
+                cache,
+                Some(fetch.progress.clone()),
+            );
+            fetch.finish(ready);
+            complete(tx, hwnd, Work::Prefetched(attempt_id));
+        });
+    }
+
     unsafe fn move_queue(&mut self, forward: bool, automatic: bool) {
+        if self.lan_guest() {
+            if !automatic {
+                self.set_status("一起听的下一首由房主控制，你可以点歌。");
+            }
+            return;
+        }
+        if forward && self.lan_play_approved() {
+            return;
+        }
         if forward
             && self.queue.radio
             && self
@@ -1861,6 +2574,7 @@ impl App {
                 self.queue.radio = false;
                 return;
             };
+            self.clear_prefetch();
             self.finish_listen();
             self.player = None;
             self.queue.radio = false;
@@ -1875,18 +2589,22 @@ impl App {
             });
             return;
         }
-        let mode = if self.shuffle && !matches!(self.mode, Mode::Repeat) {
-            Mode::Shuffle
+        let mode = self.effective_mode();
+        let prepared = if forward && automatic {
+            let key = self.prefetch_key();
+            self.prefetch.take(&key)
         } else {
-            self.mode
+            None
         };
-        if let Some(index) = self.queue.step(forward, automatic, mode) {
+        let next =
+            prepared.or_else(|| self.queue.step(forward, automatic, mode).map(|i| (i, None)));
+        if let Some((index, prepared)) = next {
             let remaining = if automatic && !matches!(mode, Mode::Repeat) {
                 self.queue.tracks.len().saturating_sub(1).min(8)
             } else {
                 0
             };
-            self.start_with_fallback(index, remaining);
+            self.start_with_prepared(index, remaining, prepared);
         } else if automatic {
             self.finish_listen();
             self.player = None;
@@ -1896,9 +2614,14 @@ impl App {
     }
 
     unsafe fn toggle(&mut self) {
+        if self.lan_guest() {
+            self.set_status("一起听的播放和暂停由房主控制，可调整本机音量。");
+            return;
+        }
         if let Some(player) = &mut self.player {
             if player.playing() {
                 player.pause();
+                self.clear_prefetch();
                 self.pause_listen();
             } else if let Err(error) = player.resume() {
                 self.set_status(error);
@@ -1918,7 +2641,11 @@ impl App {
             self.play_row();
             return;
         }
+        if !self.player.as_ref().is_some_and(Player::playing) {
+            lyric_follow::settle(self.ui.window);
+        }
         self.refresh_player();
+        self.lan_publish(false);
     }
 
     fn pause_listen(&mut self) {
@@ -1954,14 +2681,31 @@ impl App {
             controls.update(self.current(), self.player.as_ref());
         }
         self.refresh_timeline();
-        KillTimer(self.ui.window, TIMER);
-        if self.player.as_ref().is_some_and(Player::playing) {
-            SetTimer(
-                self.ui.window,
-                TIMER,
-                if self.suspended { 600 } else { 250 },
-                None,
-            );
+        self.reset_playback_timer();
+    }
+
+    unsafe fn reset_playback_timer(&self) {
+        let interval = if let Some(player) = self.player.as_ref().filter(|p| p.playing()) {
+            if !player.duration.is_zero()
+                && !player.buffering()
+                && player.duration.saturating_sub(player.position()) <= Duration::from_secs(1)
+            {
+                20 // Only briefly near the boundary, including while in the tray.
+            } else if self.suspended {
+                600
+            } else if self.ui.lyrics_open() {
+                60
+            } else {
+                250
+            }
+        } else {
+            0
+        };
+        if self.timer_interval.replace(interval) != interval {
+            KillTimer(self.ui.window, TIMER);
+            if interval > 0 {
+                SetTimer(self.ui.window, TIMER, interval, None);
+            }
         }
     }
 
@@ -1979,12 +2723,45 @@ impl App {
 
     unsafe fn tick(&mut self) {
         self.flush_save();
-        if self.player.as_ref().is_some_and(Player::finished) {
-            self.move_queue(true, true);
+        if let Some(player) = self.player.as_ref().filter(|p| p.finished()) {
+            if let Some(error) = player.stream_error() {
+                let position = player.position().as_millis() as u64;
+                if self.retry_lx_with_netease(position) {
+                    return;
+                }
+                self.lan_audio_failed(&format!("本机音频中断：{error} 等待下一首。"));
+                let position_ms = self
+                    .player
+                    .as_ref()
+                    .map_or(0, |p| p.position().as_millis() as u64);
+                self.restore_at = position_ms;
+                self.clear_prefetch();
+                self.finish_listen();
+                self.player = None;
+                if self.lan_guest() {
+                    self.set_status(format!("{error} 等待房主下一首。"));
+                } else {
+                    self.set_status(format!("{error} 已保留播放位置，按播放键可重试。"));
+                }
+                self.refresh_player();
+            } else {
+                self.move_queue(true, true);
+            }
+        } else {
+            let buffering = self.player.as_ref().is_some_and(Player::buffering);
+            if buffering && self.status.is_empty() {
+                self.set_status(STREAM_BUFFERING);
+            } else if !buffering && self.status == STREAM_BUFFERING {
+                self.set_status("");
+            }
+            self.prefetch_next();
         }
+        self.reset_playback_timer();
         if !self.suspended {
             self.refresh_timeline();
-            self.update_lyrics(false);
+            if !self.scrub {
+                self.update_lyrics(false);
+            }
         }
     }
 
@@ -2011,34 +2788,51 @@ impl App {
     }
 
     unsafe fn seek(&mut self, code: u32) {
+        if self.lan_guest() {
+            self.scrub = false;
+            self.refresh_timeline();
+            return;
+        }
         if code == TB_THUMBTRACK {
             self.scrub = true;
             self.refresh_timeline();
             return;
         }
         self.scrub = false;
+        let mut sought = false;
         if code != SEEK_CANCEL
             && let Some(player) = &mut self.player
         {
             let position = player
                 .duration
                 .mul_f64(f64::from(self.ui.seek_position()) / 10_000.0);
-            if let Err(error) = player.seek(position) {
-                self.set_status(error);
+            match player.seek(position) {
+                Ok(()) => {
+                    sought = true;
+                    self.ui.reset_lyric_follow();
+                }
+                Err(error) => self.set_status(error),
             }
         }
         self.refresh_timeline();
-        self.update_lyrics(false);
+        self.update_lyrics(sought);
+        if sought {
+            self.lan_publish(true);
+        }
     }
 
     unsafe fn seek_lyric(&mut self, milliseconds: u64) {
+        if self.lan_guest() {
+            return;
+        }
         if let Some(player) = &mut self.player {
             let position = std::time::Duration::from_millis(milliseconds).min(player.duration);
-            if let Err(error) = player.seek(position) {
-                self.set_status(error);
+            match player.seek(position) {
+                Ok(()) => self.lan_publish(true),
+                Err(error) => self.set_status(error),
             }
         }
-        self.ui.follow_lyrics();
+        self.ui.reset_lyric_follow();
         self.refresh_timeline();
         self.update_lyrics(true);
     }
@@ -2046,6 +2840,8 @@ impl App {
     unsafe fn drain(&mut self) {
         while let Ok(work) = self.rx.try_recv() {
             match work {
+                Work::Link(ev) => self.on_link(ev),
+                Work::Catalog(ev) => self.on_catalog(ev),
                 Work::Imported(tracks, auto) => {
                     let first = tracks.first().cloned();
                     let mut existing: HashSet<_> = self
@@ -2078,7 +2874,9 @@ impl App {
                     if self.screen == View::Local {
                         self.rebuild(None);
                     }
-                    if let (true, Some(track)) = (auto, first) {
+                    if !self.lan_guest()
+                        && let (true, Some(track)) = (auto, first)
+                    {
                         self.view(View::Local);
                         let index = self
                             .library
@@ -2086,6 +2884,7 @@ impl App {
                             .iter()
                             .position(|item| item.origin == track.origin)
                             .unwrap_or(0);
+                        self.clear_prefetch();
                         self.queue.tracks = self.library.local.clone();
                         self.queue.collection = None;
                         self.queue.source_id = 0;
@@ -2099,6 +2898,7 @@ impl App {
                 {
                     match result {
                         Ok(mut collection) => {
+                            catalog_tracks::enrich(self.catalog.as_deref(), &mut collection.tracks);
                             self.online = std::mem::take(&mut collection.tracks);
                             self.online_title.clone_from(&collection.title);
                             self.detail_cover_url.clone_from(&collection.art);
@@ -2158,8 +2958,10 @@ impl App {
                     }
                 }
                 Work::CollectionBatch(epoch, result) => {
-                    if let Ok(tracks) = result {
+                    if let Ok(mut tracks) = result {
+                        catalog_tracks::enrich(self.catalog.as_deref(), &mut tracks);
                         if self.queue.collection_epoch == Some(epoch) {
+                            self.clear_prefetch();
                             self.queue.tracks.extend_from_slice(&tracks);
                         }
                         if epoch == self.search_generation && self.collection.is_some() {
@@ -2202,12 +3004,22 @@ impl App {
                     }
                 }
                 Work::Search(generation, result) if generation == self.search_generation => {
+                    if self.followed_artist_view() && !page_transition::running(self.ui.window) {
+                        self.ui.begin_page_transition();
+                    }
                     match result {
-                        Ok((title, tracks)) => {
+                        Ok((title, mut tracks)) => {
+                            catalog_tracks::enrich(self.catalog.as_deref(), &mut tracks);
                             self.online = tracks;
                             self.online_title = title;
                             self.ui.cloud_tools(self.feed == Some(Feed::Cloud));
-                            self.set_status(if self.online.is_empty() {
+                            self.set_status(if self.followed_artist_view() {
+                                if self.online.is_empty() {
+                                    "没有关注的歌手。"
+                                } else {
+                                    "点击歌手查看详情。"
+                                }
+                            } else if self.online.is_empty() {
                                 "没有找到歌曲。"
                             } else {
                                 "双击歌曲即可播放。"
@@ -2225,25 +3037,104 @@ impl App {
                         }
                         Err(error) => self.set_status(error),
                     }
+                    page_transition::content_ready(self.ui.window);
+                }
+                Work::LanQueueBatch(epoch, tracks) => self.lan_queue_details(epoch, tracks),
+                Work::LanRequestTitle(room, song, title) => {
+                    self.lan_request_title(room, song, title)
+                }
+                Work::Prefetched(id) => self.prefetch.complete(id),
+                Work::LanMetadata(generation, track) if generation == self.generation => {
+                    if let Some(index) = self.queue.index
+                        && self
+                            .queue
+                            .tracks
+                            .get(index)
+                            .is_some_and(|t| t.origin == track.origin)
+                    {
+                        if let Some(player) = self.player.as_mut()
+                            && player.duration.is_zero()
+                        {
+                            player.duration = Duration::from_millis(track.milliseconds);
+                        }
+                        self.queue.tracks[index] = track.clone();
+                        if self.screen == View::Queue {
+                            self.rebuild(Some(index));
+                        }
+                        self.refresh_player();
+                        let catalog = self.catalog.clone();
+                        self.send_work(move |tx, hwnd| {
+                            if let Some(art) = catalog::cover(catalog.as_deref(), &track, 192) {
+                                complete(tx, hwnd, Work::TrackCover(generation, art));
+                            }
+                        });
+                    }
+                }
+                Work::LxAudio(generation, choice, fallback) if generation == self.generation => {
+                    self.catalog_state.lx_playing =
+                        matches!(choice, crate::lan_room::RoomAudio::Lx(_));
+                    if self.lan_lx() {
+                        self.lan.lx_audio = Some(choice);
+                        if !self.lan_guest() {
+                            self.lan_publish(false);
+                        }
+                    }
+                    if fallback {
+                        self.set_status("LX 音源不可用，正在切换到网易云…");
+                    }
+                }
+                Work::SoloLxFallback(generation, reason) if generation == self.generation => {
+                    self.catalog_state.solo_lx_reason = Some(reason);
+                    self.set_status(format!("{reason}，正在尝试 LX…"));
                 }
                 Work::Audio(generation, result) if generation == self.generation => {
                     self.pending = None;
                     let duration = self.current().map_or(0, |track| track.milliseconds);
                     let position = std::mem::take(&mut self.restore_at);
                     let output = self.library.preferences.output_device.clone();
-                    match result.and_then(|file| {
-                        Player::open(file, duration, self.library.volume, position, output)
-                            .map_err(music::AudioError::Other)
+                    let guest_open = self.lan_guest_open();
+                    if self.lan_guest() && guest_open.is_none() {
+                        continue;
+                    }
+                    match result.and_then(|source| {
+                        if let Some((target, playing)) = guest_open {
+                            // Do not open an output stream on a paused room, nor
+                            // let Player wrap to zero near the end of a shorter edition.
+                            let start = playing
+                                && (duration == 0 || duration.saturating_sub(target) >= 120);
+                            Player::open_with_state(
+                                source,
+                                duration,
+                                self.library.volume,
+                                target.min(if duration == 0 { u64::MAX } else { duration }),
+                                output,
+                                self.library.preferences.equalizer,
+                                self.library.preferences.replay_gain,
+                                start,
+                            )
+                        } else {
+                            Player::open(
+                                source,
+                                duration,
+                                self.library.volume,
+                                position,
+                                output,
+                                self.library.preferences.equalizer,
+                                self.library.preferences.replay_gain,
+                            )
+                        }
+                        .map_err(music::AudioError::Other)
                     }) {
                         Ok(player) => {
                             let duration = player.duration.as_secs();
+                            let playing = player.playing();
                             self.player = Some(player);
                             if let (Some(session), Some(Origin::NetEase(id))) = (
                                 self.session.clone(),
                                 self.current().map(|track| &track.origin),
                             ) {
                                 self.listen_track = Some((session, *id, self.queue.source_id));
-                                self.listening_since = Some(std::time::Instant::now());
+                                self.listening_since = playing.then(Instant::now);
                             }
                             if let (Some(account), Some(track)) =
                                 (self.lastfm.clone(), self.current().cloned())
@@ -2252,15 +3143,33 @@ impl App {
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map_or(0, |time| time.as_secs());
                                 self.lastfm_track = Some((track.clone(), duration, time));
-                                self.listening_since = Some(std::time::Instant::now());
-                                thread::spawn(move || account.now_playing(&track, duration));
+                                self.listening_since = playing.then(Instant::now);
+                                if playing {
+                                    thread::spawn(move || account.now_playing(&track, duration));
+                                }
                             }
                             if self.media_keys.is_none() {
                                 self.media_keys = media_keys::MediaKeys::new(self.ui.window).ok();
                             }
-                            self.set_status("");
+                            if matches!(
+                                self.current().map(|t| &t.origin),
+                                Some(Origin::Authorized(_))
+                            ) {
+                                self.set_status(self.catalog_state.audio_label.clone());
+                            } else if self.catalog_state.lx_playing && !self.lan_active() {
+                                let status = self.catalog_state.solo_lx_reason.map_or_else(
+                                    || "正在使用 LX 音源。".to_owned(),
+                                    |reason| format!("{reason}，正在使用 LX 备用音源。"),
+                                );
+                                self.set_status(status);
+                            } else {
+                                self.set_status("");
+                            }
                         }
                         Err(music::AudioError::Unavailable) => {
+                            self.lan_audio_failed(
+                                "本机没有这首歌的播放权限。可登录后重试；也会继续等房主下一首。",
+                            );
                             let next = self.queue.index.and_then(|index| {
                                 (index + 1 < self.queue.tracks.len()).then_some(index + 1)
                             });
@@ -2281,56 +3190,54 @@ impl App {
                                 self.ui.audio_sign_in(true);
                             }
                         }
-                        Err(music::AudioError::Other(error)) => self.set_status(error),
+                        Err(music::AudioError::TimedOut) => {
+                            self.lan_audio_failed("等待在线音源响应超时。");
+                            self.set_status("等待在线音源响应超时。");
+                        }
+                        Err(music::AudioError::Other(error)) => {
+                            if self.retry_lx_with_netease(position) {
+                                continue;
+                            }
+                            self.lan_audio_failed(&format!("本机音频打开失败：{error}"));
+                            self.set_status(error);
+                        }
                     }
                     self.refresh_player();
+                    self.lan_publish(false);
                 }
                 Work::Lyrics(generation, lyrics) if generation == self.generation => {
                     self.source_lyrics = lyrics;
                     self.update_lyrics(true);
                 }
-                Work::Qr(epoch, result) if epoch == self.auth_generation => {
-                    self.auth_busy = false;
-                    match result {
-                        Ok((key, matrix)) => {
-                            self.qr_key = Some(key);
-                            self.ui.qr(Some(&matrix));
-                            self.set_status("用网易云音乐 App 扫码并确认。");
-                            SetTimer(self.ui.window, QR_TIMER, 2300, None);
-                        }
-                        Err(error) => self.set_status(error),
-                    }
-                }
-                Work::QrState(epoch, result) if epoch == self.auth_generation => {
-                    self.auth_busy = false;
-                    match result {
-                        Ok(QrCheck::Waiting) => self.set_status("用网易云音乐 App 扫码并确认。"),
-                        Ok(QrCheck::Scanned) => self.set_status("已扫码，请在手机上确认。"),
-                        Ok(QrCheck::Expired) => {
-                            self.clear_auth();
-                            self.set_status("二维码已过期，请重新生成。");
-                        }
-                        Ok(QrCheck::Authenticated(session)) => self.signed_in(session),
-                        Err(error) => {
-                            self.clear_auth();
-                            self.set_status(error);
+                Work::Qr(epoch, result) if self.qr_request.complete(epoch) => match result {
+                    Ok((key, matrix)) => {
+                        self.qr_key = Some(key);
+                        self.ui.qr(Some(&matrix));
+                        self.ui.qr_status("用网易云音乐 App 扫码并确认。");
+                        if !self.suspended {
+                            SetTimer(self.ui.window, QR_TIMER, QR_POLL_MS, None);
                         }
                     }
-                }
-                Work::Login(epoch, result) if epoch == self.auth_generation => {
-                    self.auth_busy = false;
-                    match result {
-                        Ok(session) => self.signed_in(session),
-                        Err(error) => self.set_status(error),
+                    Err(error) => self.ui.qr_status(&error),
+                },
+                Work::QrState(epoch, result) if self.qr_request.complete(epoch) => match result {
+                    Ok(QrCheck::Waiting) => self.ui.qr_status("用网易云音乐 App 扫码并确认。"),
+                    Ok(QrCheck::Scanned) => self.ui.qr_status("已扫码，请在手机上确认。"),
+                    Ok(QrCheck::Expired) => {
+                        self.clear_qr();
+                        self.ui.qr_status("二维码已过期，请刷新。");
                     }
-                }
-                Work::Sms(epoch, result) if epoch == self.auth_generation => {
-                    self.auth_busy = false;
-                    match result {
-                        Ok(()) => self.set_status("验证码已发送。"),
-                        Err(error) => self.set_status(error),
-                    }
-                }
+                    Ok(QrCheck::Authenticated(session)) => self.signed_in(session),
+                    Err(_) => self.ui.qr_status("暂时无法查询，稍后自动重试。"),
+                },
+                Work::Login(epoch, result) if self.form_request.complete(epoch) => match result {
+                    Ok(session) => self.signed_in(session),
+                    Err(error) => self.ui.account_status(&error),
+                },
+                Work::Sms(epoch, result) if self.form_request.complete(epoch) => match result {
+                    Ok(()) => self.ui.account_status("验证码已发送。"),
+                    Err(error) => self.ui.account_status(&error),
+                },
                 Work::CloudLikes(epoch, result) if epoch == self.avatar_generation => {
                     self.likes_loading = false;
                     if let Ok(ids) = result {
@@ -2342,6 +3249,8 @@ impl App {
                         if self.status == "正在读取网易云喜欢列表，请稍后再试。" {
                             self.set_status("");
                         }
+                    } else if self.status.contains("正在读取网易云喜欢列表") {
+                        self.set_status("读取网易云喜欢列表失败。请检查网络后再次点击收藏。");
                     }
                 }
                 Work::Liked(epoch, id, liked, result) if epoch == self.avatar_generation => {
@@ -2385,20 +3294,48 @@ impl App {
                     }
                 }
                 Work::Radio(result)
-                    if self
-                        .queue
-                        .index
-                        .is_some_and(|index| index + 1 == self.queue.tracks.len())
+                    if !self.lan_guest()
+                        && self
+                            .queue
+                            .index
+                            .is_some_and(|index| index + 1 == self.queue.tracks.len())
                         && self.player.is_none() =>
                 {
                     match result {
                         Ok((_, tracks)) if !tracks.is_empty() => {
                             let next = self.queue.tracks.len();
+                            self.clear_prefetch();
                             self.queue.tracks.extend(tracks);
                             self.queue.radio = true;
                             self.start(next);
                         }
                         Ok(_) => self.set_status("私人 FM 暂无更多歌曲。"),
+                        Err(error) => self.set_status(error),
+                    }
+                }
+                Work::Intelligence(request, result)
+                    if self.intelligence_request == Some(request) =>
+                {
+                    self.intelligence_request = None;
+                    // Ignore stale responses rather than replacing playback
+                    // chosen after the request or coming from a signed-out account.
+                    if self.lan_guest() || request != (self.avatar_generation, self.generation) {
+                        continue;
+                    }
+                    match result {
+                        Ok(list) => {
+                            let count = list.tracks.len();
+                            self.clear_prefetch();
+                            self.queue.tracks = list.tracks;
+                            self.queue.radio = false;
+                            self.queue.source_id = list.playlist_id;
+                            // The suggested songs are not necessarily present
+                            // in the source playlist, so locate them in Queue.
+                            self.queue.collection = None;
+                            self.queue.collection_epoch = None;
+                            self.start_with_fallback(0, count.saturating_sub(1).min(8));
+                            self.set_status(format!("心动模式 · 正在缓冲，已推荐 {count} 首。"));
+                        }
                         Err(error) => self.set_status(error),
                     }
                 }
@@ -2497,11 +3434,29 @@ impl App {
                         self.request_gallery_covers();
                     }
                 }
-                Work::ProfileAvatar(epoch, cover) if epoch == self.avatar_generation => {
+                Work::ProfileAvatar(epoch, cover, url) if epoch == self.avatar_generation => {
+                    if let Some(session) = &mut self.session {
+                        session.cache_avatar_url(url);
+                    }
                     self.ui.avatar(Some(cover));
                 }
                 Work::TrackCover(epoch, cover) if epoch == self.generation && !self.suspended => {
                     self.ui.track_cover(Some(cover))
+                }
+                Work::LibraryPlaylistEdit(epoch, id, result) if epoch == self.avatar_generation => {
+                    match result {
+                        Ok(()) => {
+                            if let Some(library) = self.my_playlists.as_mut() {
+                                library.kinds.remove(&id);
+                                library.section.tiles.retain(|tile| tile.id != id);
+                            }
+                            if self.screen == View::Library {
+                                self.render_sections();
+                            }
+                            self.set_status("已同步到网易云。");
+                        }
+                        Err(error) => self.set_status(error),
+                    }
                 }
                 Work::LibraryPlaylists(epoch, result) if epoch == self.library_generation => {
                     self.library_loading = false;
@@ -2529,11 +3484,7 @@ impl App {
             EXPLORE => self.view(View::Explore),
             NAV_BACK => self.step_navigation(false),
             NAV_FORWARD => self.step_navigation(true),
-            PROFILE => {
-                let command = self.ui.profile_menu(self.session.is_some());
-                self.command(command);
-                self.drain();
-            }
+            PROFILE => self.ui.profile_menu(self.session.is_some()),
             LOCAL => self.view(View::Library),
             LIB_LOCAL => self.view(View::Local),
             LIB_PLAYLISTS => {
@@ -2559,7 +3510,6 @@ impl App {
                 } else {
                     "登录后会加载歌单和封面。"
                 });
-                self.authenticate();
             }
             LIB_CLOUD | LIB_RECENT => {
                 let feed = match id {
@@ -2569,13 +3519,17 @@ impl App {
                 self.online_command(OnlineCommand::Feed(feed));
             }
             DISCOVER_RECOMMENDED | DISCOVER_CHARTS | DISCOVER_ARTISTS | DISCOVER_ALBUMS => {
-                self.gallery_retry.clear();
-                self.explore_feed = match id {
+                let category = match id {
                     DISCOVER_CHARTS => HomeFeed::Charts,
                     DISCOVER_ARTISTS => HomeFeed::Artists,
                     DISCOVER_ALBUMS => HomeFeed::Albums,
                     _ => HomeFeed::Recommended,
                 };
+                if self.explore_feed != category {
+                    self.ui.begin_page_transition();
+                    self.gallery_retry.clear();
+                    self.explore_feed = category;
+                }
                 self.render_sections();
             }
             CLOUD_UPLOAD => {
@@ -2605,8 +3559,8 @@ impl App {
             QUEUE => self.view(View::Queue),
             ACCOUNT => self.view(View::Account),
             SETTINGS => {
-                if let Some(setting) = self.ui.settings_menu(&self.library.preferences) {
-                    self.setting(setting);
+                if !settings::open(self.ui.window, &self.library.preferences) {
+                    self.set_status("无法打开设置窗口。");
                 }
                 self.drain();
             }
@@ -2619,24 +3573,24 @@ impl App {
                     .unwrap();
                 self.choose_search_tab(tab.checked_sub(1).map(|index| search::KINDS[index]));
             }
-            ONLINE_MENU => {
-                if let Some(command) = self.ui.online_menu() {
-                    self.online_command(command);
-                }
-                self.drain();
+            ONLINE_MENU => self.ui.online_menu(),
+            POPUP_ONLINE_FIRST..=POPUP_CREATE_PLAYLIST if self.screen == View::Library => {
+                let command = ONLINE_FEEDS
+                    .get((id - POPUP_ONLINE_FIRST) as usize)
+                    .copied()
+                    .map(OnlineCommand::Feed)
+                    .unwrap_or(OnlineCommand::CreatePlaylist);
+                self.online_command(command);
             }
-            BACK => {
-                if let Some((title, tracks, feed)) = self.back.take() {
-                    self.search_generation += 1;
-                    self.clear_collection();
-                    self.playlist = None;
-                    self.feed = feed;
-                    self.ui.cloud_tools(feed == Some(Feed::Cloud));
-                    self.online_title = title;
-                    self.online = tracks;
-                    self.set_status("");
-                    self.rebuild(None);
+            POPUP_HEART_MODE if self.screen == View::Library => self.start_intelligence(),
+            LISTEN_ROOM => self.lan_window(),
+            LISTEN_ACCEPT | LISTEN_DENY | LISTEN_DISMISS => {
+                if let Some((review, approve)) = self.ui.take_listen_decision() {
+                    self.lan_badge_decide(review, approve);
                 }
+            }
+            POPUP_DETAIL_FIRST..=POPUP_DETAIL_LAST => {
+                self.detail_menu_action(id - POPUP_DETAIL_FIRST)
             }
             ADD_FILES => {
                 let paths = self.ui.pick_files();
@@ -2663,23 +3617,33 @@ impl App {
             PREVIOUS => self.move_queue(false, false),
             TOGGLE => self.toggle(),
             NEXT => self.move_queue(true, false),
+            MODE | SHUFFLE if self.lan_guest() => self.set_status("播放顺序跟随房主。"),
             MODE => {
+                self.clear_prefetch();
                 self.mode = self.mode.cycle();
                 self.refresh_player();
             }
             SHUFFLE => {
+                self.clear_prefetch();
                 self.shuffle = !self.shuffle;
                 self.ui.shuffle(self.shuffle);
             }
             FAVORITE_NOW => self.keyboard_action(5),
             LYRICS => {
+                let slide = !self.ui.lyrics_fullscreen()
+                    && lyrics_transition::begin(self.ui.window, !self.ui.lyrics_open());
                 self.ui.toggle_lyrics();
                 self.update_lyrics(true);
+                self.reset_playback_timer();
+                if slide {
+                    lyrics_transition::finish(self.ui.window);
+                }
                 if self.ui.lyrics_open() && !self.ui.has_large_track_cover() {
                     if let Some(track) = self.current().cloned() {
                         let epoch = self.generation;
+                        let catalog = self.catalog.clone();
                         self.send_work(move |tx, hwnd| {
-                            if let Some(cover) = covers::track_artwork(&track, 512) {
+                            if let Some(cover) = catalog::cover(catalog.as_deref(), &track, 512) {
                                 complete(tx, hwnd, Work::TrackCover(epoch, cover));
                             }
                         });
@@ -2691,11 +3655,14 @@ impl App {
                 }
             }
             LYRICS_ADD => self.add_now_to_playlist(),
-            LYRICS_EXPAND => self.ui.toggle_lyrics_fullscreen(),
+            LYRICS_EXPAND => {
+                lyrics_transition::cancel(self.ui.window);
+                self.ui.toggle_lyrics_fullscreen();
+            }
             LOCATE_TRACK => self.locate_track(),
             TRAY_RESTORE => self.restore(),
             TRAY_QUIT => self.quit(),
-            QR => self.auth_method(LoginMethod::Qr),
+            QR => self.refresh_qr(),
             PHONE => self.auth_method(LoginMethod::Phone),
             EMAIL => self.auth_method(LoginMethod::Email),
             AUTH_SUBMIT => self.authenticate(),
@@ -2706,11 +3673,32 @@ impl App {
     }
 
     unsafe fn setting(&mut self, setting: Setting) {
+        if matches!(
+            setting,
+            Setting::Quality(_) | Setting::SoloLxFirst | Setting::CacheLimit | Setting::ClearCache
+        ) {
+            self.clear_prefetch();
+        }
         let preferences = &mut self.library.preferences;
         match setting {
+            Setting::CatalogLxImport
+            | Setting::CatalogLxToggle
+            | Setting::CatalogBuiltin
+            | Setting::CatalogOpen => {
+                self.catalog_setting(setting);
+                return;
+            }
             Setting::Appearance(appearance) => preferences.appearance = appearance,
             Setting::Accent(accent) => preferences.accent = accent,
             Setting::Quality(quality) => preferences.quality = quality,
+            Setting::LxQuality(quality) => preferences.lx_quality = quality,
+            Setting::SoloLxFirst => preferences.solo_lx_first = !preferences.solo_lx_first,
+            Setting::ReplayGain => {
+                preferences.replay_gain = !preferences.replay_gain;
+                if let Some(player) = &self.player {
+                    player.set_replay_gain(preferences.replay_gain);
+                }
+            }
             Setting::Translation => preferences.translation = !preferences.translation,
             Setting::Reading(reading) => {
                 preferences.other_lyric_reading = Some(preferences.show_other_lyric_reading());
@@ -2721,6 +3709,21 @@ impl App {
             }
             Setting::Global => preferences.global_shortcuts = !preferences.global_shortcuts,
             Setting::CloseBehavior(to_tray) => preferences.close_to_tray = to_tray,
+            Setting::Animation(mode) => {
+                preferences.set_animation_mode(mode);
+                native::set_animation_preference(mode);
+                if !native::client_motion_enabled() {
+                    page_transition::cancel(self.ui.window);
+                    lyrics_transition::cancel(self.ui.window);
+                    cover_transition::cancel(self.ui.window);
+                    lyric_follow::settle(self.ui.window);
+                    native::stop_button_motion();
+                    native::account_menu::settle_motion();
+                    settings::settle_motion();
+                }
+                self.save_soon();
+                return;
+            }
             Setting::ResetShortcuts => {
                 let current = music::Preferences::default();
                 preferences.local_keys = current.local_keys;
@@ -2756,20 +3759,6 @@ impl App {
                     } else {
                         "无法清除部分音频缓存。"
                     });
-                }
-                return;
-            }
-            Setting::AudioDevice => {
-                let choices = music::output_devices();
-                if let Some(device) = self.ui.audio_device_menu(&choices) {
-                    preferences.output_device = device.clone();
-                    if let Some(player) = &mut self.player {
-                        if let Err(error) = player.set_device(device) {
-                            self.set_status(error);
-                        }
-                    }
-                    self.refresh_player();
-                    self.save_soon();
                 }
                 return;
             }
@@ -2857,6 +3846,20 @@ impl App {
         self.save_soon();
     }
 
+    unsafe fn settings_output(&mut self, device: Option<String>) -> bool {
+        if let Some(player) = &mut self.player
+            && let Err(error) = player.set_device(device.clone())
+        {
+            self.set_status(error);
+            self.refresh_player();
+            return false;
+        }
+        self.library.preferences.output_device = device;
+        self.refresh_player();
+        self.save_soon();
+        true
+    }
+
     unsafe fn register_shortcuts(&mut self) {
         let mut conflict = false;
         for (index, key) in self.library.preferences.global_keys.iter().enumerate() {
@@ -2917,15 +3920,20 @@ impl App {
         if self.suspended {
             return;
         }
+        settings::close(self);
         self.suspended = true;
         KillTimer(self.ui.window, QR_TIMER);
         KillTimer(self.ui.window, LYRICS_FOLLOW_TIMER);
+        lyric_follow::settle(self.ui.window);
+        cover_transition::discard_prepared(self.ui.window);
         KillTimer(self.ui.window, GALLERY_RETRY_TIMER);
         self.ui.release_covers();
         self.refresh_player();
     }
 
     unsafe fn quit(&mut self) {
+        self.lan_leave("已离开局域网房间。");
+        lan_room::close(self.ui.window);
         self.save();
         if let Some(pending) = self.pending.take() {
             pending.store(true, Ordering::Relaxed);
@@ -2953,8 +3961,8 @@ impl App {
         self.refresh_player();
         self.update_lyrics(true);
         self.request_search_art();
-        if self.qr_key.is_some() {
-            SetTimer(self.ui.window, QR_TIMER, 2300, None);
+        if self.screen == View::Account && self.session.is_none() && self.qr_key.is_some() {
+            SetTimer(self.ui.window, QR_TIMER, QR_POLL_MS, None);
         }
         if self.screen == View::Online && self.collection.is_some() {
             self.request_detail_cover();
@@ -2968,8 +3976,9 @@ impl App {
             .filter(|_| !self.ui.has_track_cover())
         {
             let epoch = self.generation;
+            let catalog = self.catalog.clone();
             self.send_work(move |tx, hwnd| {
-                if let Some(cover) = covers::track_image(&track) {
+                if let Some(cover) = catalog::cover(catalog.as_deref(), &track, 192) {
                     complete(tx, hwnd, Work::TrackCover(epoch, cover));
                 }
             });
@@ -2977,54 +3986,134 @@ impl App {
     }
 }
 
-fn get_online_audio(
-    track: &Track,
-    id: u64,
-    cancelled: &Arc<AtomicBool>,
-    session: Option<&Session>,
-    quality: Quality,
-    stream: bool,
-    keep: music::Keep,
-) -> std::result::Result<music::Audio, music::AudioError> {
-    let mut account = None;
-    if let Some(session) = session {
-        match netease::stream(session, id, quality) {
-            Ok(Some(url)) => match fetch(track, cancelled, Some(&url), stream, &keep) {
-                Ok(audio) => return Ok(audio),
-                Err(error) => account = Some(error),
-            },
-            Ok(None) => account = Some(music::AudioError::Unavailable),
-            Err(error) => account = Some(music::AudioError::Other(error)),
+fn wait_for_netease<T: Send + 'static>(
+    prefetched: Option<prefetch::Attempt<T>>,
+    cancelled: &AtomicBool,
+    idle_timeout: Duration,
+    open: impl FnOnce(Arc<AtomicBool>, Arc<music::AudioProgress>) -> Result<T, music::AudioError>
+    + Send
+    + 'static,
+) -> Result<T, music::AudioError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("已取消播放。".into());
+    }
+    if let Some(mut attempt) = prefetched {
+        match attempt.take_ready() {
+            None => return attempt.wait(cancelled, idle_timeout),
+            Some(result @ (Ok(_) | Err(music::AudioError::Unavailable))) => return result,
+            // A speculative request can fail before the user reaches this song.
+            Some(Err(_)) => {}
         }
     }
-    match fetch(track, cancelled, None, stream, &keep) {
-        Ok(audio) => Ok(audio),
-        Err(music::AudioError::Unavailable) => {
-            Err(account.unwrap_or(music::AudioError::Unavailable))
-        }
-        Err(error) => Err(error),
-    }
+    let (attempt, fetch) = prefetch::Attempt::pair(0);
+    thread::Builder::new()
+        .name("kumori-netease-start".into())
+        .spawn(move || {
+            let result = open(fetch.cancel.clone(), fetch.progress.clone());
+            fetch.finish(result);
+        })
+        .map_err(|_| music::AudioError::Other("无法启动网易云取音请求。".into()))?;
+    attempt.wait(cancelled, idle_timeout)
 }
 
-fn fetch(
-    track: &Track,
-    cancelled: &Arc<AtomicBool>,
-    direct: Option<&str>,
-    stream: bool,
-    keep: &music::Keep,
-) -> std::result::Result<music::Audio, music::AudioError> {
-    if stream {
-        return music::stream_track(track, cancelled, direct, Some(keep.clone()));
+fn get_online_audio(
+    id: u64,
+    cancelled: Arc<AtomicBool>,
+    session: Option<&Session>,
+    quality: Quality,
+    cache: music::Cache,
+    progress: Option<Arc<music::AudioProgress>>,
+) -> std::result::Result<music::Prepared, music::AudioError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("已取消播放。".into());
     }
-    let mut audio = music::open_track(track, cancelled, direct)?;
-    if !cancelled.load(Ordering::Relaxed) {
-        audio.remember(keep);
+    let user = session.map_or(0, Session::id);
+    if let Some(file) = cache.open(user, id, quality) {
+        return Ok(music::Prepared::File(file, 1.0));
     }
-    Ok(audio)
+    let prepare = |url: Option<&str>| {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("已取消播放。".into());
+        }
+        let commit = music::CommitCache {
+            cache: cache.clone(),
+            user,
+            song: id,
+            quality,
+        };
+        music::open_online(
+            id,
+            cancelled.clone(),
+            url,
+            true,
+            Some(commit),
+            progress.clone(),
+        )
+    };
+    let Some(session) = session else {
+        return prepare(None);
+    };
+    let account = match netease::stream(session, id, quality, &cancelled) {
+        Ok(Some(url)) => {
+            if let Some(progress) = &progress {
+                progress.mark();
+            }
+            prepare(Some(&url))
+        }
+        Ok(None) => Err(music::AudioError::Unavailable),
+        Err(error) => Err(music::AudioError::Other(error)),
+    };
+    match account {
+        Ok(prepared) => Ok(prepared),
+        Err(account_error) => match prepare(None) {
+            Ok(prepared) => Ok(prepared),
+            Err(music::AudioError::Unavailable) => Err(account_error),
+            Err(error) => Err(error),
+        },
+    }
 }
 
 fn valid_phone(phone: &str) -> bool {
     phone.len() == 11 && phone.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn login_input(
+    method: LoginMethod,
+    name: String,
+    password: String,
+    code: String,
+) -> std::result::Result<Login, &'static str> {
+    let name = name.trim().to_owned();
+    match method {
+        LoginMethod::Email => {
+            if !name.split_once('@').is_some_and(|(user, domain)| {
+                !user.is_empty() && !domain.is_empty() && !domain.contains('@')
+            }) || name.chars().any(char::is_whitespace)
+            {
+                return Err("请输入网易云账号邮箱。");
+            }
+            if password.is_empty() {
+                return Err("请输入密码。");
+            }
+            Ok(Login::Email(name, password))
+        }
+        LoginMethod::Phone => {
+            if !valid_phone(&name) {
+                return Err("请输入 11 位中国大陆手机号。");
+            }
+            let code = code.trim();
+            if !code.is_empty() {
+                if !code.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("验证码须为数字。");
+                }
+                Ok(Login::PhoneCode(name, code.to_owned()))
+            } else if !password.is_empty() {
+                Ok(Login::PhonePassword(name, password))
+            } else {
+                Err("请输入密码或短信验证码。")
+            }
+        }
+    }
 }
 
 fn parse_shortcut(input: &str) -> Option<Shortcut> {
@@ -3090,6 +4179,51 @@ thread_local! {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match message {
+        WM_NCDESTROY => {
+            cover_transition::cancel(hwnd);
+            cover_transition::discard_prepared(hwnd);
+            page_transition::cancel(hwnd);
+            lyrics_transition::cancel(hwnd);
+            lyric_follow::settle(hwnd);
+        }
+        WM_TIMER if wp == cover_transition::TIMER => {
+            cover_transition::tick(hwnd);
+            return 0;
+        }
+        WM_TIMER if wp == page_transition::TIMER => {
+            page_transition::tick(hwnd);
+            return 0;
+        }
+        WM_TIMER if wp == lyric_follow::TIMER => {
+            lyric_follow::tick(hwnd);
+            return 0;
+        }
+        WM_WINDOWPOSCHANGING if lp != 0 => {
+            let flags = (*(lp as *const WINDOWPOS)).flags;
+            if flags & (SWP_NOMOVE | SWP_NOSIZE) != (SWP_NOMOVE | SWP_NOSIZE) {
+                page_transition::cancel(hwnd);
+                lyrics_transition::cancel(hwnd);
+                cover_transition::cancel(hwnd);
+            }
+        }
+        WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => {
+            page_transition::cancel(hwnd);
+            lyrics_transition::cancel(hwnd);
+            cover_transition::cancel(hwnd);
+        }
+        WM_SHOWWINDOW if wp == 0 => {
+            page_transition::cancel(hwnd);
+            lyrics_transition::cancel(hwnd);
+            cover_transition::cancel(hwnd);
+            lyric_follow::settle(hwnd);
+        }
+        WM_SIZE | WM_DPICHANGED | WM_ENTERSIZEMOVE | WM_CLOSE | WM_SETTINGCHANGE
+        | WM_DISPLAYCHANGE => {
+            page_transition::cancel(hwnd);
+            lyrics_transition::cancel(hwnd);
+            cover_transition::cancel(hwnd);
+            lyric_follow::settle(hwnd);
+        }
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
             paint(hwnd);
@@ -3111,9 +4245,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             if info.idFrom == LIST as usize && info.code == NM_CUSTOMDRAW {
                 return list_paint(lp);
             }
-            if info.idFrom == VOLUME as usize && info.code == NM_CUSTOMDRAW {
-                return slider_paint(lp);
-            }
         }
         WM_GETMINMAXINFO if lp != 0 => {
             let info = &mut *(lp as *mut MINMAXINFO);
@@ -3129,9 +4260,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         let app = slot.as_mut()?;
         match message {
             WM_COMMAND if lp != 0 && (wp >> 16) == BN_CLICKED as usize => {
-                app.command(wp as u16 as i32)
+                // A navigation command may snapshot the outgoing page. Don't
+                // let an undisplayed tap animation alter that first frame.
+                app.command(wp as u16 as i32);
+                if IsWindowVisible(lp as HWND) != 0 {
+                    native::animate_click(lp as HWND);
+                }
             }
-            WM_COMMAND if wp == TRAY_QUIT as usize && lp == 0 => app.command(TRAY_QUIT),
+            WM_COMMAND
+                if lp == 0
+                    && matches!(
+                        wp as i32, ACCOUNT | SETTINGS | AUTH_LOGOUT | TRAY_QUIT | NAV_BACK | NAV_FORWARD
+                            | POPUP_ONLINE_FIRST..=POPUP_CREATE_PLAYLIST
+                            | POPUP_DETAIL_FIRST..=POPUP_DETAIL_LAST
+                            | POPUP_HEART_MODE | LISTEN_ACCEPT | LISTEN_DENY | LISTEN_DISMISS
+                    ) =>
+            {
+                app.command(wp as i32)
+            }
             WM_COMMAND => return None,
             WM_NOTIFY if lp != 0 => {
                 let info = &*(lp as *const NMHDR);
@@ -3155,12 +4301,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 if let Some(player) = &mut app.player {
                     player.set_volume(volume);
                 }
-                app.ui.volume_label(volume);
+                // The trackbar may invalidate only the thumb. The filled rail also changed.
+                InvalidateRect(app.ui.volume, null(), 0);
                 if wp as u16 as u32 == TB_ENDTRACK {
                     app.save();
                 }
             }
-            WM_SIZE if wp as u32 == SIZE_MINIMIZED => app.suspend_window(),
+            WM_MOVE | WM_ENTERSIZEMOVE => native::account_menu::dismiss(),
+            WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
+                native::account_menu::dismiss();
+                app.suspend_window();
+            }
             WM_SIZE if app.suspended => {
                 if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
                     app.resume_window();
@@ -3206,6 +4357,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_MOUSEWHEEL if app.ui.lyrics_open() => {
                 app.ui.scroll_lyrics((wp >> 16) as u16 as i16 as i32);
             }
+            WM_MOUSEWHEEL if app.followed_artist_view() => {
+                app.ui.artist_scroll((wp >> 16) as u16 as i16 as i32);
+                app.request_gallery_covers();
+            }
             WM_MOUSEWHEEL if app.screen == View::Search => {
                 app.ui.search_scroll((wp >> 16) as u16 as i16 as i32);
                 app.request_search_art();
@@ -3224,6 +4379,47 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_LBUTTONUP if app.ui.lyrics_open() => {
                 if let Some(ms) = app.ui.lyric_hit(lp) {
                     app.seek_lyric(ms);
+                }
+            }
+            WM_MOUSEMOVE if app.followed_artist_view() => app.ui.artist_hover(lp),
+            WM_MOUSELEAVE if app.followed_artist_view() => app.ui.artist_unhover(),
+            WM_LBUTTONUP if app.followed_artist_view() => {
+                if let Some(id) = app.ui.artist_hit(lp) {
+                    SetFocus(hwnd);
+                    app.open_followed_artist(id);
+                } else if app.ui.footer_cover_hit(lp) {
+                    app.command(LYRICS);
+                }
+            }
+            WM_RBUTTONUP if app.followed_artist_view() && !app.ui.lyrics_open() => {
+                if let Some(id) = app.ui.artist_hit(lp)
+                    && let Some(index) = app
+                        .online
+                        .iter()
+                        .position(|track| track.origin == Origin::Artist(id))
+                {
+                    app.row_context(index, app.online[index].clone());
+                    app.drain();
+                }
+            }
+            WM_KEYDOWN
+                if app.followed_artist_view()
+                    && !app.ui.lyrics_open()
+                    && matches!(wp as u16, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_RETURN) =>
+            {
+                if wp as u16 == VK_RETURN {
+                    if let Some(id) = app.ui.focused_artist() {
+                        app.open_followed_artist(id);
+                    }
+                } else {
+                    let step = match wp as u16 {
+                        VK_LEFT => -1,
+                        VK_RIGHT => 1,
+                        VK_UP => -5,
+                        _ => 5,
+                    };
+                    app.ui.artist_move_focus(step);
+                    app.request_gallery_covers();
                 }
             }
             WM_MOUSEMOVE if app.screen == View::Search && !app.ui.lyrics_open() => {
@@ -3309,14 +4505,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 }
             }
             WM_LBUTTONUP if app.ui.footer_cover_hit(lp) => app.command(LYRICS),
+            WM_RBUTTONUP if app.screen == View::Library && !app.ui.lyrics_open() => {
+                if let Some((TileTarget::Playlist(id), title, _, anchor)) = app.ui.tile_hit(lp) {
+                    app.library_playlist_context(id, title, anchor);
+                    app.drain();
+                }
+            }
             WM_MOUSEMOVE if app.screen.gallery() => app.ui.hover_tile(lp),
             WM_MOUSELEAVE if app.screen.gallery() => app.ui.leave_tiles(),
             WM_LBUTTONUP if app.screen.gallery() => {
-                if let Some((target, title, play)) = app.ui.tile_hit(lp) {
-                    app.tile_action(target, title, play);
+                if let Some((target, title, play, anchor)) = app.ui.tile_hit(lp) {
+                    app.tile_action(target, title, play, anchor);
                 }
             }
             WM_TIMER if wp == TIMER => app.tick(),
+            WM_TIMER if wp == lan_playback::TIMER_ID => app.lan_tick(),
+            lan_playback::MESSAGE => app.lan_actions(),
             WM_TIMER if wp == LYRICS_FOLLOW_TIMER => app.ui.follow_lyrics(),
             WM_TIMER if wp == QR_TIMER => app.check_qr(),
             WM_TIMER if wp == GALLERY_RETRY_TIMER => app.request_gallery_covers(),
@@ -3324,10 +4528,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 app.keyboard_action(wp - HOTKEY_BASE as usize)
             }
             WM_SETTINGCHANGE => {
+                if !native::client_motion_enabled() {
+                    native::stop_button_motion();
+                    native::account_menu::settle_motion();
+                    settings::settle_motion();
+                }
                 app.ui.theme(
                     app.library.preferences.appearance,
                     app.library.preferences.accent,
                 );
+                settings::theme();
             }
             MEDIA => match wp as i32 {
                 1 if !app.player.as_ref().is_some_and(Player::playing) => app.toggle(),
@@ -3392,6 +4602,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     handled.unwrap_or_else(|| DefWindowProcW(hwnd, message, wp, lp))
 }
 
+pub fn run_port_splitter() {
+    port_split_window::run();
+}
+
 pub fn run() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -3405,7 +4619,11 @@ pub fn run() {
             .with(|slot| slot.set(RegisterWindowMessageW(windows_sys::w!("TaskbarCreated"))));
         let instance = GetModuleHandleW(null());
         let class = windows_sys::w!("Qingyin.MainWindow");
-        let guard = CreateMutexW(null(), 0, windows_sys::w!("Local\\KumoriMusic.SingleInstance"));
+        let guard = CreateMutexW(
+            null(),
+            0,
+            windows_sys::w!("Local\\KumoriMusic.SingleInstance"),
+        );
         if !guard.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
             let running = FindWindowW(class, null());
             if !running.is_null() {
@@ -3455,7 +4673,32 @@ pub fn run() {
         UpdateWindow(hwnd);
         native::keyboard_focus(hwnd, false);
         let mut message: MSG = zeroed();
-        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+        while lyrics_transition::next_message(hwnd, &mut message) {
+            if lan_room::dialog_message(hwnd, &message) {
+                continue;
+            }
+            if cover_transition::blocks_pointer(hwnd, &message) {
+                continue;
+            }
+            page_transition::cancel_on_input(hwnd, message.message);
+            if native::account_menu::dispatch(&message) {
+                continue;
+            }
+            if settings::dispatch(&message) {
+                continue;
+            }
+            if message.message == WM_SYSKEYDOWN
+                && message.lParam & (1 << 29) != 0
+                && matches!(message.wParam as u16, VK_LEFT | VK_RIGHT)
+            {
+                let id = if message.wParam as u16 == VK_LEFT {
+                    NAV_BACK
+                } else {
+                    NAV_FORWARD
+                };
+                SendMessageW(hwnd, WM_COMMAND, id as WPARAM, 0);
+                continue;
+            }
             if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) && local_shortcut(&message) {
                 continue;
             }
@@ -3490,6 +4733,10 @@ pub fn run() {
                     FIND
                 } else if message.hwnd == list {
                     PLAY_ROW
+                } else if IsChild(hwnd, message.hwnd) != 0
+                    && matches!(GetDlgCtrlID(message.hwnd), ACCOUNT_NAME | PASSWORD | CODE)
+                {
+                    AUTH_SUBMIT
                 } else {
                     0
                 };
@@ -3560,7 +4807,103 @@ unsafe fn local_shortcut(message: &MSG) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn netease_retries_a_timed_out_prefetch_but_keeps_definitive_results() {
+        let cancelled = AtomicBool::new(false);
+        let timeout = Duration::from_secs(1);
+        let (attempt, fetch) = prefetch::Attempt::pair(1);
+        fetch.finish(Err(music::AudioError::TimedOut));
+        let result = wait_for_netease(Some(attempt), &cancelled, timeout, |_, _| Ok(42));
+        assert_eq!(result.unwrap(), 42);
+
+        let (attempt, fetch) = prefetch::Attempt::<()>::pair(2);
+        fetch.finish(Err(music::AudioError::Unavailable));
+        let result = wait_for_netease(Some(attempt), &cancelled, timeout, |_, _| {
+            panic!("a definitive result should be reused");
+        });
+        assert!(matches!(result, Err(music::AudioError::Unavailable)));
+    }
+
+    #[test]
+    fn netease_inactivity_cancels_the_primary_request() {
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(
+            wait_for_netease(None, &cancelled, Duration::from_secs(1), |_, _| Ok(42)).unwrap(),
+            42
+        );
+        let (done, finished) = mpsc::sync_channel(1);
+        let result = wait_for_netease(
+            None,
+            &cancelled,
+            Duration::from_millis(50),
+            move |request, _| {
+                while !request.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let _ = done.send(());
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(music::AudioError::TimedOut)));
+        finished.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn netease_can_take_longer_than_the_idle_limit_with_continuous_progress() {
+        let timeout = Duration::from_millis(180);
+        let start = Instant::now();
+        let result = wait_for_netease(None, &AtomicBool::new(false), timeout, |_, progress| {
+            for _ in 0..8 {
+                thread::sleep(Duration::from_millis(30));
+                progress.mark();
+            }
+            Ok(42)
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert!(start.elapsed() > timeout);
+    }
+
     use super::*;
+
+    #[test]
+    fn sole_toolbar_back_control_handles_both_page_and_collection_history() {
+        assert!(can_navigate_back(false, true, false, false));
+        assert!(can_navigate_back(true, false, true, false));
+        assert!(can_navigate_back(true, false, false, true));
+        assert!(!can_navigate_back(true, false, false, false));
+        assert!(!can_navigate_back(false, false, true, true));
+    }
+
+    #[test]
+    fn unified_form_selects_the_requested_sign_in_route() {
+        assert!(matches!(
+            login_input(LoginMethod::Email, " user@example.test ".into(), "  test  ".into(), "".into()),
+            Ok(Login::Email(name, secret)) if name == "user@example.test" && secret == "  test  "
+        ));
+        assert!(matches!(
+            login_input(
+                LoginMethod::Phone,
+                "13800000000".into(),
+                "test".into(),
+                "".into()
+            ),
+            Ok(Login::PhonePassword(_, _))
+        ));
+        assert!(matches!(
+            login_input(LoginMethod::Phone, "13800000000".into(), "test".into(), "0123".into()),
+            Ok(Login::PhoneCode(_, code)) if code == "0123"
+        ));
+        assert!(login_input(LoginMethod::Email, "@".into(), "test".into(), "".into()).is_err());
+        assert!(
+            login_input(
+                LoginMethod::Phone,
+                "13800000000".into(),
+                "test".into(),
+                "ab".into()
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn end_of_queue_and_repeat_have_distinct_behaviors() {

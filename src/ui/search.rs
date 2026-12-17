@@ -120,6 +120,9 @@ impl App {
     pub(super) unsafe fn choose_search_tab(&mut self, tab: Option<SearchType>) {
         let query = self.ui.query();
         let term = query.trim();
+        if tab != self.search.tab || term != self.search.term {
+            self.ui.begin_page_transition();
+        }
         if term != self.search.term {
             self.reset_search(term.to_owned());
         }
@@ -142,9 +145,22 @@ impl App {
             let term = self.search.term.clone();
             let generation = self.search.generation;
             let account = self.session.clone();
+            let catalog = self.catalog.clone();
+            // Show local matches immediately; provider latency must not block them.
+            if kind == SearchType::Song {
+                let local = catalog_tracks::search(catalog.as_deref(), &term, 150);
+                if !local.is_empty() {
+                    *batch = Batch::Ready(local.into());
+                }
+            }
             self.send_work(move |tx, hwnd| {
                 let result =
                     netease::search(&term, kind, account.as_ref()).map(|(_, tracks)| tracks);
+                let result = if kind == SearchType::Song {
+                    catalog_tracks::merge_search(catalog.as_deref(), &term, result)
+                } else {
+                    result
+                };
                 complete(tx, hwnd, Work::SearchResults(generation, kind, result));
             });
         }
@@ -208,8 +224,12 @@ impl App {
             return;
         };
         match track.origin {
-            Origin::NetEase(_) if favorite => self.favorite_track(track),
-            Origin::NetEase(_) => {
+            Origin::NetEase(_) | Origin::Authorized(_) if favorite => self.favorite_track(track),
+            Origin::NetEase(_) | Origin::Authorized(_) => {
+                if self.lan_guest() {
+                    self.request_track(&track);
+                    return;
+                }
                 self.queue.radio = false;
                 self.queue.source_id = 0;
                 self.queue.collection = None;

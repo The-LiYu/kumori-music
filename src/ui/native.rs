@@ -1,13 +1,43 @@
+#[path = "account_card.rs"]
+mod account_card;
+#[path = "account_menu.rs"]
+pub(super) mod account_menu;
+#[path = "artist_cards.rs"]
+mod artist_cards;
+#[path = "cover_motion.rs"]
+pub(super) mod cover_motion;
+#[path = "cover_pixels.rs"]
+mod cover_pixels;
+#[path = "cover_transition.rs"]
+pub(super) mod cover_transition;
+#[path = "listen_notice.rs"]
+mod listen_notice;
+#[path = "lyric_follow.rs"]
+pub(super) mod lyric_follow;
+#[path = "lyrics_transition.rs"]
+pub(super) mod lyrics_transition;
+pub(super) use listen_notice::{
+    LISTEN_ACCEPT, LISTEN_DENY, LISTEN_DISMISS, LISTEN_ROOM, ListenRequestNotice,
+};
+#[path = "page_transition.rs"]
+pub(super) mod page_transition;
 #[path = "pages.rs"]
 mod pages;
+#[path = "rounded_art.rs"]
+mod rounded_art;
 #[path = "search_native.rs"]
 mod search_native;
 #[path = "seekbar.rs"]
 mod seekbar;
+#[path = "settings.rs"]
+pub(super) mod settings;
+#[path = "visual_metrics.rs"]
+mod visual_metrics;
 
 use super::*;
 use std::time::Instant;
 use std::{collections::HashMap, os::windows::ffi::OsStringExt};
+use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
@@ -90,6 +120,7 @@ struct Visual {
     layout: Geometry,
     query_height: i32,
     search: search_native::SearchVisual,
+    artists: artist_cards::Artists,
     view: View,
     title: String,
     count: usize,
@@ -100,11 +131,12 @@ struct Visual {
     status: String,
     duration: String,
     position: String,
-    volume: i32,
+    host_rtt: Option<u64>,
     lyrics: Vec<LyricLine>,
     lyric_active: Option<usize>,
     lyric_hover: Option<usize>,
     lyric_scroll: Option<usize>,
+    lyric_wheel: i32,
     lyric_translation: bool,
     lyric_reading: LyricReading,
     other_lyric_reading: bool,
@@ -121,7 +153,8 @@ struct Visual {
     account: Option<String>,
     avatar: Option<Cover>,
     qr: Option<(i32, Vec<bool>)>,
-    back: bool,
+    qr_status: String,
+    account_status: String,
     home_sections: Vec<Section>,
     covers: HashMap<u64, (String, Cover)>,
     track_cover: Option<Cover>,
@@ -145,6 +178,7 @@ impl Default for Visual {
             layout: Geometry::default(),
             query_height: 19,
             search: search_native::SearchVisual::default(),
+            artists: artist_cards::Artists::default(),
             view: View::Local,
             title: String::new(),
             count: 0,
@@ -155,11 +189,12 @@ impl Default for Visual {
             status: String::new(),
             duration: "0:00".into(),
             position: "0:00".into(),
-            volume: 75,
+            host_rtt: None,
             lyrics: Vec::new(),
             lyric_active: None,
             lyric_hover: None,
             lyric_scroll: None,
+            lyric_wheel: 0,
             lyric_translation: true,
             lyric_reading: LyricReading::default(),
             other_lyric_reading: true,
@@ -172,11 +207,12 @@ impl Default for Visual {
             library_feed: None,
             audio_retry: false,
             playing: false,
-            auth_method: LoginMethod::Qr,
+            auth_method: LoginMethod::Email,
             account: None,
             avatar: None,
             qr: None,
-            back: false,
+            qr_status: String::new(),
+            account_status: String::new(),
             home_sections: Vec::new(),
             covers: HashMap::new(),
             track_cover: None,
@@ -197,7 +233,7 @@ thread_local! {
     static QUERY_COMPOSING: Cell<bool> = const { Cell::new(false) };
     static POINTER: Cell<HWND> = const { Cell::new(null_mut()) };
     static KEYBOARD_FOCUS: Cell<bool> = const { Cell::new(false) };
-    static PRESSED: Cell<HWND> = const { Cell::new(null_mut()) };
+    static APP_ANIMATIONS: Cell<AnimationMode> = const { Cell::new(AnimationMode::System) };
     static RELEASE: Cell<Option<(HWND, Instant)>> = const { Cell::new(None) };
 }
 
@@ -211,6 +247,7 @@ pub struct Native {
     password: HWND,
     code: HWND,
     buttons: Vec<(i32, HWND)>,
+    listen_card: HWND,
     show_lyrics: bool,
     pub(super) fullscreen: Option<(u32, WINDOWPLACEMENT)>,
 }
@@ -326,6 +363,7 @@ impl Native {
             (SETTINGS, "设置"),
             (LYRICS, "打开歌词"),
             (LYRICS_EXPAND, "全屏 / 退出全屏"),
+            (LISTEN_ROOM, "一起听"),
             (LOCATE_TRACK, "定位当前歌曲"),
             (LYRICS_ADD, "添加到歌单"),
             (DETAIL_PLAY, "播放歌单"),
@@ -343,15 +381,14 @@ impl Native {
             (PLAY_ROW, "播放所选"),
             (SAVE_ROW, "收藏"),
             (ONLINE_MENU, "更多"),
-            (BACK, "返回"),
             (PREVIOUS, "上一首"),
             (TOGGLE, "播放"),
             (NEXT, "下一首"),
             (MODE, "顺序"),
-            (QR, "扫码"),
+            (QR, "刷新二维码"),
             (PHONE, "手机号"),
             (EMAIL, "邮箱"),
-            (AUTH_SUBMIT, "生成二维码"),
+            (AUTH_SUBMIT, "登录"),
             (SEND_CODE, "发验证码"),
             (AUTH_LOGOUT, "退出登录"),
         ];
@@ -374,9 +411,35 @@ impl Native {
             password,
             code,
             buttons,
+            listen_card: listen_notice::create(window, instance),
             show_lyrics: false,
             fullscreen: None,
         };
+        // Move auth controls together in visual reading order without moving
+        // their rectangles: Tab scans the native sibling order.
+        let mut after = ui.button(PROFILE);
+        for child in [
+            ui.button(QR),
+            ui.button(PHONE),
+            ui.button(EMAIL),
+            user,
+            password,
+            code,
+            ui.button(SEND_CODE),
+            ui.button(AUTH_SUBMIT),
+            ui.button(AUTH_LOGOUT),
+        ] {
+            SetWindowPos(
+                child,
+                after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+            );
+            after = child;
+        }
         let tooltip = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             TOOLTIPS_CLASSW,
@@ -392,22 +455,26 @@ impl Native {
             null(),
         );
         if !tooltip.is_null() {
-            let tool = TTTOOLINFOW {
-                cbSize: size_of::<TTTOOLINFOW>() as u32,
-                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
-                hwnd: window,
-                uId: ui.button(LOCATE_TRACK) as usize,
-                lpszText: windows_sys::w!("定位当前歌曲").cast_mut(),
-                ..zeroed()
-            };
-            SendMessageW(
-                tooltip,
-                TTM_ADDTOOLW,
-                0,
-                (&tool as *const TTTOOLINFOW) as LPARAM,
-            );
+            for (id, title) in [
+                (LOCATE_TRACK, windows_sys::w!("定位当前歌曲")),
+                (LISTEN_ROOM, windows_sys::w!("一起听")),
+            ] {
+                let tool = TTTOOLINFOW {
+                    cbSize: size_of::<TTTOOLINFOW>() as u32,
+                    uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                    hwnd: window,
+                    uId: ui.button(id) as usize,
+                    lpszText: title.cast_mut(),
+                    ..zeroed()
+                };
+                SendMessageW(
+                    tooltip,
+                    TTM_ADDTOOLW,
+                    0,
+                    (&tool as *const TTTOOLINFOW) as LPARAM,
+                );
+            }
         }
-        ui.volume_label(volume);
         ui.audio_sign_in(false);
         ui.clear_query();
         ui.scale();
@@ -548,14 +615,14 @@ impl Native {
             footer: height - 64,
             lyrics: self.show_lyrics,
         };
-        let (view, method, connected, back, count, cloud, query_height) =
+        let (view, method, connected, count, cloud, query_height) =
             VISUAL.with_borrow_mut(|state| {
                 state.layout = geometry;
+                artist_cards::fit(state);
                 (
                     state.view,
                     state.auth_method,
                     state.account.is_some(),
-                    state.back,
                     state.count,
                     state.cloud,
                     state.query_height,
@@ -586,8 +653,12 @@ impl Native {
         let detail = self.detail_open();
         let compact = VISUAL.with_borrow(pages::compact_visible);
         let searching = view == View::Search && !self.show_lyrics;
-        let list =
-            !grid && !detail && !matches!(view, View::Account | View::Search) && !self.show_lyrics;
+        let artist_grid = VISUAL.with_borrow(artist_cards::active);
+        let list = !grid
+            && !detail
+            && !artist_grid
+            && !matches!(view, View::Account | View::Search)
+            && !self.show_lyrics;
         let account = view == View::Account && !self.show_lyrics;
         for (id, x, wide) in [
             (HOME, middle - 121, 64),
@@ -713,8 +784,6 @@ impl Native {
             cloud && view == View::Online && !self.show_lyrics,
         );
         button(CLOUD_UPLOAD, right - 108, 129, 108, 31);
-        show_button(BACK, view == View::Online && back && !self.show_lyrics);
-        button(BACK, right - 254, 129, 66, 31);
         show_button(PLAY_ROW, list || compact);
         show_button(SAVE_ROW, list || compact);
         button(
@@ -753,13 +822,15 @@ impl Native {
         button(SHUFFLE, right - 208, footer + 13, 31, 38);
         let locate_size = 42;
         let locate_x = right + (width - right - locate_size) / 2;
+        let locate_y = footer - 63;
         button(
-            LOCATE_TRACK,
+            LISTEN_ROOM,
             locate_x,
-            footer - 63,
+            listen_notice::anchor_y(locate_y),
             locate_size,
             locate_size,
         );
+        button(LOCATE_TRACK, locate_x, locate_y, locate_size, locate_size);
         show_button(
             LOCATE_TRACK,
             !self.show_lyrics && VISUAL.with_borrow(|state| !state.provider.is_empty()),
@@ -789,32 +860,52 @@ impl Native {
             place(self.volume, end - 133, page.metadata_y() + 3, 58, 22);
         }
         self.layout_detail();
-        let form_width = (right - margin).min(400);
+        if account {
+            let card = account_card::Card::login(geometry, connected);
+            if connected {
+                let (x, y, w, h) = card.rect(28, 159, 128, 35);
+                button(AUTH_LOGOUT, x, y, w, h);
+            } else {
+                let (left, right) = (card.left(), card.right());
+                for (id, (x, y, w, h)) in [
+                    (QR, left.refresh()),
+                    (PHONE, right.selector(false)),
+                    (EMAIL, right.selector(true)),
+                    (SEND_CODE, right.send_code()),
+                    (AUTH_SUBMIT, right.submit()),
+                ] {
+                    button(id, x, y, w, h);
+                }
+                for (index, entry) in [self.user, self.password, self.code]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (x, y, w, h) = right.field(index);
+                    let top = (p(y) + p(y + h) - query_height) / 2;
+                    SetWindowPos(
+                        entry,
+                        null_mut(),
+                        p(x + 12),
+                        top,
+                        p(x + w - 12) - p(x + 12),
+                        query_height + 1,
+                        position_flags,
+                    );
+                }
+            }
+        }
         let form = account && !connected;
-        let text_fields = form && method != LoginMethod::Qr;
-        for (i, id) in [QR, PHONE, EMAIL].into_iter().enumerate() {
-            button(id, margin + i as i32 * 79, 148, 72, 33);
+        for id in [QR, PHONE, EMAIL, AUTH_SUBMIT] {
             show_button(id, form);
         }
-        place(self.user, margin, 211, form_width, 25);
-        place(self.password, margin, 264, form_width, 25);
-        place(self.code, margin, 317, form_width - 90, 25);
-        button(SEND_CODE, margin + form_width - 82, 310, 82, 34);
         for hwnd in [self.user, self.password] {
-            show(hwnd, text_fields);
+            show(hwnd, form);
         }
         for hwnd in [self.code, self.button(SEND_CODE)] {
-            show(hwnd, text_fields && method == LoginMethod::Phone);
+            show(hwnd, form && method == LoginMethod::Phone);
         }
-        let submit_y = match method {
-            LoginMethod::Qr => 186,
-            LoginMethod::Email => 301,
-            LoginMethod::Phone => 352,
-        };
-        button(AUTH_SUBMIT, margin, submit_y, 118, 34);
-        show_button(AUTH_SUBMIT, form);
-        button(AUTH_LOGOUT, margin, 195, 100, 35);
         show_button(AUTH_LOGOUT, account && connected);
+        listen_notice::layout(self.listen_card, self.button(LISTEN_ROOM), client, dpi);
         self.repaint_layout(false);
     }
 
@@ -896,6 +987,9 @@ impl Native {
 
     pub fn visible_gallery_tiles(&self) -> Vec<covers::Tile> {
         VISUAL.with_borrow(|state| {
+            if artist_cards::active(state) {
+                return artist_cards::visible(state);
+            }
             grid(state)
                 .0
                 .into_iter()
@@ -923,15 +1017,23 @@ impl Native {
     pub unsafe fn cover(&self, id: u64, url: String, cover: Cover) {
         VISUAL.with_borrow_mut(|state| {
             if state.covers.len() >= 64 && !state.covers.contains_key(&id) {
-                let visible: std::collections::HashSet<_> = grid(state)
-                    .0
-                    .into_iter()
-                    .flat_map(|band| band.placements)
-                    .filter(|tile| {
-                        tile.y < state.layout.footer && tile.y + tile.height > gallery_top(state)
-                    })
-                    .map(|tile| tile.tile.id)
-                    .collect();
+                let visible: std::collections::HashSet<_> = if artist_cards::active(state) {
+                    artist_cards::visible(state)
+                        .into_iter()
+                        .map(|tile| tile.id)
+                        .collect()
+                } else {
+                    grid(state)
+                        .0
+                        .into_iter()
+                        .flat_map(|band| band.placements)
+                        .filter(|tile| {
+                            tile.y < state.layout.footer
+                                && tile.y + tile.height > gallery_top(state)
+                        })
+                        .map(|tile| tile.tile.id)
+                        .collect()
+                };
                 if let Some(old) = state
                     .covers
                     .keys()
@@ -942,7 +1044,11 @@ impl Native {
                 }
             }
             state.covers.insert(id, (url, cover));
-            invalidate_tile(self.window, state, id);
+            if artist_cards::active(state) {
+                artist_cards::invalidate(self.window, state);
+            } else {
+                invalidate_tile(self.window, state, id);
+            }
         });
     }
 
@@ -989,6 +1095,7 @@ impl Native {
             state.track_cover = None;
             Self::release_detail(state);
             Self::release_search_art(state);
+            artist_cards::release(state);
             state.tile_hover = None;
         });
     }
@@ -1016,7 +1123,7 @@ impl Native {
 
     pub unsafe fn hover_tile(&self, lp: LPARAM) {
         let changed = VISUAL.with_borrow_mut(|state| {
-            let hit = find_tile(state, lp).map(|(tile, _)| tile.id);
+            let hit = find_tile(state, lp).map(|(tile, ..)| tile.id);
             if hit.is_some() {
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
             }
@@ -1048,10 +1155,92 @@ impl Native {
         });
     }
 
-    pub fn tile_hit(&self, lp: LPARAM) -> Option<(TileTarget, String, bool)> {
+    pub fn tile_hit(
+        &self,
+        lp: LPARAM,
+    ) -> Option<(TileTarget, String, bool, Option<cover_transition::Anchor>)> {
         VISUAL.with_borrow(|state| {
-            find_tile(state, lp).map(|(tile, play)| (tile.target, tile.title.clone(), play))
+            let (tile, play, section, index) = find_tile(state, lp)?;
+            let anchor = matches!(
+                tile.target,
+                TileTarget::Album(_) | TileTarget::Playlist(_) | TileTarget::Artist(_)
+            )
+            .then(|| {
+                let mut anchor = cover_transition::Anchor {
+                    view: state.view,
+                    category: state.explore_feed,
+                    section,
+                    index,
+                    id: tile.id,
+                    origin: tile.target.origin()?,
+                    url: tile.art.clone(),
+                    scroll: state.scroll,
+                    retained: tile.art.as_deref().and_then(|url| {
+                        let (cached, cover) = state.covers.get(&tile.id)?;
+                        (cached == url).then(|| cover.clone())
+                    }),
+                    clicked: None,
+                };
+                anchor.clicked =
+                    gallery_cover_frames(state, &anchor, true).map(|(frames, _)| frames);
+                Some(anchor)
+            })
+            .flatten();
+            Some((tile.target, tile.title.clone(), play, anchor))
         })
+    }
+
+    pub unsafe fn begin_gallery_cover(&self, anchor: &cover_transition::Anchor) {
+        if let Some(card) = anchor.clicked {
+            let hero = VISUAL.with_borrow(|state| {
+                pages::arriving_art_frame(state, matches!(anchor.origin, Origin::Artist(_)))
+            });
+            cover_transition::begin(
+                self.window,
+                card,
+                hero,
+                anchor.retained.clone(),
+                cover_motion::Direction::Open,
+            );
+        }
+    }
+
+    pub unsafe fn begin_return_cover(&self, anchor: &cover_transition::Anchor) {
+        let go = VISUAL.with_borrow(|state| {
+            let (card, image) = gallery_cover_frames(state, anchor, false)?;
+            let (hero, detail) = pages::departing_art(state)?;
+            Some((
+                card,
+                hero,
+                detail
+                    .or_else(|| image.cloned())
+                    .or_else(|| anchor.retained.clone()),
+            ))
+        });
+        if let Some((card, hero, image)) = go {
+            cover_transition::begin(
+                self.window,
+                card,
+                hero,
+                image,
+                cover_motion::Direction::Close,
+            );
+        }
+    }
+
+    pub unsafe fn restore_gallery_cover_scroll(&self, anchor: &cover_transition::Anchor) {
+        let actual = VISUAL.with_borrow_mut(|state| {
+            state.scroll = anchor.scroll.clamp(0, max_scroll(state));
+            let (frame, cached) = gallery_cover_frames(state, anchor, true)?;
+            if cached.is_none() {
+                if let Some((url, cover)) = anchor.url.as_ref().zip(anchor.retained.as_ref()) {
+                    state.covers.insert(anchor.id, (url.clone(), cover.clone()));
+                }
+            }
+            Some(frame)
+        });
+        cover_transition::confirm_destination(self.window, actual);
+        InvalidateRect(self.window, null(), 0);
     }
 
     pub unsafe fn shuffle(&self, enabled: bool) {
@@ -1059,37 +1248,8 @@ impl Native {
         InvalidateRect(self.button(SHUFFLE), null(), 0);
     }
 
-    pub unsafe fn profile_menu(&self, connected: bool) -> i32 {
-        let menu = CreatePopupMenu();
-        for (id, name) in [
-            (SETTINGS, "设置"),
-            (
-                ACCOUNT,
-                if connected {
-                    "网易云账号"
-                } else {
-                    "登录"
-                },
-            ),
-            (AUTH_LOGOUT, "退出登录"),
-        ] {
-            if id != AUTH_LOGOUT || connected {
-                AppendMenuW(menu, MF_STRING, id as usize, wide(name).as_ptr());
-            }
-        }
-        let mut rect: RECT = zeroed();
-        GetWindowRect(self.button(PROFILE), &mut rect);
-        let selected = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN,
-            rect.right,
-            rect.bottom + 6,
-            0,
-            self.window,
-            null(),
-        );
-        DestroyMenu(menu);
-        selected
+    pub unsafe fn profile_menu(&self, connected: bool) {
+        account_menu::open_profile(self.window, self.button(PROFILE), connected);
     }
 
     pub unsafe fn credentials(&self) -> (String, String, String) {
@@ -1119,33 +1279,44 @@ impl Native {
         if !changed {
             return;
         }
-        caption(
-            self.button(AUTH_SUBMIT),
-            if method == LoginMethod::Qr {
-                "生成二维码"
-            } else {
-                "登录"
-            },
-        );
         self.layout();
-        for id in [QR, EMAIL, PHONE] {
-            InvalidateRect(self.button(id), null(), 0);
+    }
+
+    pub unsafe fn qr_status(&self, status: &str) {
+        self.auth_status(status, true);
+    }
+
+    pub unsafe fn account_status(&self, status: &str) {
+        self.auth_status(status, false);
+    }
+
+    unsafe fn auth_status(&self, status: &str, qr: bool) {
+        let rect = VISUAL.with_borrow_mut(|state| {
+            let target = if qr {
+                &mut state.qr_status
+            } else {
+                &mut state.account_status
+            };
+            if *target == status {
+                return None;
+            }
+            status.clone_into(target);
+            (state.view == View::Account && state.account.is_none() && !state.layout.lyrics)
+                .then(|| account_card::status_rect(state, qr))
+        });
+        if let Some(rect) = rect {
+            InvalidateRect(self.window, &rect, 0);
         }
     }
 
     pub unsafe fn avatar(&self, avatar: Option<Cover>) {
-        let repaint = VISUAL.with_borrow_mut(|state| {
+        let login_visible = VISUAL.with_borrow_mut(|state| {
             state.avatar = avatar;
-            (state.view == View::Account && !state.layout.lyrics).then(|| RECT {
-                left: state.layout.main * state.dpi / 96,
-                top: 143 * state.dpi / 96,
-                right: state.layout.right * state.dpi / 96,
-                bottom: 190 * state.dpi / 96,
-            })
+            state.view == View::Account && !state.layout.lyrics
         });
         InvalidateRect(self.button(PROFILE), null(), 0);
-        if let Some(rect) = repaint {
-            InvalidateRect(self.window, &rect, 0);
+        if login_visible {
+            InvalidateRect(self.window, null(), 0);
         }
     }
 
@@ -1163,21 +1334,6 @@ impl Native {
             });
         });
         InvalidateRect(self.window, null(), 0);
-    }
-
-    pub unsafe fn back_available(&self, available: bool) {
-        let online = VISUAL.with_borrow_mut(|state| {
-            state.back = available;
-            state.view == View::Online
-        });
-        ShowWindow(
-            self.button(BACK),
-            if available && online {
-                SW_SHOWNA
-            } else {
-                SW_HIDE
-            },
-        );
     }
 
     pub unsafe fn rows(
@@ -1230,7 +1386,12 @@ impl Native {
         }
         ShowWindow(
             self.list,
-            if count > 0 && view != View::Search && !self.show_lyrics && !self.detail_open() {
+            if count > 0
+                && view != View::Search
+                && !self.show_lyrics
+                && !self.detail_open()
+                && !VISUAL.with_borrow(artist_cards::active)
+            {
                 SW_SHOWNA
             } else {
                 SW_HIDE
@@ -1299,6 +1460,7 @@ impl Native {
             state.artist = track.map_or_else(String::new, |track| track.artist.clone());
             state.provider = track.map_or_else(String::new, |track| match track.origin {
                 Origin::Local(_) => "本地音频".into(),
+                Origin::Authorized(_) => "授权曲库".into(),
                 _ => "网易云音乐".into(),
             });
         });
@@ -1322,7 +1484,9 @@ impl Native {
         );
         EnableWindow(
             self.button(LYRICS_ADD),
-            i32::from(track.is_some_and(|track| matches!(track.origin, Origin::NetEase(_)))),
+            i32::from(track.is_some_and(|track| {
+                matches!(track.origin, Origin::NetEase(_) | Origin::Authorized(_))
+            })),
         );
         for id in [PREVIOUS, NEXT] {
             EnableWindow(self.button(id), i32::from(track.is_some()));
@@ -1334,6 +1498,34 @@ impl Native {
             ShowWindow(locate, if show { SW_SHOWNA } else { SW_HIDE });
         }
         InvalidateRect(self.window, null(), 0);
+    }
+
+    pub(super) unsafe fn set_listen_notice(
+        &self,
+        unread: bool,
+        request: Option<&ListenRequestNotice>,
+    ) {
+        listen_notice::set(self.listen_card, self.button(LISTEN_ROOM), unread, request);
+    }
+
+    pub(super) fn take_listen_decision(
+        &self,
+    ) -> Option<(super::lan_badge_state::Review, Option<bool>)> {
+        listen_notice::take(self.listen_card)
+    }
+
+    pub(super) unsafe fn host_rtt(&self, milliseconds: Option<u64>) {
+        let milliseconds = milliseconds.filter(|ms| (1..=9999).contains(ms));
+        let rect = VISUAL.with_borrow_mut(|state| {
+            if state.host_rtt == milliseconds {
+                return None;
+            }
+            state.host_rtt = milliseconds;
+            Some(room_rtt_rect(state.layout, state.dpi))
+        });
+        if let Some(rect) = rect {
+            InvalidateRect(self.window, &rect, 0);
+        }
     }
 
     pub unsafe fn progress(&self, position: u64, duration: u64, scrubbing: bool) {
@@ -1393,6 +1585,9 @@ impl Native {
                 return;
             }
             state.status = status.to_owned();
+            if artist_cards::active(state) {
+                artist_cards::invalidate(self.window, state);
+            }
             if state.layout.lyrics {
                 let page = pages::LyricsLayout::new(state.layout);
                 let p = |px| px * state.dpi / 96;
@@ -1421,10 +1616,7 @@ impl Native {
     }
 
     pub unsafe fn lyrics(&self, source: &[LyricLine], current: Option<usize>) {
-        VISUAL.with_borrow_mut(|state| {
-            state.lyric_scroll = None;
-            state.lyric_hover = None;
-        });
+        self.reset_lyric_follow();
         self.update_lyrics(source, current, true, LyricReading::default(), true, true);
     }
 
@@ -1437,24 +1629,47 @@ impl Native {
         other_reading: bool,
         replace_source: bool,
     ) {
-        VISUAL.with_borrow_mut(|state| {
+        let (previous, reflow) = VISUAL.with_borrow_mut(|state| {
+            let previous = pages::lyric_anchor(state);
             if replace_source {
                 state.lyrics = source.to_vec();
             }
-            if replace_source
+            let reflow = replace_source
                 || state.lyric_translation != translation
                 || state.lyric_reading != reading
-                || state.other_lyric_reading != other_reading
-            {
+                || state.other_lyric_reading != other_reading;
+            if reflow {
                 state.lyric_layout.get_mut().clear();
             }
             state.lyric_active = current;
             state.lyric_translation = translation;
             state.lyric_reading = reading;
             state.other_lyric_reading = other_reading;
+            if reflow || previous != pages::lyric_anchor(state) {
+                state.lyric_hover = None;
+            }
+            (previous, reflow)
         });
+        if reflow || !self.show_lyrics {
+            lyric_follow::settle(self.window);
+        } else {
+            pages::animate_lyric_anchor(self.window, previous, Duration::from_millis(290));
+        }
         if self.show_lyrics {
             self.invalidate_lyrics_column();
+        }
+    }
+
+    pub unsafe fn begin_page_transition(&self) {
+        if !self.show_lyrics {
+            if cover_transition::running(self.window) {
+                // A deliberate navigation away settles the collection without
+                // piling an unrelated fade on top of an active zoom.
+                cover_transition::cancel(self.window);
+                return;
+            }
+            lyrics_transition::cancel(self.window);
+            page_transition::begin(self.window, false);
         }
     }
 
@@ -1474,20 +1689,19 @@ impl Native {
                 "打开歌词"
             },
         );
-        self.follow_lyrics();
+        self.reset_lyric_follow();
         self.update_caption_theme();
         self.layout();
         SetFocus(self.button(LYRICS));
     }
 
-    pub unsafe fn volume_label(&self, volume: i32) {
-        VISUAL.with_borrow_mut(|state| state.volume = volume);
-        self.repaint_footer();
-    }
-
     pub unsafe fn set_volume(&self, volume: i32) {
         SendMessageW(self.volume, TBM_SETPOS, 1, volume as isize);
-        self.volume_label(volume);
+        InvalidateRect(self.volume, null(), 0);
+    }
+
+    pub fn room_uses_dark_theme(&self) -> bool {
+        !PALETTE.with(|colors| colors.get().0)
     }
 
     pub unsafe fn theme(&self, appearance: Appearance, accent: Accent) {
@@ -1497,6 +1711,7 @@ impl Native {
             Appearance::Dark => false,
         };
         let old = PALETTE.with(|colors| colors.replace((light, accent)));
+        lan_room::update_theme(self.window, !light);
         if old != (light, accent) {
             EDIT_BRUSH.with(|slot| {
                 DeleteObject(slot.replace(CreateSolidBrush(themed(CONTROL))));
@@ -1560,7 +1775,7 @@ impl Native {
         DialogBoxParamW(
             GetModuleHandleW(null()),
             201usize as *const u16,
-            self.window,
+            settings::dialog_owner(self.window),
             Some(prompt_proc),
             (&mut data as *mut Prompt<'_>) as LPARAM,
         );
@@ -1577,7 +1792,7 @@ impl Native {
         DialogBoxParamW(
             GetModuleHandleW(null()),
             201usize as *const u16,
-            self.window,
+            settings::dialog_owner(self.window),
             Some(prompt_proc),
             (&mut prompt as *mut Prompt<'_>) as LPARAM,
         );
@@ -1593,151 +1808,6 @@ impl Native {
             null(),
             SW_SHOWNORMAL,
         );
-    }
-
-    pub unsafe fn settings_menu(&self, preferences: &music::Preferences) -> Option<Setting> {
-        use Setting::*;
-        let root = CreatePopupMenu();
-        let mut actions = Vec::new();
-        let mut submenu = |name: &str, items: Vec<(&str, Setting, bool)>| {
-            let menu = CreatePopupMenu();
-            for (label, action, selected) in items {
-                actions.push(action);
-                AppendMenuW(
-                    menu,
-                    MF_STRING | if selected { MF_CHECKED } else { 0 },
-                    actions.len(),
-                    wide(label).as_ptr(),
-                );
-            }
-            AppendMenuW(root, MF_POPUP, menu as usize, wide(name).as_ptr());
-        };
-        submenu(
-            "外观",
-            [
-                ("跟随系统", music::Appearance::Auto),
-                ("浅色", music::Appearance::Light),
-                ("深色", music::Appearance::Dark),
-            ]
-            .into_iter()
-            .map(|(name, option)| (name, Appearance(option), preferences.appearance == option))
-            .collect(),
-        );
-        submenu(
-            "强调色",
-            [
-                ("薄荷", music::Accent::Mint),
-                ("日落", music::Accent::Sunset),
-                ("海洋", music::Accent::Ocean),
-                ("森林", music::Accent::Forest),
-            ]
-            .into_iter()
-            .map(|(name, option)| (name, Accent(option), preferences.accent == option))
-            .collect(),
-        );
-        submenu(
-            "在线播放音质",
-            [
-                ("标准", music::Quality::Standard),
-                ("高音质", music::Quality::High),
-                ("无损", music::Quality::Lossless),
-            ]
-            .into_iter()
-            .map(|(name, option)| (name, Quality(option), preferences.quality == option))
-            .collect(),
-        );
-        submenu(
-            "关闭按钮行为",
-            vec![
-                (
-                    "最小化到托盘",
-                    CloseBehavior(true),
-                    preferences.close_to_tray,
-                ),
-                ("直接关闭", CloseBehavior(false), !preferences.close_to_tray),
-            ],
-        );
-        submenu(
-            "窗口快捷键",
-            KEY_NAMES
-                .into_iter()
-                .enumerate()
-                .map(|(i, name)| (name, Shortcut(i, false), false))
-                .collect(),
-        );
-        submenu(
-            "全局快捷键设置",
-            KEY_NAMES
-                .into_iter()
-                .enumerate()
-                .map(|(i, name)| (name, Shortcut(i, true), false))
-                .collect(),
-        );
-        submenu(
-            "Last.fm",
-            vec![
-                ("连接 Last.fm…", LastFmAuthorize, false),
-                ("完成 Last.fm 授权", LastFmFinish, false),
-                ("断开 Last.fm", LastFmDisconnect, false),
-            ],
-        );
-        submenu(
-            "日语歌词读音",
-            [
-                ("假名", LyricReading::Kana),
-                ("罗马字", LyricReading::Romaji),
-                ("关闭", LyricReading::Off),
-            ]
-            .into_iter()
-            .map(|(title, reading)| {
-                (
-                    title,
-                    Reading(reading),
-                    preferences.lyric_reading == reading,
-                )
-            })
-            .collect(),
-        );
-        for (text, action, checked) in [
-            (
-                "显示其他语言的歌词读音",
-                OtherReading,
-                preferences.show_other_lyric_reading(),
-            ),
-            ("显示歌词翻译", Translation, preferences.translation),
-            ("启用全局快捷键", Global, preferences.global_shortcuts),
-            ("恢复默认快捷键", ResetShortcuts, false),
-            ("音频缓存上限…", CacheLimit, false),
-            ("音频输出设备…", AudioDevice, false),
-            ("清除音频缓存…", ClearCache, false),
-        ] {
-            actions.push(action);
-            AppendMenuW(
-                root,
-                MF_STRING | if checked { MF_CHECKED } else { 0 },
-                actions.len(),
-                wide(text).as_ptr(),
-            );
-        }
-        let mut trigger: RECT = zeroed();
-        GetWindowRect(
-            self.button(if self.show_lyrics { SETTINGS } else { PROFILE }),
-            &mut trigger,
-        );
-        let selected = TrackPopupMenu(
-            root,
-            TPM_RETURNCMD | TPM_NONOTIFY,
-            trigger.right + 4,
-            trigger.top,
-            0,
-            self.window,
-            null(),
-        );
-        DestroyMenu(root);
-        selected
-            .checked_sub(1)
-            .and_then(|index| actions.get(index as usize))
-            .copied()
     }
 
     pub unsafe fn seek_position(&self) -> i32 {
@@ -1796,12 +1866,36 @@ impl Native {
         }
     }
 
+    pub unsafe fn pick_lx_script(&self) -> Option<PathBuf> {
+        use windows_sys::Win32::UI::Controls::Dialogs::*;
+        let mut buffer = vec![0u16; 32_768];
+        let filter = wide("LX 自定义源 JS\0*.js\0");
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: settings::dialog_owner(self.window),
+            lpstrFilter: filter.as_ptr(),
+            nFilterIndex: 1,
+            lpstrFile: buffer.as_mut_ptr(),
+            nMaxFile: buffer.len() as u32,
+            lpstrTitle: windows_sys::w!("选择有授权的 LX 自定义源"),
+            Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST,
+            ..zeroed()
+        };
+        if GetOpenFileNameW(&mut dialog) == 0 {
+            return None;
+        }
+        let len = buffer.iter().position(|&c| c == 0)?;
+        Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
+    }
     pub unsafe fn pick_folder(&self) -> Option<PathBuf> {
+        self.pick_directory(windows_sys::w!("选择要扫描的音乐文件夹"))
+    }
+    pub unsafe fn pick_directory(&self, title: *const u16) -> Option<PathBuf> {
         let mut name = [0u16; 260];
         let dialog = BROWSEINFOW {
-            hwndOwner: self.window,
+            hwndOwner: settings::dialog_owner(self.window),
             pszDisplayName: name.as_mut_ptr(),
-            lpszTitle: windows_sys::w!("选择要扫描的音乐文件夹"),
+            lpszTitle: title,
             ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
             ..zeroed()
         };
@@ -1858,7 +1952,7 @@ impl Native {
         SetForegroundWindow(self.window);
         let command = TrackPopupMenu(
             menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | popup_motion(TPM_VERNEGANIMATION),
             point.x,
             point.y,
             0,
@@ -1870,45 +1964,32 @@ impl Native {
         command
     }
 
-    pub unsafe fn online_menu(&self) -> Option<OnlineCommand> {
-        let feeds = [
-            Feed::Recommended,
-            Feed::Charts,
-            Feed::MyPlaylists,
-            Feed::Daily,
-            Feed::Radio,
-            Feed::Cloud,
-            Feed::Recent,
-            Feed::LikedAlbums,
-            Feed::LikedArtists,
-            Feed::LikedVideos,
-        ];
-        let menu = CreatePopupMenu();
-        for (index, item) in feeds.into_iter().enumerate() {
-            if index == 2 {
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            }
-            AppendMenuW(menu, MF_STRING, index + 10, wide(item.title()).as_ptr());
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, 20, windows_sys::w!("新建歌单…"));
-        let mut trigger: RECT = zeroed();
-        GetWindowRect(self.button(ONLINE_MENU), &mut trigger);
-        let selected = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN,
-            trigger.right,
-            trigger.bottom + 4,
-            0,
+    pub unsafe fn online_menu(&self) {
+        use account_menu::Item;
+        const ICONS: [&str; ONLINE_FEEDS.len()] = ["\u{e93c}", "\u{e77b}", "\u{e714}"];
+        let mut items: Vec<_> = ONLINE_FEEDS
+            .into_iter()
+            .zip(ICONS)
+            .enumerate()
+            .map(|(index, (feed, icon))| {
+                Item::new(POPUP_ONLINE_FIRST + index as i32, feed.title(), icon)
+            })
+            .collect();
+        let mut heart_mode = Item::new(POPUP_HEART_MODE, "心动模式", "\u{eb51}");
+        heart_mode.divider = true;
+        items.push(heart_mode);
+        items.push(Item::new(POPUP_CREATE_PLAYLIST, "新建歌单…", "\u{e710}"));
+        account_menu::open(
             self.window,
-            null(),
+            self.button(ONLINE_MENU),
+            "更多音乐功能",
+            226,
+            items,
         );
-        DestroyMenu(menu);
-        match selected {
-            10..=19 => Some(OnlineCommand::Feed(feeds[(selected - 10) as usize])),
-            20 => Some(OnlineCommand::CreatePlaylist),
-            _ => None,
-        }
+    }
+
+    pub unsafe fn library_card_menu(&self, labels: &[&str]) -> Option<usize> {
+        self.cursor_menu(labels.iter().copied())
     }
 
     pub unsafe fn row_menu(&self, actions: &[(&str, RowAction)]) -> Option<RowAction> {
@@ -1921,17 +2002,6 @@ impl Native {
         playlists.get(index).map(|(_, id)| *id)
     }
 
-    pub unsafe fn audio_device_menu(&self, devices: &[String]) -> Option<Option<String>> {
-        let labels = std::iter::once("系统默认输出").chain(devices.iter().map(String::as_str));
-        let index = self.cursor_menu(labels)?;
-        Some(
-            index
-                .checked_sub(1)
-                .and_then(|index| devices.get(index))
-                .cloned(),
-        )
-    }
-
     unsafe fn cursor_menu<'a>(&self, labels: impl Iterator<Item = &'a str>) -> Option<usize> {
         let menu = CreatePopupMenu();
         for (index, label) in labels.enumerate() {
@@ -1941,7 +2011,7 @@ impl Native {
         GetCursorPos(&mut point);
         let result = TrackPopupMenu(
             menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | popup_motion(TPM_VERPOSANIMATION),
             point.x,
             point.y,
             0,
@@ -1954,7 +2024,7 @@ impl Native {
 
     pub unsafe fn confirm(&self, question: &str) -> bool {
         MessageBoxW(
-            self.window,
+            settings::dialog_owner(self.window),
             wide(question).as_ptr(),
             windows_sys::w!("Kumori Music"),
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
@@ -2127,16 +2197,11 @@ pub unsafe fn list_paint(lp: LPARAM) -> LRESULT {
     }
 }
 
-pub unsafe fn slider_paint(lp: LPARAM) -> LRESULT {
-    let draw = &*(lp as *const NMCUSTOMDRAW);
-    if draw.dwDrawStage != CDDS_PREPAINT {
-        return CDRF_DODEFAULT as LRESULT;
-    }
-    let hdc = draw.hdc;
-    let slider = draw.hdr.hwndFrom;
-    let mut channel: RECT = zeroed();
-    let mut thumb: RECT = zeroed();
-    let mut client: RECT = zeroed();
+// Keep the native trackbar for hit testing, keyboard input and accessibility,
+// but don't mix comctl32's partial thumb paints with our full-width progress fill.
+unsafe fn paint_volume(slider: HWND, hdc: HDC) {
+    let mut client = RECT::default();
+    let mut channel = RECT::default();
     GetClientRect(slider, &mut client);
     SendMessageW(
         slider,
@@ -2144,48 +2209,124 @@ pub unsafe fn slider_paint(lp: LPARAM) -> LRESULT {
         0,
         &mut channel as *mut _ as LPARAM,
     );
-    SendMessageW(slider, TBM_GETTHUMBRECT, 0, &mut thumb as *mut _ as LPARAM);
+    let volume = SendMessageW(slider, TBM_GETPOS, 0, 0) as i32;
     let (dpi, lyrics, surface) =
         VISUAL.with_borrow(|state| (state.dpi, state.layout.lyrics, state.lyrics_surface));
-    let p = |units| units * dpi / 96;
     let center = (client.bottom + client.top) / 2;
-    let position = (thumb.left + thumb.right) / 2;
+    let radius = (2 * dpi / 96).max(1);
+    let rail = RECT {
+        left: channel.left,
+        right: channel.right,
+        top: center - radius,
+        bottom: center + radius,
+    };
+    let base = if lyrics {
+        surface + rgb(27, 27, 27)
+    } else {
+        BORDER
+    };
+    let primary = if lyrics { rgb(218, 214, 222) } else { MUTED };
     buffer_paint(hdc, client, |hdc| {
         fill(hdc, &client, if lyrics { surface } else { PANEL });
-        let rail = RECT {
-            left: channel.left,
-            right: channel.right,
-            top: center - p(2),
-            bottom: center + p(2),
-        };
-        rounded(
-            hdc,
-            rail,
-            p(4),
-            if lyrics {
-                surface + rgb(27, 27, 27)
-            } else {
-                BORDER
-            },
-        );
-        if IsWindowEnabled(slider) != 0 {
-            if position > rail.left {
-                rounded(
-                    hdc,
-                    RECT {
-                        right: position,
-                        ..rail
-                    },
-                    p(4),
-                    if lyrics { rgb(218, 214, 222) } else { MUTED },
-                );
-            }
-            if GetFocus() == slider && KEYBOARD_FOCUS.get() {
-                circle(hdc, position - p(5), center - p(5), p(10), ACCENT);
-            }
+        let enabled = IsWindowEnabled(slider) != 0;
+        draw_volume_rail(hdc, rail, if enabled { volume } else { 0 }, base, primary);
+        if enabled && GetFocus() == slider && KEYBOARD_FOCUS.get() {
+            let mut thumb = RECT::default();
+            SendMessageW(slider, TBM_GETTHUMBRECT, 0, &mut thumb as *mut _ as LPARAM);
+            // The progress fill covers the whole rail, but the native thumb
+            // travels a slightly shorter distance. Match its interactive position.
+            let position = (thumb.left + thumb.right) / 2;
+            let r = 5 * dpi / 96;
+            circle(hdc, position - r, center - r, 2 * r + 1, ACCENT);
         }
     });
-    CDRF_SKIPDEFAULT as LRESULT
+}
+
+unsafe fn draw_volume_rail(hdc: HDC, rail: RECT, volume: i32, base: u32, primary: u32) {
+    let edge = visual_metrics::volume_edge(rail.left, rail.right, volume);
+    let height = rail.bottom - rail.top;
+    if edge >= rail.right {
+        rounded(hdc, rail, height, primary);
+    } else {
+        rounded(hdc, rail, height, base);
+        if edge > rail.left {
+            // Clip the same capsule at a straight pixel boundary. A second,
+            // shorter rounded rect would leave a curved seam inside the rail.
+            let saved = SaveDC(hdc);
+            if saved != 0 {
+                // rounded() includes the bottom pixel row, while the clip's
+                // lower bound is exclusive.
+                IntersectClipRect(hdc, rail.left, rail.top, edge, rail.bottom + 1);
+                rounded(hdc, rail, height, primary);
+                RestoreDC(hdc, saved);
+            }
+        }
+    }
+}
+
+#[test]
+fn volume_paint_has_no_interior_seam_when_reversing_direction() {
+    // Keep the same bitmap between updates to expose stale pixels, including on
+    // the compact lyrics slider. GetPixel checks the actual GDI rasterization.
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        assert!(!dc.is_null());
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 320,
+                biHeight: 32,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..zeroed()
+            },
+            ..zeroed()
+        };
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        assert!(!bitmap.is_null());
+        let previous = SelectObject(dc, bitmap);
+        for dpi in [96, 120, 144, 168, 192, 240, 288] {
+            for width in [58, 92] {
+                let radius = 2 * dpi / 96;
+                let rail = RECT {
+                    left: 6 * dpi / 96,
+                    right: (width - 6) * dpi / 96,
+                    top: 16 - radius,
+                    bottom: 16 + radius,
+                };
+                let center_x = (rail.left + rail.right) / 2;
+                draw_volume_rail(dc, rail, 100, BORDER, MUTED);
+                let full_lower_row = GetPixel(dc, center_x, rail.bottom);
+                draw_volume_rail(dc, rail, 0, BORDER, MUTED);
+                let empty_lower_row = GetPixel(dc, center_x, rail.bottom);
+                for volume in (0..=100).chain((0..100).rev()) {
+                    draw_volume_rail(dc, rail, volume, BORDER, MUTED);
+                    let edge = visual_metrics::volume_edge(rail.left, rail.right, volume);
+                    assert_eq!(
+                        GetPixel(dc, center_x, rail.bottom),
+                        if center_x < edge {
+                            full_lower_row
+                        } else {
+                            empty_lower_row
+                        },
+                        "lower edge at {dpi} DPI, {width} width, {volume} percent"
+                    );
+                    for x in rail.left + radius..rail.right - radius {
+                        let expected = if x < edge { MUTED } else { BORDER };
+                        assert_eq!(
+                            GetPixel(dc, x, 16),
+                            themed(expected),
+                            "dpi={dpi}, width={width}, volume={volume}, x={x}"
+                        );
+                    }
+                }
+            }
+        }
+        SelectObject(dc, previous);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+    }
 }
 
 pub fn query_composing() -> bool {
@@ -2250,6 +2391,21 @@ unsafe extern "system" fn volume_proc(
     _: usize,
 ) -> LRESULT {
     match message {
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            paint_volume(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        WM_PRINTCLIENT => {
+            paint_volume(hwnd, wp as HDC);
+            return 0;
+        }
+        WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE | WM_UPDATEUISTATE => {
+            InvalidateRect(hwnd, null(), 0);
+        }
         WM_MOUSEWHEEL => {
             // Let Windows propagate the wheel message without the trackbar's default step.
             return DefWindowProcW(hwnd, message, wp, lp);
@@ -2489,7 +2645,10 @@ unsafe fn button_focus(hdc: HDC, draw: &DRAWITEMSTRUCT, dpi: i32) {
     let brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
     let pen = CreatePen(PS_SOLID, (2 * dpi / 96).max(1), themed(ACCENT));
     let previous = SelectObject(hdc, pen);
-    let radius = if matches!(GetDlgCtrlID(draw.hwndItem), PROFILE | LOCATE_TRACK) {
+    let radius = if matches!(
+        GetDlgCtrlID(draw.hwndItem),
+        PROFILE | LOCATE_TRACK | LISTEN_ROOM
+    ) {
         rect.right - rect.left
     } else {
         9 * dpi / 96
@@ -2508,14 +2667,141 @@ unsafe fn button_focus(hdc: HDC, draw: &DRAWITEMSTRUCT, dpi: i32) {
     DeleteObject(pen);
 }
 
+pub(super) fn set_animation_preference(mode: AnimationMode) {
+    APP_ANIMATIONS.set(mode);
+}
+
+unsafe fn system_client_animations_enabled() -> bool {
+    let mut enabled = 0i32;
+    (SystemParametersInfoW(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        (&mut enabled as *mut i32).cast(),
+        0,
+    ) != 0)
+        && enabled != 0
+}
+
+unsafe fn high_contrast_enabled() -> bool {
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..zeroed()
+    };
+    let known = SystemParametersInfoW(
+        SPI_GETHIGHCONTRAST,
+        contrast.cbSize,
+        (&mut contrast as *mut HIGHCONTRASTW).cast(),
+        0,
+    ) != 0;
+    known && contrast.dwFlags & HCF_HIGHCONTRASTON != 0
+}
+
+pub(super) unsafe fn client_motion_enabled() -> bool {
+    let mode = APP_ANIMATIONS.get();
+    mode != AnimationMode::Off
+        && mode.allows(
+            mode == AnimationMode::System && system_client_animations_enabled(),
+            high_contrast_enabled(),
+        )
+}
+
+fn animation_status(mode: AnimationMode) -> &'static str {
+    if mode == AnimationMode::Off {
+        return "动画已关闭。";
+    }
+    unsafe {
+        if high_contrast_enabled() {
+            "Windows 高对比度已开启，动画已暂停。"
+        } else if mode == AnimationMode::Always {
+            "只在 Kumori 内开启动画，不修改 Windows 设置。"
+        } else if system_client_animations_enabled() {
+            "Windows 动画已开启。"
+        } else {
+            "Windows 动画已关闭。想只给 Kumori 开启动画，请选「始终开启」。"
+        }
+    }
+}
+
+pub(super) unsafe fn stop_button_motion() {
+    if let Some((hwnd, _)) = RELEASE.take() {
+        KillTimer(hwnd, RELEASE_TIMER);
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+unsafe fn popup_motion(direction: u32) -> u32 {
+    // TrackPopupMenu also honours the user's native menu fade/slide setting.
+    if client_motion_enabled() {
+        direction
+    } else {
+        TPM_NOANIMATION
+    }
+}
+
+// Start on BN_CLICKED rather than mouse-up, so keyboard activation works
+// too and dragging off a button never triggers a transition.
+pub(super) unsafe fn animate_click(hwnd: HWND) {
+    let id = GetDlgCtrlID(hwnd);
+    if id != TOGGLE {
+        return;
+    }
+    stop_button_motion();
+    if client_motion_enabled() && SetTimer(hwnd, RELEASE_TIMER, 16, None) != 0 {
+        RELEASE.set(Some((hwnd, Instant::now())));
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+fn press_amount(draw: &DRAWITEMSTRUCT) -> f32 {
+    if draw.itemState & ODS_SELECTED != 0 {
+        return if unsafe { client_motion_enabled() } {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    RELEASE
+        .get()
+        .filter(|(hwnd, _)| *hwnd == draw.hwndItem)
+        .map_or(0.0, |(_, start)| visual_metrics::release(start.elapsed()))
+}
+
+fn button_hovered(hwnd: HWND) -> bool {
+    // A null pointer means "no hovered control", not a match for an
+    // offscreen owner-draw pass that has no associated window.
+    !hwnd.is_null() && POINTER.get() == hwnd
+}
+
+#[cfg(test)]
+#[test]
+fn hover_requires_a_live_target_and_resets_on_leave() {
+    let mut controls = [0u8; 2];
+    let first = std::ptr::from_mut(&mut controls[0]).cast();
+    let second = std::ptr::from_mut(&mut controls[1]).cast();
+    let previous = POINTER.replace(null_mut());
+    assert!(!button_hovered(null_mut()));
+    assert!(!button_hovered(first));
+    POINTER.set(first);
+    assert!(button_hovered(first));
+    assert!(!button_hovered(second));
+    POINTER.set(null_mut());
+    assert!(!button_hovered(first));
+    POINTER.set(previous);
+}
+
 pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
     let id = draw.CtlID as i32;
     if draw.CtlType != ODT_BUTTON {
         return;
     }
+    buffer_paint(draw.hDC, draw.rcItem, |hdc| {
+        draw_button_contents(draw, id, hdc)
+    });
+}
+
+unsafe fn draw_button_contents(draw: &DRAWITEMSTRUCT, id: i32, hdc: HDC) {
     VISUAL.with_borrow(|state| {
-        let hdc = draw.hDC;
-        if draw_main_button(hdc, draw, state, id) {
+        if account_card::draw_button(hdc, draw, state) || draw_main_button(hdc, draw, state, id) {
             return;
         }
         let mut rect = draw.rcItem;
@@ -2529,10 +2815,6 @@ pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
                 ))
             || (id == LYRICS && state.layout.lyrics)
             || matches!(
-                (state.auth_method, id),
-                (LoginMethod::Qr, QR) | (LoginMethod::Email, EMAIL) | (LoginMethod::Phone, PHONE)
-            )
-            || matches!(
                 (state.explore_feed, id),
                 (HomeFeed::Recommended, DISCOVER_RECOMMENDED)
                     | (HomeFeed::Artists, DISCOVER_ARTISTS)
@@ -2543,20 +2825,7 @@ pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
             matches!(id, TOGGLE | AUTH_SUBMIT) || (id == FIND && state.view == View::Online);
         let disabled = draw.itemState & ODS_DISABLED != 0;
         let pressed = draw.itemState & ODS_SELECTED != 0;
-        let hovering = POINTER.with(|slot| slot.get() == draw.hwndItem);
-        let compress = if pressed && PRESSED.with(|slot| slot.get() == draw.hwndItem) {
-            1.0
-        } else {
-            RELEASE.with(|slot| {
-                slot.get()
-                    .filter(|(hwnd, _)| *hwnd == draw.hwndItem)
-                    .map_or(0.0, |(_, start)| {
-                        (1.0 - start.elapsed().as_secs_f64() / 0.14)
-                            .max(0.0)
-                            .powi(3)
-                    })
-            })
-        };
+        let hovering = button_hovered(draw.hwndItem);
         let surface = if nav {
             SIDEBAR
         } else if id >= PREVIOUS && id <= MODE {
@@ -2565,9 +2834,11 @@ pub unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
             BG
         };
         fill(hdc, &rect, surface);
-        let inset_x = (f64::from(rect.right - rect.left) * 0.015 * compress).round() as i32;
-        let inset_y = (f64::from(rect.bottom - rect.top) * 0.015 * compress).round() as i32;
-        InflateRect(&mut rect, -inset_x, -inset_y);
+        if pressed && id == TOGGLE && client_motion_enabled() {
+            let inset_x = ((rect.right - rect.left) as f32 * 0.015).round() as i32;
+            let inset_y = ((rect.bottom - rect.top) as f32 * 0.015).round() as i32;
+            InflateRect(&mut rect, -inset_x, -inset_y);
+        }
         let background = if disabled {
             surface
         } else if pressed && !accent {
@@ -2640,10 +2911,14 @@ unsafe fn draw_mark(hdc: HDC, x: i32, y: i32, size: i32, dpi: i32, mark: &str, c
 }
 
 unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: i32) -> bool {
+    if id == LISTEN_ROOM {
+        listen_notice::draw_anchor(hdc, draw, state);
+        return true;
+    }
     if id == LOCATE_TRACK {
         let rect = draw.rcItem;
         let p = |n: i32| (n * state.dpi / 96).max(1);
-        let hovered = POINTER.with(|pointer| pointer.get() == draw.hwndItem);
+        let hovered = button_hovered(draw.hwndItem);
         let pressed = draw.itemState & ODS_SELECTED != 0;
         fill(hdc, &rect, BG);
         let surface = if pressed {
@@ -2669,7 +2944,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
     }
     if let Some(index) = SEARCH_TABS.iter().position(|&tab| tab == id) {
         let rect = draw.rcItem;
-        let hovered = POINTER.with(|pointer| pointer.get() == draw.hwndItem);
+        let hovered = button_hovered(draw.hwndItem);
         let kind = index.checked_sub(1).map(|i| crate::ui::search::KINDS[i]);
         let current = search_native::active_tab(state) == kind;
         fill(hdc, &rect, CONTROL);
@@ -2737,7 +3012,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
         BG
     };
     fill(hdc, &rect, surface);
-    let hovered = POINTER.with(|pointer| pointer.get() == draw.hwndItem);
+    let hovered = button_hovered(draw.hwndItem);
     if id == DETAIL_PLAY {
         let color = if PALETTE.with(|p| p.get().0) {
             rgb(255, 231, 242)
@@ -2798,6 +3073,23 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
             if selected { PINK } else { TEXT },
             DT_CENTER,
         );
+        if selected {
+            let center = (rect.left + rect.right) / 2;
+            let half = 12 * state.dpi / 96;
+            let bottom = rect.bottom - 4 * state.dpi / 96;
+            let height = 2 * state.dpi / 96;
+            rounded(
+                hdc,
+                RECT {
+                    left: center - half,
+                    right: center + half,
+                    top: bottom - height,
+                    bottom,
+                },
+                height,
+                PINK,
+            );
+        }
     } else {
         let x = (rect.left + rect.right) * 48 / state.dpi;
         let y = (rect.top + rect.bottom) * 48 / state.dpi;
@@ -2863,6 +3155,11 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
             TEXT
         };
         if avatar.is_none() {
+            let size = if id == TOGGLE {
+                size - (2.0 * press_amount(draw)).round() as i32
+            } else {
+                size
+            };
             draw_mark(hdc, x, y, size, state.dpi, mark, color);
         }
     }
@@ -2907,45 +3204,11 @@ unsafe extern "system" fn button_proc(
         WM_UPDATEUISTATE => {
             InvalidateRect(hwnd, null(), 0);
         }
-        WM_LBUTTONDOWN => {
-            keyboard_focus(GetParent(hwnd), false);
-            PRESSED.with(|slot| slot.set(hwnd));
-            RELEASE.with(|slot| {
-                if let Some((old, _)) = slot.take() {
-                    KillTimer(old, RELEASE_TIMER);
-                }
-            });
-        }
-        WM_LBUTTONUP => {
-            let was_pressed = PRESSED.with(|slot| slot.replace(null_mut()) == hwnd);
-            // Frequently used controls act immediately. Only the primary pointer
-            // button has a short release tween, following the system motion setting.
-            let mut enabled = 0i32;
-            if was_pressed
-                && GetDlgCtrlID(hwnd) == TOGGLE
-                && SystemParametersInfoW(
-                    SPI_GETCLIENTAREAANIMATION,
-                    0,
-                    (&mut enabled as *mut i32).cast(),
-                    0,
-                ) != 0
-                && enabled != 0
-            {
-                RELEASE.with(|slot| slot.set(Some((hwnd, Instant::now()))));
-                SetTimer(hwnd, RELEASE_TIMER, 16, None);
-            }
-        }
-        WM_CAPTURECHANGED | WM_CANCELMODE => {
-            PRESSED.with(|slot| {
-                if slot.get() == hwnd {
-                    slot.set(null_mut());
-                }
-            });
-        }
+        WM_LBUTTONDOWN => keyboard_focus(GetParent(hwnd), false),
         WM_TIMER if wp == RELEASE_TIMER => {
             let active = RELEASE.with(|slot| {
                 slot.get().is_some_and(|(target, start)| {
-                    target == hwnd && start.elapsed().as_millis() < 140
+                    target == hwnd && visual_metrics::release(start.elapsed()) > 0.0
                 })
             });
             if !active || IsWindowVisible(hwnd) == 0 {
@@ -2960,6 +3223,10 @@ unsafe extern "system" fn button_proc(
             return 0;
         }
         WM_NCDESTROY => {
+            if RELEASE.get().is_some_and(|(target, _)| target == hwnd) {
+                KillTimer(hwnd, RELEASE_TIMER);
+                RELEASE.set(None);
+            }
             RemoveWindowSubclass(hwnd, Some(button_proc), id);
         }
         _ => {}
@@ -2976,15 +3243,19 @@ struct Placement<'a> {
 }
 
 struct Band<'a> {
-    title: &'a str,
+    title: &'static str,
     y: i32,
     columns: usize,
     placements: Vec<Placement<'a>>,
 }
 
 fn grid(state: &Visual) -> (Vec<Band<'_>>, i32) {
+    grid_for(state, state.view, state.scroll)
+}
+
+fn grid_for(state: &Visual, view: View, scroll: i32) -> (Vec<Band<'_>>, i32) {
     let g = state.layout;
-    let mut y = gallery_top(state) + if state.view == View::Home { 14 } else { 6 };
+    let mut y = gallery_top_for(view) + if view == View::Home { 14 } else { 6 };
     let mut bands = Vec::new();
     for section in &state.home_sections {
         if section.tiles.is_empty() {
@@ -3003,7 +3274,7 @@ fn grid(state: &Visual) -> (Vec<Band<'_>>, i32) {
                 Placement {
                     tile,
                     x: g.main + index % count * (width + gap),
-                    y: y + 50 + index / count * (height + 84) - state.scroll,
+                    y: y + 50 + index / count * (height + 84) - scroll,
                     width,
                     height,
                 }
@@ -3011,7 +3282,7 @@ fn grid(state: &Visual) -> (Vec<Band<'_>>, i32) {
             .collect();
         bands.push(Band {
             title: section.title,
-            y: y - state.scroll,
+            y: y - scroll,
             columns: section.columns,
             placements: cards,
         });
@@ -3021,7 +3292,11 @@ fn grid(state: &Visual) -> (Vec<Band<'_>>, i32) {
 }
 
 fn gallery_top(state: &Visual) -> i32 {
-    match state.view {
+    gallery_top_for(state.view)
+}
+
+fn gallery_top_for(view: View) -> i32 {
+    match view {
         View::Home => 61,
         View::Library => 166,
         _ => 108,
@@ -3084,7 +3359,7 @@ unsafe fn buffer_paint(hdc: HDC, dirty: RECT, draw: impl FnOnce(HDC)) {
     DeleteDC(memory);
 }
 
-fn find_tile(state: &Visual, lp: LPARAM) -> Option<(&covers::Tile, bool)> {
+fn find_tile(state: &Visual, lp: LPARAM) -> Option<(&covers::Tile, bool, &'static str, usize)> {
     if state.layout.lyrics {
         return None;
     }
@@ -3095,7 +3370,7 @@ fn find_tile(state: &Visual, lp: LPARAM) -> Option<(&covers::Tile, bool)> {
         return None;
     }
     for band in grid(state).0 {
-        for place in band.placements {
+        for (index, place) in band.placements.into_iter().enumerate() {
             if (place.x..place.x + place.width).contains(&x)
                 && (place.y..place.y + place.height + 41).contains(&y)
             {
@@ -3104,14 +3379,368 @@ fn find_tile(state: &Visual, lp: LPARAM) -> Option<(&covers::Tile, bool)> {
                     TileTarget::Playlist(_) | TileTarget::Album(_)
                 ) && (x - place.x - place.width / 2).abs() < 27
                     && (y - place.y - place.height / 2).abs() < 27;
-                return Some((place.tile, play));
+                return Some((place.tile, play, band.title, index));
             }
         }
     }
     None
 }
 
-unsafe fn cover_image(hdc: HDC, cover: &Cover, rect: RECT, radius: i32) {
+#[cfg(test)]
+fn gallery_cover<'a>(
+    state: &'a Visual,
+    anchor: &cover_transition::Anchor,
+    already_visible: bool,
+) -> Option<(cover_motion::Frame, Option<&'a Cover>)> {
+    gallery_cover_frames(state, anchor, already_visible).map(|(f, art)| (f.visible, art))
+}
+
+fn gallery_cover_frames<'a>(
+    state: &'a Visual,
+    anchor: &cover_transition::Anchor,
+    already_visible: bool,
+) -> Option<(cover_motion::CoverFrames, Option<&'a Cover>)> {
+    if state.layout.lyrics
+        || state.explore_feed != anchor.category
+        || (already_visible && state.view != anchor.view)
+    {
+        return None;
+    }
+    let url = anchor.url.as_deref();
+    let image = state
+        .covers
+        .get(&anchor.id)
+        .and_then(|(cached, cover)| (Some(cached.as_str()) == url).then_some(cover));
+    let (bands, total) = grid_for(state, anchor.view, 0);
+    let scroll = if already_visible {
+        // Match the actual grid pixels, even after a resize has changed the
+        // mathematical scroll limit but not yet clamped the drawn position.
+        state.scroll
+    } else {
+        anchor.scroll.clamp(0, (total - state.layout.footer).max(0))
+    };
+    let band = bands.iter().find(|band| band.title == anchor.section)?;
+    let matches = |p: &&Placement<'_>| {
+        p.tile.id == anchor.id && p.tile.target.origin().as_ref() == Some(&anchor.origin)
+    };
+    let place = band
+        .placements
+        .get(anchor.index)
+        .filter(matches)
+        .or_else(|| {
+            let mut still_in_band = band.placements.iter().filter(matches);
+            let only = still_in_band.next()?;
+            still_in_band.next().is_none().then_some(only)
+        })?;
+    let p = |n| n * state.dpi / 96;
+    let frame = cover_motion::Frame {
+        edges: [
+            p(place.x),
+            p(place.y - scroll),
+            p(place.x + place.width),
+            p(place.y - scroll + place.height),
+        ],
+        diameter: if band.columns == 6 {
+            p(place.width)
+        } else {
+            p(22)
+        },
+    };
+    frame
+        .clipped_to([
+            0,
+            p(gallery_top_for(anchor.view)),
+            p(state.layout.width),
+            p(state.layout.footer),
+        ])
+        .map(|visible| {
+            (
+                cover_motion::CoverFrames {
+                    visible,
+                    full: frame,
+                },
+                image,
+            )
+        })
+}
+
+#[test]
+fn library_back_anchor_matches_the_selected_playlist_not_another_copy_of_its_art() {
+    let image_url = "https://example.invalid/shared-cover";
+    let tile = |id| covers::Tile {
+        id,
+        title: "测试歌单".into(),
+        caption: String::new(),
+        art: Some(image_url.into()),
+        target: TileTarget::Playlist(id),
+    };
+    let mut state = Visual {
+        dpi: 144,
+        layout: Geometry {
+            width: 1104,
+            height: 702,
+            main: 62,
+            right: 1042,
+            footer: 638,
+            lyrics: false,
+        },
+        view: View::Online,
+        home_sections: vec![Section {
+            title: "我的歌单",
+            columns: 5,
+            tiles: (0..14).map(tile).collect(),
+        }],
+        ..Visual::default()
+    };
+    state.covers.insert(
+        7,
+        (
+            image_url.into(),
+            Cover {
+                width: 1,
+                height: 1,
+                bgra: vec![0, 0, 0, 255].into(),
+            },
+        ),
+    );
+    let mut anchor = cover_transition::Anchor {
+        view: View::Library,
+        category: state.explore_feed,
+        section: "我的歌单",
+        index: 7,
+        id: 7,
+        origin: Origin::Playlist(7),
+        url: Some(image_url.into()),
+        scroll: 120,
+        retained: None,
+        clicked: None,
+    };
+    let (positions, _) = grid_for(&state, View::Library, anchor.scroll);
+    let exact = &positions[0].placements[anchor.index];
+    let matched = gallery_cover(&state, &anchor, false)
+        .expect("the clicked tile still exists")
+        .0;
+    assert_eq!(matched.edges[0], exact.x * state.dpi / 96);
+    assert_eq!(matched.edges[1], exact.y * state.dpi / 96);
+    // The URL can be identical; collection identity must match as well.
+    // The tile may be evicted while the detail sheet is open. Its identity
+    // and return rectangle do not depend on the mutable image cache.
+    anchor.retained = state.covers.get(&7).map(|(_, art)| art.clone());
+    state.covers.clear();
+    let (return_frame, live_image) = gallery_cover(&state, &anchor, false).unwrap();
+    assert_eq!(return_frame, matched);
+    assert!(live_image.is_none() && anchor.retained.is_some());
+    anchor.origin = Origin::Album(7);
+    assert!(gallery_cover(&state, &anchor, false).is_none());
+}
+
+#[test]
+fn clicked_relax_playlist_uses_its_own_on_screen_artwork_not_the_play_badge() {
+    let url = "https://example.invalid/relax";
+    let mut state = Visual {
+        layout: Geometry {
+            width: 1104,
+            height: 702,
+            main: 62,
+            right: 1042,
+            footer: 638,
+            lyrics: false,
+        },
+        view: View::Library,
+        home_sections: vec![Section {
+            title: "我的歌单",
+            columns: 5,
+            tiles: (1..=5)
+                .map(|id| covers::Tile {
+                    id,
+                    title: if id == 4 { "休闲" } else { "歌单" }.into(),
+                    caption: String::new(),
+                    art: Some(url.into()),
+                    target: TileTarget::Playlist(id),
+                })
+                .collect(),
+        }],
+        ..Visual::default()
+    };
+    state.covers.insert(
+        4,
+        (
+            url.into(),
+            Cover {
+                width: 1,
+                height: 1,
+                bgra: vec![0, 0, 0, 255].into(),
+            },
+        ),
+    );
+    // Screenshot arrow about (701, 265), minus the (1,31) native frame.
+    let click = (700 | (234 << 16)) as LPARAM;
+    let (tile, play, section, index) = find_tile(&state, click).expect("cover hit");
+    assert_eq!(tile.title, "休闲");
+    assert!(!play);
+    let anchor = cover_transition::Anchor {
+        view: state.view,
+        category: state.explore_feed,
+        section,
+        index,
+        id: tile.id,
+        origin: Origin::Playlist(4),
+        url: tile.art.clone(),
+        scroll: state.scroll,
+        retained: None,
+        clicked: None,
+    };
+    let frame = gallery_cover(&state, &anchor, true).unwrap().0;
+    assert_eq!(frame.edges, [662, 222, 838, 398]);
+
+    // Simulate the still-drawn scroll after a geometry change reduced max_scroll.
+    state.scroll = 20;
+    let still_visible = gallery_cover(&state, &anchor, true).unwrap().0;
+    assert_eq!(still_visible.edges, [662, 202, 838, 378]);
+
+    // Simulate an immediately clicked card after layout, no decoded art,
+    // with its top scrolled behind the library header.
+    state.scroll = 96;
+    state.covers.clear();
+    let (visible, cached) = gallery_cover(&state, &anchor, true).unwrap();
+    assert_eq!(visible.edges, [662, 166, 838, 302]);
+    assert!(cached.is_none());
+}
+
+struct ArtSurface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *mut u8,
+    width: i32,
+    height: i32,
+}
+
+impl ArtSurface {
+    unsafe fn new(hdc: HDC, width: i32, height: i32) -> Option<Self> {
+        let dc = CreateCompatibleDC(hdc);
+        if dc.is_null() {
+            return None;
+        }
+        let mut bits = null_mut();
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..zeroed()
+            },
+            ..zeroed()
+        };
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() || bits.is_null() {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
+            }
+            DeleteDC(dc);
+            return None;
+        }
+        let previous = SelectObject(dc, bitmap);
+        if previous.is_null() {
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            return None;
+        }
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, null_mut());
+        Some(Self {
+            dc,
+            bitmap,
+            previous,
+            bits: bits.cast(),
+            width,
+            height,
+        })
+    }
+}
+
+impl Drop for ArtSurface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+thread_local! {
+    static ART_SURFACE: RefCell<Option<ArtSurface>> = const { RefCell::new(None) };
+}
+
+unsafe fn antialiased_cover(
+    hdc: HDC,
+    cover: &Cover,
+    rect: RECT,
+    shape: &rounded_art::Shape,
+) -> bool {
+    ART_SURFACE.with_borrow_mut(|cache| {
+        let (w, h) = (shape.width, shape.height);
+        let (old_w, old_h) = cache
+            .as_ref()
+            .map(|c| (c.width, c.height))
+            .unwrap_or_default();
+        if w > old_w || h > old_h {
+            *cache = ArtSurface::new(hdc, w.max(old_w), h.max(old_h));
+        }
+        let Some(surface) = cache.as_mut() else {
+            return false;
+        };
+        if stretch_cover(surface.dc, cover, 0, 0, w, h) <= 0 || GdiFlush() == 0 {
+            return false;
+        }
+        // GDI writes BGRX. Supply premultiplied alpha derived from the geometric mask.
+        let stride = surface.width as usize * 4;
+        let surface_bytes =
+            std::slice::from_raw_parts_mut(surface.bits, stride * surface.height as usize);
+        shape.mask_bgra(surface_bytes, stride);
+        AlphaBlend(
+            hdc,
+            rect.left,
+            rect.top,
+            w,
+            h,
+            surface.dc,
+            0,
+            0,
+            w,
+            h,
+            BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            },
+        ) != 0
+    })
+}
+
+pub(super) unsafe fn cover_image(hdc: HDC, cover: &Cover, rect: RECT, radius: i32) {
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    if radius <= 0 {
+        SetStretchBltMode(hdc, HALFTONE);
+        stretch_cover(hdc, cover, rect.left, rect.top, w, h);
+        return;
+    }
+    // Bound the reusable scratch DIB; the existing clipped path is a fallback.
+    if w <= 1536
+        && h <= 1536
+        && antialiased_cover(hdc, cover, rect, &rounded_art::Shape::new(w, h, radius))
+    {
+        return;
+    }
+
     let saved = SaveDC(hdc);
     let region = if radius >= (rect.right - rect.left).max(rect.bottom - rect.top) {
         CreateEllipticRgn(rect.left, rect.top, rect.right, rect.bottom)
@@ -3134,6 +3763,11 @@ unsafe fn cover_image(hdc: HDC, cover: &Cover, rect: RECT, radius: i32) {
     }
     DeleteObject(region);
     SetStretchBltMode(hdc, HALFTONE);
+    stretch_cover(hdc, cover, rect.left, rect.top, w, h);
+    RestoreDC(hdc, saved);
+}
+
+unsafe fn stretch_cover(hdc: HDC, cover: &Cover, x: i32, y: i32, w: i32, h: i32) -> i32 {
     let bitmap = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -3148,10 +3782,10 @@ unsafe fn cover_image(hdc: HDC, cover: &Cover, rect: RECT, radius: i32) {
     };
     StretchDIBits(
         hdc,
-        rect.left,
-        rect.top,
-        rect.right - rect.left,
-        rect.bottom - rect.top,
+        x,
+        y,
+        w,
+        h,
         0,
         0,
         cover.width,
@@ -3160,8 +3794,7 @@ unsafe fn cover_image(hdc: HDC, cover: &Cover, rect: RECT, radius: i32) {
         &bitmap,
         DIB_RGB_COLORS,
         SRCCOPY,
-    );
-    RestoreDC(hdc, saved);
+    )
 }
 
 unsafe fn triangle(hdc: HDC, x: i32, y: i32, size: i32, color: u32) {
@@ -3184,7 +3817,74 @@ unsafe fn triangle(hdc: HDC, x: i32, y: i32, size: i32, color: u32) {
 pub unsafe fn paint(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
-    buffer_paint(hdc, ps.rcPaint, |hdc| {
+    paint_view(hdc, ps.rcPaint, true, Some(hwnd), true);
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn paint_to(hdc: HDC, dirty: RECT, buffered: bool) {
+    paint_view(hdc, dirty, buffered, None, true);
+}
+
+// Keep latency in the pre-existing status band, clear of the slider and native
+// buttons. In lyrics mode there is a reserved 23-DIP gap between artist and seek.
+fn room_rtt_box(g: Geometry) -> (i32, i32, i32, i32) {
+    if g.lyrics {
+        let page = pages::LyricsLayout::new(g);
+        (
+            page.artwork_x + page.artwork / 2 - 35,
+            page.seek_y() - 21,
+            70,
+            18,
+        )
+    } else {
+        (g.width / 2 - 35, g.footer - 28, 70, 18)
+    }
+}
+
+fn room_rtt_rect(g: Geometry, dpi: i32) -> RECT {
+    let (x, y, w, h) = room_rtt_box(g);
+    let p = |v| v * dpi / 96;
+    RECT {
+        left: p(x),
+        top: p(y),
+        right: p(x + w),
+        bottom: p(y + h),
+    }
+}
+
+unsafe fn paint_room_rtt(hdc: HDC, state: &Visual, dirty: RECT) {
+    let Some(ms) = state.host_rtt else { return };
+    let g = state.layout;
+    let bounds = room_rtt_rect(g, state.dpi);
+    if bounds.left >= dirty.right
+        || bounds.right <= dirty.left
+        || bounds.top >= dirty.bottom
+        || bounds.bottom <= dirty.top
+    {
+        return;
+    }
+    let foreground = if g.lyrics || !PALETTE.with(|slot| slot.get().0) {
+        rgb(143, 226, 165)
+    } else {
+        rgb(20, 112, 59)
+    };
+    if !g.lyrics {
+        // A low-contrast backing separates the number from any scrollable
+        // content behind the rail; keep it as small as the single datum.
+        rounded(hdc, bounds, 7 * state.dpi / 96, PANEL);
+    }
+    text(
+        hdc,
+        &format!("{ms} ms"),
+        bounds,
+        state.small,
+        foreground,
+        DT_CENTER,
+    );
+}
+
+unsafe fn paint_view(hdc: HDC, dirty: RECT, buffered: bool, owner: Option<HWND>, detail_art: bool) {
+    let draw = |hdc| {
         VISUAL.with_borrow(|state| {
             let g = state.layout;
             let p = |px| px * state.dpi / 96;
@@ -3199,17 +3899,20 @@ pub unsafe fn paint(hwnd: HWND) {
             };
             let content_w = g.right - g.main;
             if g.lyrics {
-                pages::paint_lyrics(hdc, state, ps.rcPaint);
+                pages::paint_lyrics(hdc, state, dirty);
+                paint_room_rtt(hdc, state, dirty);
                 return;
             }
-            fill(hdc, &ps.rcPaint, BG);
+            fill(hdc, &dirty, BG);
             if state.view != View::Search {
                 rounded(hdc, rect(g.right - 240, 13, 201, 32), p(12), CONTROL);
             }
             if state.view == View::Search {
                 search_native::paint_search(hdc, state);
+            } else if artist_cards::active(state) {
+                artist_cards::paint(hdc, state);
             } else if pages::detail_visible(state) {
-                pages::paint_detail(hdc, state);
+                pages::paint_detail(hdc, state, detail_art);
             } else if state.view.gallery() {
                 if state.view == View::Library {
                     let title = state
@@ -3327,129 +4030,20 @@ pub unsafe fn paint(hwnd: HWND) {
                 }
                 RestoreDC(hdc, clipped);
             } else {
-                write(
-                    &state.title,
-                    g.main,
-                    78,
-                    content_w - if state.view == View::Online { 144 } else { 0 },
-                    48,
-                    state.large,
-                    TEXT,
-                    0,
-                );
+                if state.view != View::Account {
+                    write(
+                        &state.title,
+                        g.main,
+                        78,
+                        content_w - if state.view == View::Online { 144 } else { 0 },
+                        48,
+                        state.large,
+                        TEXT,
+                        0,
+                    );
+                }
                 if state.view == View::Account {
-                    let form_width = content_w.min(400);
-                    if let Some(account) = &state.account {
-                        let offset = if let Some(cover) = &state.avatar {
-                            cover_image(hdc, cover, rect(g.main, 145, 42, 42), p(42));
-                            54
-                        } else {
-                            0
-                        };
-                        write(
-                            &format!("已登录 · {account}"),
-                            g.main + offset,
-                            150,
-                            content_w - offset,
-                            32,
-                            state.font,
-                            TEXT,
-                            0,
-                        );
-                    } else if state.auth_method == LoginMethod::Qr {
-                        if let Some((size, pixels)) = &state.qr {
-                            let size = *size;
-                            let square = (p((g.footer - 251).clamp(105, 176)) / (size + 8)).max(2);
-                            let x = p(g.main);
-                            let y = p(232);
-                            let extent = square * (size + 8);
-                            fill(
-                                hdc,
-                                &RECT {
-                                    left: x,
-                                    top: y,
-                                    right: x + extent,
-                                    bottom: y + extent,
-                                },
-                                rgb(254, 255, 255),
-                            );
-                            for (index, dark) in pixels.iter().enumerate() {
-                                if *dark {
-                                    let left = x + (4 + index as i32 % size) * square;
-                                    let top = y + (4 + index as i32 / size) * square;
-                                    fill(
-                                        hdc,
-                                        &RECT {
-                                            left,
-                                            top,
-                                            right: left + square,
-                                            bottom: top + square,
-                                        },
-                                        rgb(0, 0, 0),
-                                    );
-                                }
-                            }
-                        }
-                    } else {
-                        write(
-                            if state.auth_method == LoginMethod::Phone {
-                                "中国大陆手机号"
-                            } else {
-                                "网易云账号邮箱"
-                            },
-                            g.main,
-                            186,
-                            form_width,
-                            18,
-                            state.small,
-                            MUTED,
-                            0,
-                        );
-                        write(
-                            if state.auth_method == LoginMethod::Phone {
-                                "密码（使用验证码时可留空）"
-                            } else {
-                                "密码"
-                            },
-                            g.main,
-                            239,
-                            form_width,
-                            18,
-                            state.small,
-                            MUTED,
-                            0,
-                        );
-                        rounded(
-                            hdc,
-                            rect(g.main - 1, 205, form_width + 2, 36),
-                            p(10),
-                            CONTROL,
-                        );
-                        rounded(
-                            hdc,
-                            rect(g.main - 1, 258, form_width + 2, 36),
-                            p(10),
-                            CONTROL,
-                        );
-                        if state.auth_method == LoginMethod::Phone {
-                            write(
-                                "短信验证码",
-                                g.main,
-                                292,
-                                form_width,
-                                18,
-                                state.small,
-                                MUTED,
-                                0,
-                            );
-                            rounded(
-                                hdc,
-                                rect(g.main - 1, 311, form_width - 88, 36),
-                                p(10),
-                                CONTROL,
-                            );
-                        }
-                    }
+                    account_card::paint(hdc, state);
                 } else {
                     let local = state.view == View::Local;
                     let headings_y = if local { 203 } else { 174 };
@@ -3491,17 +4085,23 @@ pub unsafe fn paint(hwnd: HWND) {
                 }
             }
             if !state.status.is_empty() {
+                let status_w = if state.host_rtt.is_some() {
+                    (room_rtt_box(g).0 - g.main - 12).max(0)
+                } else {
+                    content_w
+                };
                 write(
                     &state.status,
                     g.main,
                     g.footer - 27,
-                    content_w,
+                    status_w,
                     22,
                     state.small,
                     MUTED,
                     0,
                 );
             }
+            paint_room_rtt(hdc, state, dirty);
             fill(hdc, &rect(0, g.footer, g.width, 64), PANEL);
             let cover_rect = rect(g.main, g.footer + 10, 44, 44);
             if let Some(cover) = &state.track_cover {
@@ -3548,6 +4148,51 @@ pub unsafe fn paint(hwnd: HWND) {
                 TEXT,
             );
         })
-    });
-    EndPaint(hwnd, &ps);
+    };
+    if buffered {
+        buffer_paint(hdc, dirty, |memory| {
+            draw(memory);
+            if let Some(hwnd) = owner {
+                cover_transition::remember_gallery(hwnd, memory, dirty);
+            }
+        });
+    } else {
+        draw(hdc);
+    }
+}
+
+#[cfg(test)]
+mod room_latency_layout_tests {
+    use super::*;
+
+    #[test]
+    fn rtt_stays_over_the_rail_without_hitting_controls_across_dpi() {
+        for (w, h) in [(1080, 620), (1280, 720), (1920, 1080), (2560, 1600)] {
+            let regular = Geometry {
+                width: w,
+                height: h,
+                main: 62,
+                right: w - 62,
+                footer: h - 64,
+                lyrics: false,
+            };
+            for dpi in [96, 120, 144, 192] {
+                let p = |v| v * dpi / 96;
+                let r = room_rtt_rect(regular, dpi);
+                assert!(r.bottom <= p(regular.footer - 9));
+                assert!(r.left > p(regular.main + 140));
+                assert!(r.right < p(regular.right - 113));
+                let lyrics = Geometry {
+                    lyrics: true,
+                    ..regular
+                };
+                let page = pages::LyricsLayout::new(lyrics);
+                let r = room_rtt_rect(lyrics, dpi);
+                assert!(r.left >= p(page.artwork_x));
+                assert!(r.right <= p(page.artwork_x + page.artwork));
+                assert!(r.top >= p(page.metadata_y() + 47));
+                assert!(r.bottom <= p(page.seek_y()));
+            }
+        }
+    }
 }
