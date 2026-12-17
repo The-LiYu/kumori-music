@@ -29,8 +29,13 @@ use search::{Batch, SearchState};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
+    ffi::OsString,
     fs::File,
     mem::{size_of, zeroed},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::{FromRawHandle, OwnedHandle},
+    },
     path::PathBuf,
     ptr::{null, null_mut},
     sync::{
@@ -50,11 +55,17 @@ use windows_sys::Win32::{
         },
         Gdi::*,
     },
-    System::{Com::*, LibraryLoader::GetModuleHandleW, SystemServices::*},
+    System::{
+        Com::*, DataExchange::COPYDATASTRUCT, LibraryLoader::GetModuleHandleW, SystemServices::*,
+        Threading::CreateMutexW,
+    },
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
 const WORK: u32 = WM_APP + 1;
+const OPEN_REQUEST: usize = 0x4b4d_4f50;
+const MAX_OPEN_REQUEST_BYTES: usize = 1024 * 1024;
+const INSTANCE_START_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_BUFFERING: &str = "网络较慢，正在缓冲当前歌曲…";
 const SEEK_CANCEL: u32 = 0xfffe;
 const TRAY: u32 = WM_APP + 2;
@@ -4509,6 +4520,28 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 _ => {}
             },
             WORK => app.drain(),
+            WM_COPYDATA if lp != 0 => {
+                let request = &*(lp as *const COPYDATASTRUCT);
+                if request.dwData != OPEN_REQUEST {
+                    return None;
+                }
+                let size = request.cbData as usize;
+                let paths = if size == 0 {
+                    Vec::new()
+                } else {
+                    if request.lpData.is_null() || size > MAX_OPEN_REQUEST_BYTES {
+                        return Some(0);
+                    }
+                    let bytes = std::slice::from_raw_parts(request.lpData.cast::<u8>(), size);
+                    let Some(paths) = decode_open_paths(bytes) else {
+                        return Some(0);
+                    };
+                    paths
+                };
+                app.restore();
+                app.add(paths, true);
+                return Some(1);
+            }
             TRAY => match lp as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => app.restore(),
                 WM_RBUTTONUP => {
@@ -4567,8 +4600,106 @@ pub fn run_port_splitter() {
     port_split_window::run();
 }
 
+fn decode_open_paths(bytes: &[u8]) -> Option<Vec<PathBuf>> {
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut chunks = bytes.chunks_exact(2);
+    let units: Vec<_> = chunks
+        .by_ref()
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    if !chunks.remainder().is_empty() {
+        return None;
+    }
+    let (0, paths) = units.split_last()? else {
+        return None;
+    };
+    paths
+        .split(|unit| *unit == 0)
+        .map(|path| (!path.is_empty()).then(|| PathBuf::from(OsString::from_wide(path))))
+        .collect()
+}
+
+unsafe fn forward_open_request(class: windows_sys::core::PCWSTR, paths: &[PathBuf]) -> bool {
+    let mut data = Vec::new();
+    for path in paths {
+        let Ok(absolute) = std::path::absolute(path) else {
+            return false;
+        };
+        data.extend(absolute.as_os_str().encode_wide());
+        data.push(0);
+        if data.len() > MAX_OPEN_REQUEST_BYTES / size_of::<u16>() {
+            return false;
+        }
+    }
+    let request = COPYDATASTRUCT {
+        dwData: OPEN_REQUEST,
+        cbData: (data.len() * size_of::<u16>()) as u32,
+        lpData: data.as_mut_ptr().cast(),
+    };
+    let deadline = Instant::now() + INSTANCE_START_TIMEOUT;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let window = FindWindowW(class, null());
+        if !window.is_null() {
+            let mut process = 0;
+            GetWindowThreadProcessId(window, &mut process);
+            if process != 0 {
+                AllowSetForegroundWindow(process);
+            }
+            let mut accepted = 0;
+            if SendMessageTimeoutW(
+                window,
+                WM_COPYDATA,
+                0,
+                &request as *const _ as LPARAM,
+                SMTO_BLOCK | SMTO_ERRORONEXIT,
+                remaining.as_millis().max(1) as u32,
+                &mut accepted,
+            ) == 0
+            {
+                return false;
+            }
+            if accepted != 0 {
+                return true;
+            }
+        }
+        thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+    false
+}
+
 pub fn run() {
     unsafe {
+        let class = windows_sys::w!("Qingyin.MainWindow");
+        let paths: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+        let guard = CreateMutexW(
+            null(),
+            0,
+            windows_sys::w!("Local\\KumoriMusic.SingleInstance"),
+        );
+        if guard.is_null() {
+            MessageBoxW(
+                null_mut(),
+                windows_sys::w!("无法检查应用是否已经运行。"),
+                windows_sys::w!("Kumori Music"),
+                MB_OK | MB_ICONERROR,
+            );
+            return;
+        }
+        let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
+        let _guard = OwnedHandle::from_raw_handle(guard);
+        if already_running {
+            if !forward_open_request(class, &paths) {
+                MessageBoxW(
+                    null_mut(),
+                    windows_sys::w!("无法联系正在运行的 Kumori Music，请稍后重试。"),
+                    windows_sys::w!("Kumori Music"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+            return;
+        }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0;
         let common = INITCOMMONCONTROLSEX {
@@ -4579,7 +4710,6 @@ pub fn run() {
         TASKBAR_CREATED
             .with(|slot| slot.set(RegisterWindowMessageW(windows_sys::w!("TaskbarCreated"))));
         let instance = GetModuleHandleW(null());
-        let class = windows_sys::w!("Qingyin.MainWindow");
         let icon = LoadIconW(instance, 101usize as *const u16);
         let definition = WNDCLASSW {
             style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
@@ -4613,7 +4743,6 @@ pub fn run() {
         }
         DragAcceptFiles(hwnd, 1);
         let mut app = App::new(hwnd);
-        let paths = std::env::args_os().skip(1).map(PathBuf::from).collect();
         app.add(paths, true);
         let query = app.ui.query;
         let list = app.ui.list;
@@ -4756,6 +4885,26 @@ unsafe fn local_shortcut(message: &MSG) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn open_request_preserves_windows_paths() {
+        use super::{OsStrExt, OsString, OsStringExt, PathBuf, decode_open_paths};
+
+        let paths = [
+            PathBuf::from(r"C:\音乐\two words.wav"),
+            PathBuf::from(OsString::from_wide(&[0x0058, 0xd800])),
+        ];
+        let bytes: Vec<_> = paths
+            .iter()
+            .flat_map(|path| path.as_os_str().encode_wide().chain(std::iter::once(0)))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_open_paths(&bytes), Some(paths.into()));
+        assert_eq!(decode_open_paths(&[]), Some(Vec::new()));
+        assert_eq!(decode_open_paths(&[b'a', 0]), None);
+        assert_eq!(decode_open_paths(&[b'a', 0, 0]), None);
+        assert_eq!(decode_open_paths(&[0, 0]), None);
+    }
+
     #[test]
     fn netease_retries_a_timed_out_prefetch_but_keeps_definitive_results() {
         let cancelled = AtomicBool::new(false);
