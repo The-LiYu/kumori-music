@@ -641,8 +641,24 @@ unsafe fn paint_anchor_case(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, exp
             assert_eq!(GetPixel(hdc, x, y), expected, "corner at {x},{y}");
         }
     }
-    assert_ne!(
-        GetPixel(hdc, (r.left + r.right) / 2, (r.top + r.bottom) / 2),
-        expected
-    );
+    let middle = (r.left + r.right) / 2;
+    let center = (r.top + r.bottom) / 2;
+    // The lyric control is intentionally monoline at rest: its center stays
+    // transparent. Detect the actual glyph ink instead of requiring the old
+    // filled button, and keep the exact background/corner assertions above.
+    let mut painted = 0;
+    let mut backdrop = 0;
+    for y in center - 15..=center + 15 {
+        for x in middle - 15..=middle + 15 {
+            let pixel = GetPixel(hdc, x, y);
+            assert_ne!(pixel, CLR_INVALID);
+            painted += usize::from(pixel != expected);
+            backdrop += usize::from(pixel == expected);
+        }
+    }
+    assert!(painted > 24, "headphone glyph missing: {painted} pixels");
+    if state.layout.lyrics {
+        assert_eq!(GetPixel(hdc, middle, center), expected);
+        assert!(backdrop > 160, "lyrics headphone should have no solid disk");
+    }
 }
