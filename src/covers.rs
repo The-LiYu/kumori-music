@@ -1,9 +1,17 @@
 use crate::music::{Origin, Track};
 use lofty::{file::TaggedFileExt, probe::Probe};
+use md5::Digest;
 use std::{
-    io::{Cursor, Read},
-    sync::{Arc, OnceLock},
-    time::Duration,
+    fs::{self},
+    io::{Cursor, Read, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
+    thread,
+    time::{Duration, SystemTime},
 };
 
 #[derive(Clone)]
@@ -130,6 +138,14 @@ pub fn fetch(raw: &str, size: u32) -> Option<Cover> {
     }
     url.set_scheme("https").ok()?;
     url.set_query(Some(&format!("param={size}y{size}")));
+    let key = url.as_str();
+    if let Some(path) = cache_path(key)
+        && let Ok(bytes) = fs::read(&path)
+        && let Some(cover) = decode(&bytes, size)
+    {
+        touch(&path);
+        return Some(cover);
+    }
     static HTTP: OnceLock<ureq::Agent> = OnceLock::new();
     let http = HTTP.get_or_init(|| {
         ureq::AgentBuilder::new()
@@ -137,7 +153,7 @@ pub fn fetch(raw: &str, size: u32) -> Option<Cover> {
             .redirects(0)
             .build()
     });
-    let response = http.get(url.as_str()).call().ok()?;
+    let response = http.get(key).call().ok()?;
     let mut bytes = Vec::new();
     response
         .into_reader()
@@ -147,7 +163,84 @@ pub fn fetch(raw: &str, size: u32) -> Option<Cover> {
     if bytes.len() > 1_500_000 {
         return None;
     }
+    if let Some(path) = cache_path(key) {
+        store(&path, &bytes);
+    }
     decode(&bytes, size)
+}
+
+const CACHE_LIMIT: u64 = 128 * 1024 * 1024;
+const CACHE_KEEP: u64 = 96 * 1024 * 1024;
+
+static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+static STORES: AtomicU32 = AtomicU32::new(0);
+
+pub fn init(folder: PathBuf) {
+    let _ = CACHE.set(Some(folder));
+    thread::spawn(trim);
+}
+
+fn cache_path(key: &str) -> Option<PathBuf> {
+    let root = CACHE.get()?.as_ref()?;
+    let digest = format!("{:x}", md5::Md5::digest(key.as_bytes()));
+    Some(root.join(format!("{digest}.img")))
+}
+
+fn touch(path: &Path) {
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_times(fs::FileTimes::new().set_modified(SystemTime::now()));
+    }
+}
+
+fn store(path: &Path, bytes: &[u8]) {
+    let Some(folder) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(folder).is_err() {
+        return;
+    }
+    let Ok(mut file) = tempfile::NamedTempFile::new_in(folder) else {
+        return;
+    };
+    if file.write_all(bytes).is_err() || file.persist(path).is_err() {
+        return;
+    }
+    if STORES.fetch_add(1, Ordering::Relaxed) % 128 == 0 {
+        thread::spawn(trim);
+    }
+}
+
+fn trim() {
+    let Some(Some(root)) = CACHE.get() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((modified, meta.len(), entry.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+    if total <= CACHE_LIMIT {
+        return;
+    }
+    files.sort_by_key(|(modified, _, _)| *modified);
+    for (_, len, path) in files {
+        if total <= CACHE_KEEP {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
 }
 
 pub(crate) fn decode(bytes: &[u8], size: u32) -> Option<Cover> {
@@ -243,4 +336,24 @@ pub fn track_artwork(track: &Track, size: u32) -> Option<Cover> {
     let result: serde_json::Value =
         serde_json::from_reader(response.into_reader().take(512 * 1024)).ok()?;
     fetch(result["songs"][0]["album"]["picUrl"].as_str()?, size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_cache_round_trips_bytes_and_keys_by_url() {
+        let folder = tempfile::tempdir().unwrap();
+        init(folder.path().to_path_buf());
+        let key = "https://p1.music.126.net/demo.jpg?param=192y192";
+        let path = cache_path(key).expect("cache path");
+        store(&path, b"jpeg-bytes");
+        assert_eq!(fs::read(&path).unwrap(), b"jpeg-bytes");
+        assert_eq!(cache_path(key).unwrap(), path);
+        assert_ne!(
+            cache_path("https://p1.music.126.net/demo.jpg?param=512y512").unwrap(),
+            path
+        );
+    }
 }
