@@ -350,6 +350,27 @@ enum ArtistAlbumState {
 type PrefetchKey = (u64, u64, Mode, Option<u64>, Quality);
 type OnlineAttempt = prefetch::Attempt<music::Prepared>;
 
+const SAVE_DELAY: Duration = Duration::from_millis(400);
+
+#[derive(Default)]
+struct SaveTimer {
+    due: Option<Instant>,
+}
+
+impl SaveTimer {
+    fn touch(&mut self, now: Instant) {
+        self.due = Some(now + SAVE_DELAY);
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.due.is_some_and(|due| now >= due)
+    }
+
+    fn clear(&mut self) {
+        self.due = None;
+    }
+}
+
 struct App {
     catalog: Option<Arc<crate::authorized::Catalog>>,
     links: authorized_link::State,
@@ -406,6 +427,7 @@ struct App {
     scrub: bool,
     volume_dirty: bool,
     volume_wheel_delta: i32,
+    save_timer: SaveTimer,
     media_keys: Option<media_keys::MediaKeys>,
     listened: std::time::Duration,
     listening_since: Option<std::time::Instant>,
@@ -527,6 +549,7 @@ impl App {
             scrub: false,
             volume_dirty: false,
             volume_wheel_delta: 0,
+            save_timer: SaveTimer::default(),
             media_keys: None,
             listened: std::time::Duration::ZERO,
             listening_since: None,
@@ -1092,6 +1115,18 @@ impl App {
         self.ui.status(&self.status);
     }
 
+    fn save_soon(&mut self) {
+        self.save_timer.touch(Instant::now());
+    }
+
+    unsafe fn flush_save(&mut self) {
+        if !self.save_timer.due(Instant::now()) {
+            return;
+        }
+        self.save_timer.clear();
+        self.save();
+    }
+
     unsafe fn save(&mut self) {
         let (queue, position_ms) = self.lan.personal.as_ref().map_or_else(
             || {
@@ -1442,7 +1477,7 @@ impl App {
                 self.clear_prefetch();
                 self.queue.tracks.extend(self.online.iter().cloned());
                 self.set_status("已添加到播放队列。");
-                self.save();
+                self.save_soon();
             }
             1 => self.edit_playlist(netease::Edit::Follow(origin, true), false),
             2 => self.edit_playlist(netease::Edit::Follow(origin, false), false),
@@ -1733,7 +1768,7 @@ impl App {
         } else {
             self.set_status("已取消收藏。");
         }
-        self.save();
+        self.save_soon();
         self.refresh_detail_likes();
         self.render_search();
         self.refresh_player();
@@ -2686,6 +2721,7 @@ impl App {
     }
 
     unsafe fn tick(&mut self) {
+        self.flush_save();
         if let Some(player) = self.player.as_ref().filter(|p| p.finished()) {
             if let Some(error) = player.stream_error() {
                 let position = player.position().as_millis() as u64;
@@ -2828,7 +2864,7 @@ impl App {
                         format!("已添加 {added} 首歌曲。")
                     });
                     if added > 0 {
-                        self.save();
+                        self.save_soon();
                     }
                     if self.screen == View::Library {
                         self.render_sections();
@@ -3684,7 +3720,7 @@ impl App {
                     native::account_menu::settle_motion();
                     settings::settle_motion();
                 }
-                self.save();
+                self.save_soon();
                 return;
             }
             Setting::ResetShortcuts => {
@@ -3806,7 +3842,7 @@ impl App {
         self.ui.theme(preferences.appearance, preferences.accent);
         self.update_lyrics(true);
         self.register_shortcuts();
-        self.save();
+        self.save_soon();
     }
 
     unsafe fn settings_output(&mut self, device: Option<String>) -> bool {
@@ -3819,7 +3855,7 @@ impl App {
         }
         self.library.preferences.output_device = device;
         self.refresh_player();
-        self.save();
+        self.save_soon();
         true
     }
 
@@ -3866,7 +3902,7 @@ impl App {
         if let Some(player) = &mut self.player {
             player.set_volume(volume);
         }
-        self.save();
+        self.save_soon();
     }
 
     unsafe fn scroll_volume(&mut self, delta: i32) {
@@ -4879,5 +4915,25 @@ mod tests {
         assert_eq!(queue.step(true, true, Mode::Loop), Some(0));
         assert_eq!(queue.step(true, true, Mode::Repeat), Some(1));
         assert_eq!(queue.step(true, true, Mode::Shuffle), Some(0));
+    }
+
+    #[test]
+    fn save_timer_holds_writes_until_the_debounce_window_ends() {
+        let mut timer = SaveTimer::default();
+        let start = Instant::now();
+        assert!(!timer.due(start));
+
+        timer.touch(start);
+        assert!(!timer.due(start + Duration::from_millis(399)));
+        assert!(timer.due(start + SAVE_DELAY));
+        assert!(timer.due(start + Duration::from_secs(5)));
+
+        let later = start + Duration::from_millis(100);
+        timer.touch(later);
+        assert!(!timer.due(start + Duration::from_millis(450)));
+        assert!(timer.due(later + SAVE_DELAY));
+
+        timer.clear();
+        assert!(!timer.due(later + SAVE_DELAY));
     }
 }
