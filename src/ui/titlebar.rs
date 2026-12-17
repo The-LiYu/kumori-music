@@ -812,6 +812,22 @@ unsafe fn update_window_metadata(
     result
 }
 
+/// The close target of an owned sheet is the sheet itself. Don't forward
+/// an unhandled system command through its owner or let a fading sheet
+/// pass the same pointer click to the player's transport or chrome.
+fn caption_command(placement: Placement, button: Button, zoomed: bool) -> (u32, usize) {
+    if matches!(placement, Placement::Sheet(_)) && button == Button::Close {
+        return (WM_CLOSE, 0);
+    }
+    let command = match button {
+        Button::Close => SC_CLOSE,
+        Button::Minimize => SC_MINIMIZE,
+        Button::Maximize if zoomed => SC_RESTORE,
+        Button::Maximize => SC_MAXIMIZE,
+    };
+    (WM_SYSCOMMAND, command as usize)
+}
+
 unsafe extern "system" fn procedure(
     hwnd: HWND,
     msg: u32,
@@ -930,7 +946,7 @@ unsafe extern "system" fn procedure(
         }
         WM_NCHITTEST => {
             if settings::is_closing_window(hwnd) {
-                return HTTRANSPARENT as LRESULT;
+                return HTCLIENT as LRESULT;
             }
             return hit(hwnd, unpack(lp)) as LRESULT;
         }
@@ -979,14 +995,8 @@ unsafe extern "system" fn procedure(
                     ReleaseCapture();
                 }
                 if let Some(b) = held.filter(|_| held == hovered) {
-                    let command = match b {
-                        Button::Close => SC_CLOSE,
-                        Button::Minimize => SC_MINIMIZE,
-                        Button::Maximize if IsZoomed(hwnd) != 0 => SC_RESTORE,
-                        Button::Maximize => SC_MAXIMIZE,
-                    };
-                    // Keep close-to-tray, hide-room and deferred settings saves.
-                    PostMessageW(hwnd, WM_SYSCOMMAND, command as usize, 0);
+                    let (message, param) = caption_command(state.placement, b, IsZoomed(hwnd) != 0);
+                    PostMessageW(hwnd, message, param, 0);
                 }
                 paint(hwnd, &state);
             } else {
@@ -1012,6 +1022,31 @@ unsafe extern "system" fn procedure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sheet_close_and_player_buttons_use_separate_commands() {
+        for zoomed in [false, true] {
+            for width in [760, 900] {
+                assert_eq!(
+                    caption_command(Placement::Sheet(width), Button::Close, zoomed),
+                    (WM_CLOSE, 0)
+                );
+            }
+            for (button, command) in [
+                (Button::Close, SC_CLOSE),
+                (Button::Minimize, SC_MINIMIZE),
+                (
+                    Button::Maximize,
+                    if zoomed { SC_RESTORE } else { SC_MAXIMIZE },
+                ),
+            ] {
+                assert_eq!(
+                    caption_command(Placement::Player, button, zoomed),
+                    (WM_SYSCOMMAND, command as usize)
+                );
+            }
+        }
+    }
 
     // Keys the regression to the same message that player() sends when
     // clicking a different track. Runnable on Windows, even without audio.

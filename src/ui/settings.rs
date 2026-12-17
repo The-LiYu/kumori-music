@@ -472,27 +472,27 @@ impl Sheet {
                         ),
                     ],
                 );
-                s.label("强调色", 169);
+                s.label("系统主题预设", 169);
                 s.choices(
                     199,
                     [
                         (
-                            "薄荷",
+                            "青瓷",
                             Setting::Accent(Accent::Mint),
                             p.accent == Accent::Mint,
                         ),
                         (
-                            "日落",
+                            "暮橙",
                             Setting::Accent(Accent::Sunset),
                             p.accent == Accent::Sunset,
                         ),
                         (
-                            "海洋",
+                            "雾蓝",
                             Setting::Accent(Accent::Ocean),
                             p.accent == Accent::Ocean,
                         ),
                         (
-                            "森林",
+                            "松绿",
                             Setting::Accent(Accent::Forest),
                             p.accent == Accent::Forest,
                         ),
@@ -786,7 +786,7 @@ fn divider() -> u32 {
 }
 
 fn rose() -> u32 {
-    tint(PINK, rgb(155, 37, 88))
+    theme_brand_for(!PALETTE.get().0).ink
 }
 
 fn page_rect([x, y, width, height]: [i32; 4]) -> RECT {
@@ -904,18 +904,40 @@ unsafe fn fade(hwnd: HWND, from: u8, to: u8) -> bool {
     true
 }
 
+// Closing an active modeless sheet should leave the player in front of the
+// other apps. Don't unhide or restore a player the user put away meanwhile.
+unsafe fn finish_close(hwnd: HWND) {
+    let owner = GetWindow(hwnd, GW_OWNER);
+    if GetActiveWindow() == hwnd
+        && GetForegroundWindow() == hwnd
+        && !owner.is_null()
+        && IsWindowVisible(owner) != 0
+        && IsIconic(owner) == 0
+        && IsWindowEnabled(owner) != 0
+    {
+        SetActiveWindow(owner);
+    }
+    // Activation can synchronously dispatch messages to either window.
+    if WINDOW.get() == hwnd {
+        DestroyWindow(hwnd);
+    }
+}
+
 unsafe fn tick_fade(hwnd: HWND) {
     let Some(fade) = FADE.get() else { return };
     let progress = fade.start.elapsed().as_secs_f32() / FADE_TIME;
     let alpha = (f32::from(fade.from)
         + f32::from(i16::from(fade.to) - i16::from(fade.from)) * eased(progress))
     .round() as u8;
+    // With layered windows, even HTCLIENT is bypassed at zero opacity.
+    // Keep hit testing until the final frame actually destroys this HWND.
+    let alpha = alpha.max(1);
     OPACITY.set(alpha);
     if SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA) == 0 || progress >= 1.0 {
         KillTimer(hwnd, FADE_TIMER);
         FADE.set(None);
         if fade.to == 0 {
-            DestroyWindow(hwnd);
+            finish_close(hwnd);
         } else {
             opaque(hwnd);
         }
@@ -1256,7 +1278,7 @@ unsafe fn paint(hwnd: HWND) {
         );
         if let Some((slot, look)) = current.custom {
             let r = page_rect([210, 123, 520, 77]);
-            let skin = visual_metrics::player_surfaces(slot.dark());
+            let skin = theme_brand_for(slot.dark()).player;
             let foreground = if slot.dark() {
                 rgb(240, 243, 245)
             } else {
@@ -1331,10 +1353,11 @@ unsafe fn paint_button(draw: &DRAWITEMSTRUCT) {
     let base = if nav { surfaces.canvas } else { surfaces.card };
     let pressed = draw.itemState & ODS_SELECTED != 0;
     let focused = draw.itemState & ODS_FOCUS != 0 && draw.itemState & ODS_NOFOCUSRECT == 0;
+    let styling = theme_brand_for(!PALETTE.get().0);
     let bg = if pressed {
-        tint(rgb(68, 63, 69), rgb(225, 214, 222))
+        styling.pressed
     } else if item.active {
-        tint(rgb(54, 45, 52), rgb(248, 225, 236))
+        styling.selected
     } else if nav {
         surfaces.canvas
     } else {
@@ -1355,6 +1378,14 @@ unsafe fn paint_button(draw: &DRAWITEMSTRUCT) {
         InflateRect(&mut area, -px(10), 0);
         if nav || link {
             area.left += px(6);
+        }
+        if let Action::Apply(Setting::Accent(accent)) = item.action {
+            let swatch = visual_metrics::theme_preset(!PALETTE.get().0, preset_index(accent)).dot;
+            let diameter = px(11);
+            let x = (r.left + r.right) / 2 - px(34);
+            let y = (r.top + r.bottom - diameter) / 2;
+            circle(dc, x, y, diameter, swatch);
+            area.left += px(17);
         }
         if link && item.enabled() {
             let arrow = RECT {
@@ -1587,7 +1618,7 @@ pub(in crate::ui) unsafe fn settle_motion() {
     if let Some(fade) = FADE.take() {
         KillTimer(hwnd, FADE_TIMER);
         if fade.to == 0 {
-            DestroyWindow(hwnd);
+            finish_close(hwnd);
         } else {
             opaque(hwnd);
         }
@@ -1610,7 +1641,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_TIMER if wp == PAGE_TIMER => tick_page(hwnd),
         WM_TIMER if wp == FADE_TIMER => tick_fade(hwnd),
-        WM_NCHITTEST if closing() => return HTTRANSPARENT as LRESULT,
+        WM_NCHITTEST if closing() => return HTCLIENT as LRESULT,
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK if closing() => return 0,
+        WM_SYSCOMMAND if (wp as u32 & 0xfff0) == SC_MINIMIZE => return 0,
         WM_SETTINGCHANGE => {
             if !client_motion_enabled() {
                 settle_motion();
@@ -1632,8 +1665,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 KillTimer(hwnd, SAVE_EQ);
             }
             if msg == WM_CLOSE && !closing() && !fade(hwnd, OPACITY.get(), 0) {
-                DestroyWindow(hwnd);
+                finish_close(hwnd);
             }
+            return 0;
         }
         WM_NCDESTROY => {
             WINDOW.set(null_mut());
@@ -1706,6 +1740,94 @@ mod tests {
                 let [a, b, c, d] = other.rect;
                 assert!(x + w <= a || a + c <= x || y + h <= b || b + d <= y);
             }
+        }
+    }
+
+    // Exercise the non-client press/capture/client release path on the real
+    // settings HWND without initializing audio or loading a personal library.
+    #[test]
+    fn custom_theme_close_stays_on_the_sheet() {
+        fn packed(x: i32, y: i32) -> LPARAM {
+            ((u32::from(y as u16) << 16) | u32::from(x as u16)) as LPARAM
+        }
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let owner = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                windows_sys::w!("STATIC"),
+                null(),
+                WS_OVERLAPPEDWINDOW,
+                48,
+                48,
+                1100,
+                720,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!owner.is_null());
+            ShowWindow(owner, SW_SHOWNOACTIVATE);
+            let before = APP_ANIMATIONS.get();
+            for mode in [AnimationMode::Off, AnimationMode::Always] {
+                let mut prefs = music::Preferences::default();
+                prefs.appearance = Appearance::Dark;
+                set_animation_preference(mode);
+                assert!(open(owner, &prefs));
+                settle_motion();
+                let hwnd = WINDOW.get();
+                update(hwnd, Sheet::build_appearance(&prefs, false));
+                assert_eq!(GetWindow(hwnd, GW_OWNER), owner);
+                let mut info = TITLEBARINFOEX {
+                    cbSize: size_of::<TITLEBARINFOEX>() as u32,
+                    ..zeroed()
+                };
+                SendMessageW(
+                    hwnd,
+                    WM_GETTITLEBARINFOEX,
+                    0,
+                    (&mut info as *mut _) as LPARAM,
+                );
+                let r = info.rgrect[5];
+                let mut pt = POINT {
+                    x: (r.left + r.right) / 2,
+                    y: (r.top + r.bottom) / 2,
+                };
+                let screen = packed(pt.x, pt.y);
+                let hit = SendMessageW(hwnd, WM_NCHITTEST, 0, screen);
+                assert_eq!(hit, HTCLOSE as LRESULT);
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, hit as WPARAM, screen);
+                assert_eq!(GetCapture(), hwnd);
+                ScreenToClient(hwnd, &mut pt);
+                SendMessageW(hwnd, WM_LBUTTONUP, 0, packed(pt.x, pt.y));
+                let mut msg = MSG::default();
+                assert_ne!(
+                    PeekMessageW(&mut msg, hwnd, WM_CLOSE, WM_CLOSE, PM_REMOVE),
+                    0
+                );
+                assert_eq!(msg.hwnd, hwnd);
+                assert!(dispatch(&msg));
+                if closing() {
+                    assert_eq!(
+                        SendMessageW(hwnd, WM_NCHITTEST, 0, screen),
+                        HTCLIENT as LRESULT
+                    );
+                    settle_motion();
+                }
+                assert!(WINDOW.get().is_null());
+                assert_ne!(IsWindowVisible(owner), 0);
+                assert_eq!(IsIconic(owner), 0);
+                assert_eq!(
+                    PeekMessageW(&mut msg, owner, WM_CLOSE, WM_CLOSE, PM_REMOVE),
+                    0
+                );
+                assert_eq!(
+                    PeekMessageW(&mut msg, owner, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE),
+                    0
+                );
+            }
+            set_animation_preference(before);
+            DestroyWindow(owner);
         }
     }
 

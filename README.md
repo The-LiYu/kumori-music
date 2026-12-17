@@ -6,9 +6,9 @@
 
 ### Windows x64 下载
 
-**[下载 Windows x64 EXE](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.21/Kumori-Music-v0.1.21-Windows-x64.exe)** · [发布页与校验值](https://github.com/TheFlyFly/kumori-music/releases/tag/v0.1.21) · [源码 ZIP](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.21/Kumori-Music-v0.1.21-Source.zip) · [更新记录](CHANGELOG.md)
+**[下载 Windows x64 EXE](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.22/Kumori-Music-v0.1.22-Windows-x64.exe)** · [发布页与校验值](https://github.com/TheFlyFly/kumori-music/releases/tag/v0.1.22) · [源码 ZIP](https://github.com/TheFlyFly/kumori-music/releases/download/v0.1.22/Kumori-Music-v0.1.22-Source.zip) · [更新记录](CHANGELOG.md)
 
-v0.1.21 优化一起听分步开房与 LX 音源支持，并改进无损预载起播与登录提示。[本次更新](CHANGELOG.md#v0121--2026-12-16)
+v0.1.22 新增四套系统主题预设，修复关闭设置时误最小化主窗，并缩短一起听加入／创建面板。[本次更新](CHANGELOG.md#v0122--2026-12-17)
 
 - **一起听**新增统一的入房入口，开房时可分别配置局域网、虚拟组网和 TCP 转发。点击窗口外也可保留房间窗口。
 - **房间音源**可由房主通过 LX 取音。成员使用房主提供的播放地址，无需导入相同的脚本。LX 不可用时，各端改用自己的在线来源。
@@ -33,10 +33,27 @@ v0.1.21 优化一起听分步开房与 LX 音源支持，并改进无损预载�
 | 在线边下边播 | MP3、FLAC、WAV、Ogg 在已有可解码数据时开始；需要完整文件的音源会回退整曲加载。支持预取下一首，未下载完成的内容不当成完整缓存。 |
 | 本地响度均衡 | 「设置 → 播放与输出」可选使用本地文件的 ReplayGain 标签，默认关闭，保留原音频文件与 EQ。 |
 | 一起听 | 局域网或已有的异地 TCP 转发/虚拟组网。房主控制队列与进度，成员可聊天、点歌，房主可转让。 |
+| 系统主题预设 | 「设置 → 外观与行为」选青瓷、暮橙、雾蓝或松绿，不改变浅深模式与已导入的壁纸。 |
+
+## v0.1.22 功能演示
+
+### 切换系统主题预设
+
+打开「设置 → 外观与行为」，点击青瓷、暮橙、雾蓝或松绿。浅色、深色和跟随系统各自正常工作；切换配色不会覆盖壁纸。这版未改图片清晰度或磨砂档位。
+
+![四套主题预设在浅色和深色下切换，保持当前外观模式](docs/media/system-theme-presets-v022.gif)
+
+### 用更紧凑的「一起听」面板
+
+在播放器右下角点耳机。成员粘贴完整邀请后加入；房主点右上角的「创建房间」，选择适合的联机方式后开房。下方四条网络教程仍可用。
+
+![一起听演示：打开加入面板、转到创建并切换联机方式](docs/media/listen-room-compact-v022.gif)
+
+*本节两张动图用程序的配色与布局数据复绘，展示操作路径，不是 Windows 实机录屏。没有录入真实账号、地址或邀请码。* [素材说明](docs/media/SOURCES.md)
 
 ## 多人一起听教程
 
-以下按当前 [Windows 正式下载版 v0.1.16](https://github.com/TheFlyFly/kumori-music/releases/tag/v0.1.16) 的按钮和界面演示。建议房主与成员使用同一版本，不必为了开房额外导入音源。
+下面四种联机方式沿用 v0.1.16 的实录教学。v0.1.22 的加入和创建面板布局更紧凑，但填法不变。建议房主与成员使用同一版本，不必为了开房额外导入音源。
 
 **房主**点播放器右下角、定位键上方的耳机，按下面的网络选一条。房间创建成功后点「复制邀请」，把**完整邀请私发**给朋友。
 
@@ -160,7 +177,9 @@ cargo build --release --locked
 
 项目使用 [MIT 许可证](LICENSE)，并保留上游 Copyright (c) 2020-2023 qier222 的声明。另见 [Barlow 字体许可](assets/fonts/OFL.txt)、[WanaKana 许可](assets/WanaKana-LICENSE.txt)及[第三方组件与许可清单](assets/THIRD-PARTY-NOTICES.txt)。
 
-### 自定义窗口主题
+### 窗口主题与背景
+
+「设置 → 外观与行为 → 系统主题预设」提供青瓷、暮橙、雾蓝、松绿。切换预设只换界面配色，不改变浅色、深色或跟随系统的模式，也不替换浅深两套各自导入的图片。
 
 打开「设置 → 外观与行为 → 自定义主题」。这里的浅色、深色、跟随系统与外观首页使用同一个主题开关。浅色与深色分别保存背景图片、图片可见度和磨砂强度，不再提供自定义调色板。使用「原图更清楚」＋「极轻」可保留更多图片细节。导入的图片也用于歌词播放页；左侧保留歌曲真实封面。未导入或无法读取时回退到原来的背景和封面取色。
 

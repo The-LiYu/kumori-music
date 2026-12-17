@@ -1,5 +1,16 @@
 # 更新记录
 
+## v0.1.22 · 2026-12-17
+
+直接运行 **Kumori-Music-v0.1.22-Windows-x64.exe**，不用解压或安装；需要源码请单独下载 **Kumori-Music-v0.1.22-Source.zip**。升级前先从系统托盘退出旧版。
+
+- 「设置 → 外观与行为」的强调色改为青瓷、暮橙、雾蓝、松绿四套系统主题预设。浅色、深色、跟随系统和两套壁纸仍各自保留；这版不改图片清晰度或磨砂档位。
+- 修复自定义主题页点「×」时播放器可能被最小化的问题。「×」只关闭设置，主窗口原有最小化和关闭行为不变。
+- 「一起听」的加入和创建面板改用单栏，移除左侧空栏，窗口高度随表单缩短。已连接的成员、聊天界面和联机方式不变。
+- [README 功能动图](https://github.com/TheFlyFly/kumori-music/blob/v0.1.22/README.md#v0122-功能演示)是对实际配色和布局的匿名演示，不是 Windows 实机录屏。
+
+正式包由 GitHub Actions 在 Windows 上运行自动化测试后使用 MSVC 构建。未在用户的实体电脑上手动点测，也未测实际声卡或公网组网。
+
 ## v0.1.21 · 2026-12-16
 
 直接运行 **Kumori-Music-v0.1.21-Windows-x64.exe**，不需要解压或安装；开发者请单独下载 **Kumori-Music-v0.1.21-Source.zip**。升级前先从系统托盘退出旧版。默认 WASAPI；ASIO 需按[构建指南](https://github.com/TheFlyFly/kumori-music/blob/v0.1.21/docs/ASIO.md)自行构建。

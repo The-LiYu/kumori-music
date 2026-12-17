@@ -2199,18 +2199,27 @@ fn lyrics_base(state: &Visual) -> u32 {
     }
 }
 
+fn preset_index(preset: Accent) -> usize {
+    match preset {
+        Accent::Mint => 0,
+        Accent::Sunset => 1,
+        Accent::Ocean => 2,
+        Accent::Forest => 3,
+    }
+}
+
+pub(super) fn theme_brand_for(dark: bool) -> visual_metrics::ThemePreset {
+    visual_metrics::theme_preset(dark, preset_index(PALETTE.get().1))
+}
+
 fn themed(color: u32) -> u32 {
     PALETTE.with(|slot| {
-        let (light, accent) = slot.get();
+        let light = slot.get().0;
+        let preset = theme_brand_for(!light);
+        let surface = preset.player;
         if color == ACCENT {
-            return match accent {
-                Accent::Mint => ACCENT,
-                Accent::Sunset => rgb(255, 210, 162),
-                Accent::Ocean => rgb(178, 224, 255),
-                Accent::Forest => rgb(202, 231, 160),
-            };
+            return preset.dot;
         }
-        let surface = frost_canvas::player_skin(!light);
         match color {
             BG => surface.canvas,
             SIDEBAR => surface.list_slot,
@@ -2222,10 +2231,9 @@ fn themed(color: u32) -> u32 {
             MUTED if light && frost_canvas::has_wallpaper() => rgb(39, 41, 44),
             MUTED if light => rgb(80, 86, 93),
             MUTED if frost_canvas::has_wallpaper() => rgb(235, 237, 241),
-            PINK if light && frost_canvas::has_wallpaper() => rgb(92, 13, 43),
-            PINK if !light && frost_canvas::has_wallpaper() => rgb(255, 223, 238),
+            PINK => preset.ink,
             DISABLED if light => rgb(121, 127, 136),
-            SELECTED if light => rgb(215, 235, 227),
+            SELECTED => preset.selected,
             _ => color,
         }
     })

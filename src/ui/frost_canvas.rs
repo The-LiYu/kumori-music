@@ -126,12 +126,8 @@ pub(super) fn set_image(slot: Slot, image: Option<Cover>) {
     clear();
 }
 
-pub(super) fn player_skin(dark: bool) -> visual_metrics::PlayerSurfaces {
-    visual_metrics::player_surfaces(dark)
-}
-
 pub(super) fn sheet_skin(dark: bool) -> visual_metrics::SheetSurfaces {
-    visual_metrics::sheet_surfaces(dark)
+    theme_brand_for(dark).sheet
 }
 
 pub(super) fn has_wallpaper() -> bool {
@@ -143,7 +139,7 @@ pub(super) fn has_wallpaper() -> bool {
 }
 
 pub(super) unsafe fn preview(hdc: HDC, rect: RECT, slot: Slot, look: Profile) {
-    let skin = visual_metrics::player_surfaces(slot.dark());
+    let skin = theme_brand_for(slot.dark()).player;
     fill(hdc, &rect, skin.canvas);
     if !ALLOW_IMAGE.get() || !look.image {
         return;

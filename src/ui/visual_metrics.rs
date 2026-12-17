@@ -68,6 +68,56 @@ pub(crate) const fn player_surfaces(dark: bool) -> PlayerSurfaces {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ThemePreset {
+    pub(crate) ink: u32,
+    pub(crate) dot: u32,
+    pub(crate) selected: u32,
+    pub(crate) pressed: u32,
+    pub(crate) player: PlayerSurfaces,
+    pub(crate) sheet: SheetSurfaces,
+}
+
+/// The names correspond to curated palettes, not a free color picker or
+/// an operating-system accent. Use the same pigment across all native sheets.
+pub(crate) fn theme_preset(dark: bool, index: usize) -> ThemePreset {
+    let (pigment, day, night) = match index {
+        1 => (rgb(213, 119, 65), rgb(65, 29, 10), rgb(255, 226, 198)),
+        2 => (rgb(100, 145, 208), rgb(10, 39, 72), rgb(218, 235, 255)),
+        3 => (rgb(100, 151, 107), rgb(12, 48, 21), rgb(204, 244, 211)),
+        _ => (rgb(63, 157, 145), rgb(6, 44, 38), rgb(191, 241, 229)),
+    };
+    let mix = |base: u32, t: u32| {
+        let blend = |shift: u32| {
+            (((base >> shift) & 255) * (255 - t) + ((pigment >> shift) & 255) * t + 127) / 255
+        };
+        rgb(blend(0), blend(8), blend(16))
+    };
+    let base = player_surfaces(dark);
+    let sheet = sheet_surfaces(dark);
+    let player = PlayerSurfaces {
+        canvas: mix(base.canvas, if dark { 14 } else { 8 }),
+        list_slot: mix(base.list_slot, 13),
+        footer: mix(base.footer, if dark { 19 } else { 9 }),
+        control: mix(base.control, 22),
+        hover: mix(base.hover, 33),
+        divider: mix(base.divider, 36),
+    };
+    let sheet = SheetSurfaces {
+        canvas: mix(sheet.canvas, 16),
+        card: mix(sheet.card, if dark { 14 } else { 7 }),
+        control: mix(sheet.control, 23),
+    };
+    ThemePreset {
+        ink: if dark { night } else { day },
+        dot: pigment,
+        selected: mix(sheet.card, if dark { 56 } else { 57 }),
+        pressed: mix(sheet.control, if dark { 66 } else { 72 }),
+        player,
+        sheet,
+    }
+}
+
 /// Position the visible artwork and its own controls as one group; a
 /// transient status line sits outside the optical envelope.
 pub(crate) fn lyrics_artwork(height: i32, width_target: i32) -> (i32, i32) {
@@ -135,6 +185,53 @@ pub(crate) fn page_opacity(elapsed: Duration) -> u8 {
 mod tests {
     use super::*;
 
+    fn preset_contrast(c: u32, background: u32) -> f64 {
+        fn luminance(c: u32) -> f64 {
+            let linear = |s: u32| {
+                let v = f64::from((c >> s) & 255) / 255.;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(0) + 0.7152 * linear(8) + 0.0722 * linear(16)
+        }
+        let (a, b) = (luminance(c), luminance(background));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn curated_presets_are_distinct_and_readable_in_both_themes() {
+        for dark in [false, true] {
+            let limit = if dark {
+                rgb(101, 101, 101)
+            } else {
+                rgb(147, 147, 147)
+            };
+            let mut dots = Vec::new();
+            for i in 0..4 {
+                let skin = theme_preset(dark, i);
+                assert!(!dots.contains(&skin.dot));
+                dots.push(skin.dot);
+                for surface in [
+                    limit,
+                    skin.player.canvas,
+                    skin.player.footer,
+                    skin.sheet.card,
+                    skin.sheet.control,
+                    skin.selected,
+                    skin.pressed,
+                ] {
+                    assert!(
+                        preset_contrast(skin.ink, surface) >= 4.5,
+                        "{dark}/{i}: {surface:#x} {:.2}",
+                        preset_contrast(skin.ink, surface)
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn centers_the_visible_lyrics_artwork_and_transport_together() {
         for height in 260..=2160 {
