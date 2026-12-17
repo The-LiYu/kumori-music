@@ -64,6 +64,7 @@ const QR_TIMER: usize = 2;
 const QR_POLL_MS: u32 = 2300;
 const LYRICS_FOLLOW_TIMER: usize = 4;
 const GALLERY_RETRY_TIMER: usize = 5;
+const SAVE_TIMER: usize = 11;
 const POPUP_ONLINE_FIRST: i32 = 400;
 const POPUP_DETAIL_FIRST: i32 = 430;
 // Home covers expose Daily and Radio. The Library bar already exposes
@@ -1115,15 +1116,23 @@ impl App {
         self.ui.status(&self.status);
     }
 
-    fn save_soon(&mut self) {
+    unsafe fn save_soon(&mut self) {
         self.save_timer.touch(Instant::now());
+        if SetTimer(
+            self.ui.window,
+            SAVE_TIMER,
+            SAVE_DELAY.as_millis() as u32,
+            None,
+        ) == 0
+        {
+            self.save();
+        }
     }
 
     unsafe fn flush_save(&mut self) {
         if !self.save_timer.due(Instant::now()) {
             return;
         }
-        self.save_timer.clear();
         self.save();
     }
 
@@ -1172,8 +1181,13 @@ impl App {
         }
         if music::save(&self.state_file, &self.library).is_err() {
             self.set_status("曲库或音量设置保存失败。");
+        } else {
+            if self.save_timer.due.is_some() {
+                KillTimer(self.ui.window, SAVE_TIMER);
+                self.save_timer.clear();
+            }
+            self.volume_dirty = false;
         }
-        self.volume_dirty = false;
     }
 
     unsafe fn add(&mut self, paths: Vec<PathBuf>, auto: bool) {
@@ -2721,7 +2735,6 @@ impl App {
     }
 
     unsafe fn tick(&mut self) {
-        self.flush_save();
         if let Some(player) = self.player.as_ref().filter(|p| p.finished()) {
             if let Some(error) = player.stream_error() {
                 let position = player.position().as_millis() as u64;
@@ -4518,6 +4531,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 }
             }
             WM_TIMER if wp == TIMER => app.tick(),
+            WM_TIMER if wp == SAVE_TIMER => app.flush_save(),
             WM_TIMER if wp == lan_playback::TIMER_ID => app.lan_tick(),
             lan_playback::MESSAGE => app.lan_actions(),
             WM_TIMER if wp == LYRICS_FOLLOW_TIMER => app.ui.follow_lyrics(),

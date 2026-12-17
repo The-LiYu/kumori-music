@@ -2,14 +2,10 @@ use crate::music::{Origin, Track};
 use lofty::{file::TaggedFileExt, probe::Probe};
 use md5::Digest;
 use std::{
-    fs::{self},
+    fs,
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
-    sync::{
-        OnceLock,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     thread,
     time::{Duration, SystemTime},
 };
@@ -163,25 +159,34 @@ pub fn fetch(raw: &str, size: u32) -> Option<Cover> {
     if bytes.len() > 1_500_000 {
         return None;
     }
+    let cover = decode(&bytes, size)?;
     if let Some(path) = cache_path(key) {
         store(&path, &bytes);
     }
-    decode(&bytes, size)
+    Some(cover)
 }
 
 const CACHE_LIMIT: u64 = 128 * 1024 * 1024;
 const CACHE_KEEP: u64 = 96 * 1024 * 1024;
 
-static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
-static STORES: AtomicU32 = AtomicU32::new(0);
+static CACHE: OnceLock<PathBuf> = OnceLock::new();
+static CACHE_WRITE: Mutex<()> = Mutex::new(());
 
 pub fn init(folder: PathBuf) {
-    let _ = CACHE.set(Some(folder));
-    thread::spawn(trim);
+    if CACHE.set(folder).is_ok() {
+        thread::spawn(|| {
+            let _write = CACHE_WRITE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(root) = CACHE.get() {
+                trim(root);
+            }
+        });
+    }
 }
 
 fn cache_path(key: &str) -> Option<PathBuf> {
-    let root = CACHE.get()?.as_ref()?;
+    let root = CACHE.get()?;
     let digest = format!("{:x}", md5::Md5::digest(key.as_bytes()));
     Some(root.join(format!("{digest}.img")))
 }
@@ -202,24 +207,29 @@ fn store(path: &Path, bytes: &[u8]) {
     let Ok(mut file) = tempfile::NamedTempFile::new_in(folder) else {
         return;
     };
-    if file.write_all(bytes).is_err() || file.persist(path).is_err() {
+    if file.write_all(bytes).is_err() {
         return;
     }
-    if STORES.fetch_add(1, Ordering::Relaxed) % 128 == 0 {
-        thread::spawn(trim);
+    let _write = CACHE_WRITE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if file.persist(path).is_ok() {
+        trim(folder);
     }
 }
 
-fn trim() {
-    let Some(Some(root)) = CACHE.get() else {
-        return;
-    };
+fn trim(root: &Path) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
     let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
         .filter_map(|entry| {
             let entry = entry.ok()?;
+            let name = entry.file_name();
+            let hash = name.to_str()?.strip_suffix(".img")?;
+            if hash.len() != 32 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
             let meta = entry.metadata().ok()?;
             if !meta.is_file() {
                 return None;
@@ -355,5 +365,26 @@ mod tests {
             cache_path("https://p1.music.126.net/demo.jpg?param=512y512").unwrap(),
             path
         );
+    }
+
+    #[test]
+    fn new_cover_trims_cache_when_it_crosses_the_limit() {
+        let folder = tempfile::tempdir().unwrap();
+        let original = folder.path().join("00000000000000000000000000000001.img");
+        let existing = fs::File::create(&original).unwrap();
+        existing.set_len(CACHE_LIMIT).unwrap();
+        existing
+            .set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        drop(existing);
+        let unrelated = folder.path().join("notes.txt");
+        fs::write(&unrelated, b"keep").unwrap();
+        let incoming = folder.path().join("00000000000000000000000000000002.img");
+
+        store(&incoming, b"new");
+
+        assert!(!original.exists());
+        assert_eq!(fs::read(incoming).unwrap(), b"new");
+        assert_eq!(fs::read(unrelated).unwrap(), b"keep");
     }
 }
