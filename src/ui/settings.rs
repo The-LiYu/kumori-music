@@ -1,11 +1,10 @@
 //! Modeless, owner-drawn Win32 settings. The player keeps pumping messages,
 //! so the queue, media keys, now-playing display and live EQ all keep working.
+use super::titlebar_pixels::CORNER;
 use super::*;
+use crate::appearance::{Mist as ThemeMist, Profile as ThemeProfile, Slot as ThemeSlot};
 use music::equalizer::{BANDS, Equalizer, RANGE};
 use std::rc::Rc;
-use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-};
 
 const WIDTH: i32 = 760;
 const HEIGHT: i32 = 484;
@@ -19,7 +18,6 @@ const PAGE_TIME: f32 = 0.190;
 const FADE_TIME: f32 = 0.150;
 
 const CARD: [i32; 4] = [184, 12, 560, 460];
-const CORNER: i32 = 12;
 const CATALOG_TAB: usize = 6;
 const ABOUT_TAB: usize = 7;
 const TABS: [&str; ABOUT_TAB + 1] = [
@@ -111,6 +109,14 @@ enum Action {
     SelectDevice(usize),
     ReturnToPlayback,
     OpenAbout(AboutLink),
+    ThemeOpen,
+    ThemeMode(Appearance),
+    ThemeBack,
+    ThemeImportImage(ThemeSlot),
+    ThemeRemoveImage(ThemeSlot),
+    ThemeReset(ThemeSlot),
+    ThemeVisibility(ThemeSlot, u8),
+    ThemeBlur(ThemeSlot, ThemeMist),
 }
 
 struct Button {
@@ -139,6 +145,7 @@ struct Sheet {
     eq: Equalizer,
     note: String,
     motion_mode: Option<AnimationMode>,
+    custom: Option<(ThemeSlot, ThemeProfile)>,
 }
 
 impl Sheet {
@@ -191,7 +198,7 @@ impl Sheet {
         let page = requested_page.min(last_page);
         sheet.button(
             "‹  返回",
-            [624, 26, 106, 36],
+            [580, 26, 106, 36],
             false,
             Action::ReturnToPlayback,
         );
@@ -241,14 +248,102 @@ impl Sheet {
         self.tab != old.tab
             || self.devices.is_some() != old.devices.is_some()
             || self.device_page != old.device_page
+            || self.custom.is_some() != old.custom.is_some()
     }
 
     fn title(&self) -> &'static str {
-        if self.devices.is_some() {
+        if self.custom.is_some() {
+            "自定义主题"
+        } else if self.devices.is_some() {
             "输出设备"
         } else {
             TABS[self.tab]
         }
+    }
+
+    fn build_appearance(p: &music::Preferences, system_light: bool) -> Self {
+        let slot = p.appearance.background_slot(system_light);
+        let mut page = Self::build(p, 2);
+        page.buttons.truncate(TABS.len());
+        page.labels.clear();
+        page.motion_mode = None;
+        let look = p.themes.get(slot);
+        page.custom = Some((slot, look));
+        page.button("返回外观", [587, 25, 100, 32], false, Action::ThemeBack);
+        for (i, (title, mode)) in [
+            ("跟随系统", Appearance::Auto),
+            ("浅色", Appearance::Light),
+            ("深色", Appearance::Dark),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            page.button(
+                title,
+                [210 + i as i32 * 124, 77, 114, 34],
+                p.appearance == mode,
+                Action::ThemeMode(mode),
+            );
+        }
+        page.labels.push((
+            if look.image {
+                "个人背景已启用".into()
+            } else {
+                "背景图 · 默认封面磨砂".into()
+            },
+            [210, 225, 224, 29],
+            TEXT,
+        ));
+        page.button(
+            "导入本地图片",
+            [434, 222, 143, 31],
+            look.image,
+            Action::ThemeImportImage(slot),
+        );
+        page.button(
+            "移除图片",
+            [585, 222, 145, 31],
+            false,
+            Action::ThemeRemoveImage(slot),
+        );
+        page.labels
+            .push(("图片可见度".into(), [210, 273, 154, 31], TEXT));
+        for (i, (label, value)) in [("柔和", 45), ("清晰", 75), ("原图更清楚", 90)]
+            .into_iter()
+            .enumerate()
+        {
+            page.button(
+                label,
+                [366 + i as i32 * 122, 272, 113, 33],
+                look.visibility == value,
+                Action::ThemeVisibility(slot, value),
+            );
+        }
+        page.labels
+            .push(("磨砂强度".into(), [210, 321, 154, 31], TEXT));
+        for (i, (label, style)) in [
+            ("极轻", ThemeMist::Light),
+            ("轻雾", ThemeMist::Medium),
+            ("柔雾", ThemeMist::Heavy),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            page.button(
+                label,
+                [366 + i as i32 * 122, 320, 113, 33],
+                look.mist == style,
+                Action::ThemeBlur(slot, style),
+            );
+        }
+        page.button(
+            "恢复这套默认",
+            [210, 377, 139, 30],
+            false,
+            Action::ThemeReset(slot),
+        );
+        page.note = "主题在两处同步，浅色与深色图片分别保存；歌词页也使用当前背景。".into();
+        page
     }
 
     fn build(p: &music::Preferences, tab: usize) -> Self {
@@ -315,7 +410,7 @@ impl Sheet {
                 let enabled = p.equalizer.enabled;
                 s.button(
                     if enabled { "已开启" } else { "已旁路" },
-                    [624, 26, 106, 36],
+                    [580, 26, 106, 36],
                     enabled,
                     Action::Bypass,
                 );
@@ -350,6 +445,12 @@ impl Sheet {
                 "拖动即开启，提升频段时自动预留余量。选择「平直」归零，旁路保留曲线。"
             }
             2 => {
+                s.button(
+                    "自定义主题  ›",
+                    [563, 25, 124, 32],
+                    false,
+                    Action::ThemeOpen,
+                );
                 s.label("窗口主题", 86);
                 s.choices(
                     118,
@@ -673,8 +774,15 @@ fn tint(dark: u32, light: u32) -> u32 {
     if PALETTE.get().0 { light } else { dark }
 }
 
-fn card_color() -> u32 {
-    tint(rgb(41, 41, 43), rgb(242, 243, 246))
+fn surfaces() -> visual_metrics::SheetSurfaces {
+    theme_sheet_colors(!PALETTE.get().0)
+}
+
+fn divider() -> u32 {
+    tint(
+        rgb(65, 65, 65),
+        visual_metrics::player_surfaces(false).divider,
+    )
 }
 
 fn rose() -> u32 {
@@ -812,6 +920,10 @@ unsafe fn tick_fade(hwnd: HWND) {
             opaque(hwnd);
         }
     }
+}
+
+pub(super) fn is_closing_window(hwnd: HWND) -> bool {
+    hwnd == WINDOW.get() && closing()
 }
 
 fn closing() -> bool {
@@ -953,7 +1065,7 @@ unsafe fn resize(hwnd: HWND, target: RECT, dpi: i32) {
     );
     let area = monitor.rcWork;
     let mut bounds = RECT::default();
-    AdjustWindowRectExForDpi(&mut bounds, STYLE, 0, 0, dpi as u32);
+    titlebar::adjust_sheet(&mut bounds, dpi as u32);
     let frame_w = bounds.right - bounds.left;
     let frame_h = bounds.bottom - bounds.top;
     let max_w = area.right - area.left - frame_w;
@@ -1059,23 +1171,8 @@ pub(crate) unsafe fn theme() {
     if hwnd.is_null() {
         return;
     }
-    for (attr, color) in [
-        (DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(!PALETTE.get().0)),
-        (
-            DWMWA_CAPTION_COLOR,
-            tint(rgb(16, 16, 18), rgb(247, 248, 251)),
-        ),
-        (DWMWA_TEXT_COLOR, themed(TEXT)),
-        (DWMWA_BORDER_COLOR, themed(BORDER)),
-        (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND as u32),
-    ] {
-        DwmSetWindowAttribute(
-            hwnd,
-            attr as u32,
-            (&color as *const u32).cast(),
-            size_of::<u32>() as u32,
-        );
-    }
+    let surfaces = surfaces();
+    titlebar::sheet(hwnd, surfaces.canvas, themed(MUTED), surfaces.card, WIDTH);
     RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
@@ -1137,8 +1234,9 @@ unsafe fn paint(hwnd: HWND) {
     let current = sheet();
     let [body, title, small] = FONTS.get();
     buffer_paint(dc, ps.rcPaint, |dc| {
-        fill(dc, &ps.rcPaint, BG);
-        rounded(dc, page_rect(CARD), px(CORNER * 2), card_color());
+        let surfaces = surfaces();
+        fill(dc, &ps.rcPaint, surfaces.canvas);
+        rounded(dc, page_rect(CARD), px(CORNER * 2), surfaces.card);
         text(dc, "设置", rect([32, 21, 134, 44]), title, TEXT, 0);
         text(
             dc,
@@ -1151,11 +1249,55 @@ unsafe fn paint(hwnd: HWND) {
         text(
             dc,
             current.title(),
-            page_rect([210, 21, 376, 44]),
+            page_rect([210, 21, 356, 44]),
             title,
             TEXT,
             0,
         );
+        if let Some((slot, look)) = current.custom {
+            let r = page_rect([210, 123, 520, 77]);
+            let skin = visual_metrics::player_surfaces(slot.dark());
+            let foreground = if slot.dark() {
+                rgb(240, 243, 245)
+            } else {
+                rgb(33, 43, 47)
+            };
+            let detail = if slot.dark() {
+                rgb(242, 243, 245)
+            } else {
+                rgb(31, 34, 37)
+            };
+            frost_canvas::preview(dc, r, slot, look);
+            text(
+                dc,
+                "效果预览",
+                page_rect([224, 128, 165, 36]),
+                body,
+                foreground,
+                0,
+            );
+            text(
+                dc,
+                if look.image {
+                    "已导入本地背景"
+                } else {
+                    "未导入背景图"
+                },
+                page_rect([224, 163, 184, 30]),
+                small,
+                detail,
+                0,
+            );
+            rounded(dc, page_rect([562, 146, 151, 32]), px(20), skin.control);
+            text(
+                dc,
+                "主题控件示例",
+                page_rect([562, 146, 151, 32]),
+                small,
+                foreground,
+                DT_CENTER,
+            );
+        }
         for (name, r, color) in &current.labels {
             let center = r[2] < 500;
             text(
@@ -1167,12 +1309,13 @@ unsafe fn paint(hwnd: HWND) {
                 if center { DT_CENTER } else { 0 },
             );
         }
-        fill(dc, &page_rect([210, 433, 520, 1]), BORDER);
+        fill(dc, &page_rect([210, 433, 520, 1]), divider());
         let note = current
             .motion_mode
             .map(animation_status)
             .unwrap_or(&current.note);
         text(dc, note, page_rect([210, 438, 520, 30]), small, MUTED, 0);
+        titlebar::paint_inline(Some(hwnd), dc, ps.rcPaint);
     });
     EndPaint(hwnd, &ps);
 }
@@ -1184,7 +1327,8 @@ unsafe fn paint_button(draw: &DRAWITEMSTRUCT) {
     };
     let nav = matches!(item.action, Action::Tab(_));
     let link = matches!(item.action, Action::OpenAbout(_));
-    let base = if nav { BG } else { card_color() };
+    let surfaces = surfaces();
+    let base = if nav { surfaces.canvas } else { surfaces.card };
     let pressed = draw.itemState & ODS_SELECTED != 0;
     let focused = draw.itemState & ODS_FOCUS != 0 && draw.itemState & ODS_NOFOCUSRECT == 0;
     let bg = if pressed {
@@ -1192,9 +1336,9 @@ unsafe fn paint_button(draw: &DRAWITEMSTRUCT) {
     } else if item.active {
         tint(rgb(54, 45, 52), rgb(248, 225, 236))
     } else if nav {
-        BG
+        surfaces.canvas
     } else {
-        CONTROL
+        surfaces.control
     };
     let r = draw.rcItem;
     buffer_paint(draw.hDC, r, |dc| {
@@ -1251,14 +1395,14 @@ unsafe fn paint_fader(draw: &NMCUSTOMDRAW) -> LRESULT {
     let half = r.bottom / 2;
     let color = if sheet().eq.enabled { rose() } else { MUTED };
     buffer_paint(draw.hdc, r, |dc| {
-        fill(dc, &r, card_color());
+        fill(dc, &r, surfaces().card);
         let rail = RECT {
             left: cx - px(2),
             right: cx + px(2),
             top: px(9),
             bottom: r.bottom - px(9),
         };
-        rounded(dc, rail, px(4), BORDER);
+        rounded(dc, rail, px(4), divider());
         fill(
             dc,
             &RECT {
@@ -1288,7 +1432,7 @@ unsafe fn paint_fader(draw: &NMCUSTOMDRAW) -> LRESULT {
             );
         }
         circle(dc, cx - px(8), y - px(8), px(16), color);
-        circle(dc, cx - px(3), y - px(3), px(6), card_color());
+        circle(dc, cx - px(3), y - px(3), px(6), surfaces().card);
     });
     CDRF_SKIPDEFAULT as LRESULT
 }
@@ -1309,6 +1453,27 @@ unsafe fn change_eq(app: &mut App, eq: Equalizer, dragging: bool) {
     }
 }
 
+/// Keep an already open editor on the actual app appearance after a system
+/// theme update (Auto); there is no independent editor theme to get stuck on.
+pub(crate) unsafe fn sync_appearance(p: &music::Preferences) {
+    let hwnd = WINDOW.get();
+    if !hwnd.is_null() && sheet().custom.is_some() {
+        update(hwnd, Sheet::build_appearance(p, system_uses_light()));
+    }
+}
+
+pub(crate) unsafe fn appearance_image_result(app: &App, slot: ThemeSlot, note: &str) {
+    let hwnd = WINDOW.get();
+    if hwnd.is_null() || sheet().custom.is_none_or(|(s, _)| s != slot) {
+        return;
+    }
+    let mut page = Sheet::build_appearance(&app.library.preferences, system_uses_light());
+    if !note.is_empty() {
+        page.note = note.into();
+    }
+    update(hwnd, page);
+}
+
 unsafe fn clicked(app: &mut App, action: Action) {
     let current = sheet();
     let mut tab = current.tab;
@@ -1317,11 +1482,28 @@ unsafe fn clicked(app: &mut App, action: Action) {
     let mut device_page = current.device_page;
     let mut eq = app.library.preferences.equalizer;
     let before = app.status.clone();
+    let mut custom = current.custom.is_some();
+    let mut appearance_note = String::new();
     match action {
         Action::Tab(i) => {
+            custom = false;
             tab = i;
             devices = None;
             device_page = 0;
+        }
+        Action::ThemeOpen => custom = true,
+        Action::ThemeMode(mode) => app.setting(Setting::Appearance(mode)),
+        Action::ThemeBack => custom = false,
+        Action::ThemeImportImage(slot) => appearance_note = app.import_theme_image(slot, hwnd),
+        Action::ThemeRemoveImage(slot) => appearance_note = app.remove_theme_image(slot, false),
+        Action::ThemeReset(slot) => appearance_note = app.remove_theme_image(slot, true),
+        Action::ThemeVisibility(slot, visible) => {
+            app.library.preferences.themes.edit(slot).visibility = visible;
+            app.refresh_appearance();
+        }
+        Action::ThemeBlur(slot, mist) => {
+            app.library.preferences.themes.edit(slot).mist = mist;
+            app.refresh_appearance();
         }
         Action::OpenAbout(link) => {
             if !link.open(hwnd) && !hwnd.is_null() && hwnd == WINDOW.get() {
@@ -1371,11 +1553,16 @@ unsafe fn clicked(app: &mut App, action: Action) {
             change_eq(app, eq, false);
         }
     }
-    let mut contents = if let Some(devices) = devices {
+    let mut contents = if custom {
+        Sheet::build_appearance(&app.library.preferences, system_uses_light())
+    } else if let Some(devices) = devices {
         Sheet::build_devices(&app.library.preferences, devices, device_page)
     } else {
         Sheet::build(&app.library.preferences, tab)
     };
+    if !appearance_note.is_empty() {
+        contents.note = appearance_note;
+    }
     if app.status != before && !app.status.is_empty() {
         contents.note = app.status.clone();
     }
@@ -1527,6 +1714,34 @@ mod tests {
         let prefs = music::Preferences::default();
         for tab in 0..TABS.len() {
             controls_fit(&Sheet::build(&prefs, tab));
+        }
+        for slot in [ThemeSlot::Light, ThemeSlot::Dark] {
+            for (mode, system_light) in [
+                (Appearance::Auto, !slot.dark()),
+                (
+                    if slot.dark() {
+                        Appearance::Dark
+                    } else {
+                        Appearance::Light
+                    },
+                    slot.dark(),
+                ),
+            ] {
+                let mut prefs = music::Preferences::default();
+                prefs.appearance = mode;
+                let page = Sheet::build_appearance(&prefs, system_light);
+                controls_fit(&page);
+                assert_eq!(page.custom.map(|v| v.0), Some(slot));
+                let active: Vec<_> = page
+                    .buttons
+                    .iter()
+                    .filter_map(|button| match button.action {
+                        Action::ThemeMode(mode) if button.active => Some(mode),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(active, [mode]);
+            }
         }
         for count in [0, 5, 6, 13, 100] {
             let labels = Rc::new((0..count).map(|i| format!("Device {i}")).collect());

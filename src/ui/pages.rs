@@ -245,6 +245,17 @@ fn active_detail_mut(state: &mut Visual) -> Option<&mut Detail> {
     }
 }
 
+pub(super) fn frosted_cover(state: &Visual) -> Option<&Cover> {
+    let detail = active_detail(state)?;
+    if detail.compact.is_some() {
+        return None;
+    }
+    detail
+        .cover
+        .as_ref()
+        .or_else(|| state.covers.get(&detail.art_id).map(|(_, cover)| cover))
+}
+
 pub(super) fn detail_visible(state: &Visual) -> bool {
     !state.layout.lyrics && active_detail(state).is_some()
 }
@@ -406,7 +417,7 @@ impl Native {
         VISUAL.with_borrow(detail_visible)
     }
 
-    pub(super) unsafe fn layout_detail(&self) {
+    pub(super) unsafe fn layout_detail(&self, batch: Option<&RefCell<ChildBatch>>) {
         let pos = VISUAL.with_borrow_mut(|state| {
             if !detail_visible(state) {
                 return None;
@@ -437,16 +448,27 @@ impl Native {
             let button = self.button(id);
             if let Some((x, y, dpi, can_play, _)) = pos.filter(|p| id != DETAIL_ALBUMS || p.4) {
                 let px = |n| n * dpi / 96;
-                SetWindowPos(
-                    button,
-                    null_mut(),
-                    px(x + offset),
-                    px(y),
-                    px(width),
-                    px(40),
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_SHOWWINDOW,
-                );
-                EnableWindow(button, i32::from(id != DETAIL_PLAY || can_play));
+                if let Some(batch) = batch {
+                    let mut batch = batch.borrow_mut();
+                    batch.position(button, [px(x + offset), px(y), px(width), px(40)]);
+                    batch.show(button, true);
+                } else {
+                    SetWindowPos(
+                        button,
+                        null_mut(),
+                        px(x + offset),
+                        px(y),
+                        px(width),
+                        px(40),
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_SHOWWINDOW,
+                    );
+                }
+                let enabled = id != DETAIL_PLAY || can_play;
+                if (IsWindowEnabled(button) != 0) != enabled {
+                    EnableWindow(button, i32::from(enabled));
+                }
+            } else if let Some(batch) = batch {
+                batch.borrow_mut().show(button, false);
             } else {
                 ShowWindow(button, SW_HIDE);
             }
@@ -470,7 +492,7 @@ impl Native {
                 }
             }
         });
-        self.layout_detail();
+        self.layout_detail(None);
         self.invalidate_detail();
     }
 
@@ -495,6 +517,9 @@ impl Native {
         });
         if self.detail_open() {
             self.invalidate_detail();
+            for id in [DETAIL_PLAY, DETAIL_MENU, DETAIL_ALBUMS] {
+                InvalidateRect(self.button(id), null(), 0);
+            }
         }
     }
 
@@ -628,7 +653,7 @@ impl Native {
         if let Some(count) = count {
             ROWS.with_borrow_mut(|rows| rows.extend(tracks.iter().map(Row::new)));
             SendMessageW(self.list, LVM_SETITEMCOUNT, count, 0);
-            self.layout_detail();
+            self.layout_detail(None);
             self.invalidate_detail();
         }
     }
@@ -869,13 +894,6 @@ impl Native {
         } else {
             return;
         }
-        let corners = i32::from(self.lyrics_fullscreen());
-        DwmSetWindowAttribute(
-            hwnd,
-            33,
-            (&corners as *const i32).cast(),
-            size_of::<i32>() as u32,
-        );
         self.scale();
         self.layout();
     }
@@ -1432,10 +1450,9 @@ pub(super) struct LyricsLayout {
 impl LyricsLayout {
     pub fn new(g: Geometry) -> Self {
         let compact = g.width < 1250;
-        let artwork =
-            ((g.width * if compact { 33 } else { 36 } / 100).min(g.height - 215)).max(130);
+        let target = g.width * if compact { 33 } else { 36 } / 100;
+        let (artwork, artwork_y) = visual_metrics::lyrics_artwork(g.height, target);
         let artwork_x = (g.width * if compact { 27 } else { 31 } / 100 - artwork / 2).max(32);
-        let artwork_y = ((g.height - artwork - 194) / 2).max(49);
         let lyrics_x = g.width * if compact { 49 } else { 56 } / 100;
         Self {
             artwork_x,
@@ -1812,7 +1829,12 @@ pub(super) unsafe fn paint_lyrics(hdc: HDC, state: &Visual, dirty: RECT) {
         lyrics_x,
         lyrics_w,
     } = geometry;
-    fill(hdc, &dirty, state.lyrics_surface);
+    let surface = lyrics_base(state);
+    let with_image = frost_canvas::has_wallpaper();
+    fill(hdc, &dirty, surface);
+    if with_image {
+        frost_canvas::paint(hdc, state, &dirty, POINT::default());
+    }
     let artwork = rect(x, y, size, size);
     if dirty.left < artwork.right
         && dirty.right > artwork.left
@@ -1835,7 +1857,11 @@ pub(super) unsafe fn paint_lyrics(hdc: HDC, state: &Visual, dirty: RECT) {
         }
     }
     let highlight = rgb(255, 254, 253);
-    let soft = rgb(218, 214, 222);
+    let soft = if with_image {
+        rgb(236, 236, 241)
+    } else {
+        rgb(218, 214, 222)
+    };
     if dirty.left < p(lyrics_x - 12) {
         let metadata_y = geometry.metadata_y();
         let seek_y = geometry.seek_y();
@@ -1938,13 +1964,15 @@ pub(super) unsafe fn paint_lyrics(hdc: HDC, state: &Visual, dirty: RECT) {
                     bottom: top + row.height() - p(5),
                 },
                 p(21),
-                state.lyrics_surface + rgb(14, 14, 14),
+                surface + rgb(18, 18, 18),
             );
         }
         let active =
             state.lyric_active == Some(index) || (state.lyric_active.is_none() && index == 0);
         let color = if active {
             highlight
+        } else if with_image {
+            rgb(222, 220, 228)
         } else {
             rgb(188, 182, 193)
         };

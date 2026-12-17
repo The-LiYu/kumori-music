@@ -16,6 +16,7 @@ pub unsafe fn open(owner: HWND, url: &str, title: &str) -> music::Result<()> {
     let instance = GetModuleHandleW(null());
     let class = windows_sys::w!("Qingyin.Video");
     let definition = WNDCLASSW {
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(video_proc),
         hInstance: instance,
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
@@ -45,6 +46,7 @@ pub unsafe fn open(owner: HWND, url: &str, title: &str) -> music::Result<()> {
     if window.is_null() {
         return Err("无法打开 MV 窗口。".into());
     }
+    titlebar::theme(window, 0, 0x00dcdcdc, 0);
     let mut player = None;
     let uri = url.encode_utf16().chain([0]).collect::<Vec<_>>();
     if MFPCreateMediaPlayer(

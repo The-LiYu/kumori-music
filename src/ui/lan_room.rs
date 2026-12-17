@@ -1,6 +1,9 @@
 //! Modeless Kumori listening room. The lobby joins by invitation; a separate form configures hosting.
 //! queue and permission state; this window only reports explicit user actions.
 use super::forward_port::{complete_same_port, external_port};
+use super::native::{
+    theme_sheet_colors, titlebar, titlebar_pixels::CORNER, visual_metrics::player_surfaces,
+};
 use crate::{
     covers::{self, Cover},
     lan_room::{ChatMessage, Member, ParsedInvitation, parse_invitation},
@@ -15,14 +18,14 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::{Dwm::*, Gdi::*},
+    Graphics::Gdi::*,
     System::{
         LibraryLoader::GetModuleHandleW,
         SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX},
     },
     UI::{
         Controls::*,
-        HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+        HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::*,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
@@ -149,7 +152,6 @@ const PORT_NOTE: i32 = 250;
 const SPLIT_NOTE: i32 = 251;
 const TUNNEL_GUIDANCE: i32 = 252;
 const OPEN_TIMER: usize = 4;
-const CORNER: i32 = 12;
 const OFFLINE_CARD: [i32; 4] = [194, 14, 646, 544];
 const ONLINE_CARD: [i32; 4] = [236, 14, 604, 524];
 const ACTION_LIMIT: usize = 32;
@@ -184,12 +186,13 @@ impl Palette {
         let tone = |night, day| if dark { night } else { day };
         let rose = tone(rgb(255, 109, 159), rgb(155, 37, 88));
         let active = tone(rgb(54, 45, 52), rgb(248, 225, 236));
+        let surfaces = theme_sheet_colors(dark);
         Self {
-            bg: tone(rgb(34, 34, 34), rgb(250, 250, 251)),
-            panel: tone(rgb(41, 41, 43), rgb(242, 243, 246)),
-            button: tone(rgb(50, 50, 50), rgb(231, 233, 236)),
-            hover: tone(rgb(58, 58, 58), rgb(217, 221, 227)),
-            border: tone(rgb(65, 65, 65), rgb(207, 210, 215)),
+            bg: surfaces.canvas,
+            panel: surfaces.card,
+            button: surfaces.control,
+            hover: tone(rgb(55, 57, 65), player_surfaces(false).hover),
+            border: tone(rgb(65, 65, 65), player_surfaces(false).divider),
             press: tone(rgb(68, 63, 69), rgb(225, 214, 222)),
             text: tone(rgb(255, 255, 255), rgb(31, 34, 37)),
             focus: rose,
@@ -569,7 +572,7 @@ const fn v(id: i32, text: &'static str, rect: [i32; 4], kind: Kind, group: Show)
 const VIEWS: &[View] = &[
     v(LOBBY_TITLE, "一起听", [32, 24, 142, 42], Label, Offline),
     v(APPNAME, "Kumori Music", [32, 510, 142, 34], Label, Offline),
-    v(JOIN_TITLE, "加入房间", [220, 37, 594, 41], Label, Entry),
+    v(JOIN_TITLE, "加入房间", [220, 37, 556, 41], Label, Entry),
     v(
         JOIN_GUIDE,
         "粘贴房主发来的完整邀请，直接加入。",
@@ -601,7 +604,7 @@ const VIEWS: &[View] = &[
         Button,
         Creation,
     ),
-    v(HEADING, "创建房间", [220, 26, 594, 41], Label, Creation),
+    v(HEADING, "创建房间", [220, 26, 556, 41], Label, Creation),
     v(LAN, "局域网", [220, 79, 134, 37], Button, Creation),
     v(REMOTE, "异地联机", [366, 79, 134, 37], Button, Creation),
     v(VPN, "虚拟组网", [220, 133, 134, 34], Button, Remote),
@@ -686,10 +689,10 @@ const VIEWS: &[View] = &[
     v(ONLINE_COUNT, "在线 0 人", [26, 21, 192, 38], Label, Online),
     v(CONNECTION, "", [26, 62, 198, 26], Label, Online),
     v(MEMBERS, "房间成员", [12, 95, 213, 438], List, Online),
-    v(ROLE, "房间聊天", [258, 20, 218, 46], Label, Online),
-    v(COPY, "复制邀请", [494, 25, 100, 36], Button, Host),
-    v(RENEW, "换邀请码", [604, 25, 100, 36], Button, Host),
-    v(LEAVE, "退出房间", [714, 25, 102, 36], Button, Online),
+    v(ROLE, "房间聊天", [258, 20, 182, 46], Label, Online),
+    v(COPY, "复制邀请", [458, 25, 100, 36], Button, Host),
+    v(RENEW, "换邀请码", [568, 25, 100, 36], Button, Host),
+    v(LEAVE, "退出房间", [678, 25, 102, 36], Button, Online),
     v(CHATS, "聊天记录", [248, 76, 580, 257], List, Online),
     v(
         MESSAGE,
@@ -816,16 +819,7 @@ fn layout_rect(view: &View, dpi: u32) -> [i32; 4] {
     [left, top, right - left, bottom - top]
 }
 unsafe fn caption_theme(hwnd: HWND, palette: Palette) {
-    let mode = i32::from(palette.dark);
-    let corner = DWMWCP_ROUND;
-    for (what, data) in [
-        (DWMWA_USE_IMMERSIVE_DARK_MODE, mode as u32),
-        (DWMWA_WINDOW_CORNER_PREFERENCE, corner as u32),
-        (DWMWA_CAPTION_COLOR, palette.bg),
-        (DWMWA_TEXT_COLOR, palette.text),
-    ] {
-        let _ = DwmSetWindowAttribute(hwnd, what as u32, (&data as *const u32).cast(), 4);
-    }
+    titlebar::sheet(hwnd, palette.bg, palette.muted, palette.panel, WIDTH);
     for id in [CHATS, MEMBERS] {
         let child = GetDlgItem(hwnd, id);
         if !child.is_null() {
@@ -961,7 +955,7 @@ unsafe fn resize_room(hwnd: HWND, suggested: RECT, dpi: u32) {
     }
     let a = monitor.rcWork;
     let mut bounds = RECT::default();
-    AdjustWindowRectExForDpi(&mut bounds, STYLE, 0, WS_EX_CONTROLPARENT, dpi);
+    titlebar::adjust_sheet(&mut bounds, dpi);
     let fw = bounds.right - bounds.left;
     let fh = bounds.bottom - bounds.top;
     let scale = (dpi as i32)
@@ -1074,7 +1068,7 @@ pub(super) fn open(owner: HWND, dark: bool, notify_message: u32) -> bool {
             right: 0,
             bottom: 0,
         };
-        AdjustWindowRectExForDpi(&mut frame, STYLE, 0, WS_EX_CONTROLPARENT, native_dpi);
+        titlebar::adjust_sheet(&mut frame, native_dpi);
         let fw = frame.right - frame.left;
         let fh = frame.bottom - frame.top;
         let mut parent: RECT = std::mem::zeroed();
@@ -2680,6 +2674,7 @@ unsafe fn paint_surface(hwnd: HWND) {
             fill(dc, ps.rcPaint, palette.bg);
             let card = logical(if offline { OFFLINE_CARD } else { ONLINE_CARD });
             soft(dc, card, s(CORNER), palette.panel, palette.bg);
+            titlebar::paint_inline(Some(hwnd), dc, ps.rcPaint);
             let lines: &[i32] = if !offline {
                 &[69, 391, 483]
             } else if page == LobbyPage::Join {

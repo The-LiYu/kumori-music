@@ -3,6 +3,7 @@
 // confines the FFI calls to that thread, and workers post completion messages.
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod appearance;
 mod authorized;
 mod catalog_tracks;
 mod covers;

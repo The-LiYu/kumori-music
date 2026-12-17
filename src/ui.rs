@@ -1,6 +1,7 @@
 mod auth_state;
 mod authorized_link;
 mod catalog;
+use crate::appearance::{self, Slot as ThemeSlot};
 use crate::catalog_tracks;
 mod forward_port;
 mod lan_badge_state;
@@ -49,10 +50,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
-        Dwm::{
-            DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-            DwmSetWindowAttribute,
-        },
+        Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
         Gdi::*,
     },
     System::{
@@ -315,6 +313,8 @@ enum Work {
     HomeSection(u64, HomeFeed, music::Result<Section>),
     GalleryCover(u64, String, Option<Cover>),
     TrackCover(u64, Cover),
+    ThemeImageLoaded(ThemeSlot, u64, Option<Cover>),
+    ThemeImageImported(ThemeSlot, u64, Result<appearance::PendingImage, String>),
     ProfileAvatar(u64, Cover, String),
     LibraryPlaylists(u64, music::Result<netease::LibraryPlaylists>),
     LibraryPlaylistEdit(u64, u64, music::Result<()>),
@@ -389,6 +389,8 @@ struct App {
     catalog_state: catalog::State,
     ui: Native,
     state_file: PathBuf,
+    theme_epoch: [u64; 2],
+    theme_import: Option<ThemeSlot>,
     library: Library,
     screen: View,
     filter: String,
@@ -504,6 +506,8 @@ impl App {
             catalog_state: Default::default(),
             ui,
             state_file,
+            theme_epoch: [0; 2],
+            theme_import: None,
             library,
             screen: View::Home,
             filter: String::new(),
@@ -622,10 +626,20 @@ impl App {
         );
         app.load_avatar();
         app.load_cloud_likes();
-        app.ui.theme(
-            app.library.preferences.appearance,
-            app.library.preferences.accent,
-        );
+        app.ui.theme(&app.library.preferences);
+        for slot in [ThemeSlot::Light, ThemeSlot::Dark] {
+            if app.library.preferences.themes.get(slot).image {
+                let path = app.state_file.clone();
+                let epoch = app.theme_epoch[slot.index()];
+                app.send_work(move |tx, hwnd| {
+                    complete(
+                        tx,
+                        hwnd,
+                        Work::ThemeImageLoaded(slot, epoch, appearance::stored(&path, slot)),
+                    );
+                });
+            }
+        }
         app.ui.navigation(false, false);
         app.register_shortcuts();
         app.rebuild(None);
@@ -639,6 +653,56 @@ impl App {
         let tx = self.tx.clone();
         let hwnd = self.ui.window as usize;
         thread::spawn(move || f(tx, hwnd));
+    }
+
+    unsafe fn refresh_appearance(&mut self) {
+        page_transition::cancel(self.ui.window);
+        cover_transition::cancel(self.ui.window);
+        lyrics_transition::cancel(self.ui.window);
+        self.ui.theme(&self.library.preferences);
+        settings::theme();
+        self.save_soon();
+    }
+
+    unsafe fn import_theme_image(&mut self, slot: ThemeSlot, owner: HWND) -> String {
+        if self.theme_import.is_some() {
+            return "正在导入另一张背景图。".into();
+        }
+        let Some(image) = self.ui.theme_image_file(owner) else {
+            return String::new();
+        };
+        self.theme_import = Some(slot);
+        let epoch = self.theme_epoch[slot.index()].wrapping_add(1);
+        self.theme_epoch[slot.index()] = epoch;
+        let state = self.state_file.clone();
+        self.send_work(move |tx, hwnd| {
+            let pending = appearance::import(&image, &state, slot);
+            complete(tx, hwnd, Work::ThemeImageImported(slot, epoch, pending));
+        });
+        "正在导入本地背景图…".into()
+    }
+
+    unsafe fn remove_theme_image(&mut self, slot: ThemeSlot, reset: bool) -> String {
+        if self.theme_import == Some(slot) {
+            return "请等当前图片导入完再移除。".into();
+        }
+        if appearance::remove(&self.state_file, slot).is_err() {
+            return "无法移除本地背景副本，请稍后再试。".into();
+        }
+        self.theme_epoch[slot.index()] = self.theme_epoch[slot.index()].wrapping_add(1);
+        let p = self.library.preferences.themes.edit(slot);
+        if reset {
+            *p = appearance::Profile::default();
+        } else {
+            p.image = false;
+        }
+        native::theme_background(slot, None);
+        self.refresh_appearance();
+        if reset {
+            "已恢复这套主题的默认图片设置与封面磨砂。".into()
+        } else {
+            "已移除应用里的背景副本，原图未改动。".into()
+        }
     }
 
     fn source(&self) -> &[Track] {
@@ -3466,6 +3530,30 @@ impl App {
                 Work::TrackCover(epoch, cover) if epoch == self.generation && !self.suspended => {
                     self.ui.track_cover(Some(cover))
                 }
+                Work::ThemeImageLoaded(slot, epoch, cover)
+                    if epoch == self.theme_epoch[slot.index()] =>
+                {
+                    native::theme_background(slot, cover);
+                    self.ui.theme(&self.library.preferences);
+                    settings::appearance_image_result(self, slot, "");
+                }
+                Work::ThemeImageImported(slot, epoch, result)
+                    if epoch == self.theme_epoch[slot.index()] =>
+                {
+                    self.theme_import = None;
+                    let note = match result.and_then(|pending| {
+                        appearance::apply_import(&self.state_file, slot, pending)
+                    }) {
+                        Ok(cover) => {
+                            self.library.preferences.themes.edit(slot).image = true;
+                            native::theme_background(slot, Some(cover));
+                            self.refresh_appearance();
+                            "背景已保存在本机，只用于这套主题。".to_owned()
+                        }
+                        Err(e) => e,
+                    };
+                    settings::appearance_image_result(self, slot, &note);
+                }
                 Work::LibraryPlaylistEdit(epoch, id, result) if epoch == self.avatar_generation => {
                     match result {
                         Ok(()) => {
@@ -3702,6 +3790,11 @@ impl App {
         ) {
             self.clear_prefetch();
         }
+        if let Setting::Appearance(appearance) = setting {
+            self.library.preferences.appearance = appearance;
+            self.refresh_appearance();
+            return;
+        }
         let preferences = &mut self.library.preferences;
         match setting {
             Setting::CatalogLxImport
@@ -3711,7 +3804,7 @@ impl App {
                 self.catalog_setting(setting);
                 return;
             }
-            Setting::Appearance(appearance) => preferences.appearance = appearance,
+            Setting::Appearance(_) => unreachable!("handled before preferences are borrowed"),
             Setting::Accent(accent) => preferences.accent = accent,
             Setting::Quality(quality) => preferences.quality = quality,
             Setting::LxQuality(quality) => preferences.lx_quality = quality,
@@ -3863,7 +3956,7 @@ impl App {
                 keys[index] = parsed;
             }
         }
-        self.ui.theme(preferences.appearance, preferences.accent);
+        self.ui.theme(preferences);
         self.update_lyrics(true);
         self.register_shortcuts();
         self.save_soon();
@@ -4240,8 +4333,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             cover_transition::cancel(hwnd);
             lyric_follow::settle(hwnd);
         }
-        WM_SIZE | WM_DPICHANGED | WM_ENTERSIZEMOVE | WM_CLOSE | WM_SETTINGCHANGE
-        | WM_DISPLAYCHANGE => {
+        WM_ENTERSIZEMOVE => {
+            native::frost_window_resizing(true);
+            page_transition::cancel(hwnd);
+            lyrics_transition::cancel(hwnd);
+            cover_transition::cancel(hwnd);
+            lyric_follow::settle(hwnd);
+        }
+        WM_EXITSIZEMOVE => native::frost_window_resizing(false),
+        WM_SIZE | WM_DPICHANGED | WM_CLOSE | WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
             page_transition::cancel(hwnd);
             lyrics_transition::cancel(hwnd);
             cover_transition::cancel(hwnd);
@@ -4256,6 +4356,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             draw_button(&*(lp as *const DRAWITEMSTRUCT));
             return 1;
         }
+        WM_CTLCOLORBTN => return GetStockObject(NULL_BRUSH) as LRESULT,
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             return control_color(message, wp as HDC, lp as HWND);
         }
@@ -4557,11 +4658,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     native::account_menu::settle_motion();
                     settings::settle_motion();
                 }
-                app.ui.theme(
-                    app.library.preferences.appearance,
-                    app.library.preferences.accent,
-                );
+                app.ui.theme(&app.library.preferences);
                 settings::theme();
+                settings::sync_appearance(&app.library.preferences);
             }
             MEDIA => match wp as i32 {
                 1 if !app.player.as_ref().is_some_and(Player::playing) => app.toggle(),
@@ -4763,7 +4862,7 @@ pub fn run() {
         let instance = GetModuleHandleW(null());
         let icon = LoadIconW(instance, 101usize as *const u16);
         let definition = WNDCLASSW {
-            style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hIcon: icon,

@@ -285,7 +285,7 @@ fn anchor_surface(state: &Visual) -> u32 {
     // pixels must match the actual canvas at this position. In lyrics mode,
     // this is the same cover tint used by pages::paint_lyrics, not flat BG.
     if state.layout.lyrics {
-        state.lyrics_surface
+        lyrics_base(state)
     } else {
         BG
     }
@@ -359,14 +359,35 @@ pub(super) unsafe fn draw_anchor(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual
     } else {
         (CONTROL, MUTED)
     };
-    let backdrop = anchor_surface(state);
+    let backdrop = themed(anchor_surface(state));
+    let ink = rgb(246, 240, 237);
+    let (face, glyph) = if state.layout.lyrics && !high_contrast_enabled() {
+        // The room button is a quiet monoline control on the lyric sheet.
+        // Keep its hit area and unread badge; only hover/press gains a disk.
+        (
+            titlebar_pixels::mix(
+                backdrop,
+                ink,
+                if down {
+                    42
+                } else if hot {
+                    27
+                } else {
+                    0
+                },
+            ),
+            titlebar_pixels::mix(backdrop, ink, if down || hot { 255 } else { 223 }),
+        )
+    } else {
+        (themed(surface), themed(mark))
+    };
     let key = AnchorKey {
         width,
         height,
         palette: IconPalette {
-            backdrop: themed(backdrop),
-            face: themed(surface),
-            glyph: themed(mark),
+            backdrop,
+            face,
+            glyph,
             dot: themed(rgb(240, 66, 88)),
             focus: themed(ACCENT),
         },

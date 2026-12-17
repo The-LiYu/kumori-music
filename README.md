@@ -159,3 +159,9 @@ cargo build --release --locked
 感谢 [qier222](https://github.com/qier222) 与 [YesPlayMusic 贡献者](https://github.com/qier222/YesPlayMusic/graphs/contributors)。本项目是独立的 Rust 移植，参考 [YesPlayMusic v0.4.11 的源代码](https://github.com/qier222/YesPlayMusic/commit/5d5fa23b7429c82a9932bbc2c9f6036403c5757b)，不是上游官方发行版。
 
 项目使用 [MIT 许可证](LICENSE)，并保留上游 Copyright (c) 2020-2023 qier222 的声明。另见 [Barlow 字体许可](assets/fonts/OFL.txt)、[WanaKana 许可](assets/WanaKana-LICENSE.txt)及[第三方组件与许可清单](assets/THIRD-PARTY-NOTICES.txt)。
+
+### 自定义窗口主题
+
+打开「设置 → 外观与行为 → 自定义主题」。这里的浅色、深色、跟随系统与外观首页使用同一个主题开关。浅色与深色分别保存背景图片、图片可见度和磨砂强度，不再提供自定义调色板。使用「原图更清楚」＋「极轻」可保留更多图片细节。导入的图片也用于歌词播放页；左侧保留歌曲真实封面。未导入或无法读取时回退到原来的背景和封面取色。
+
+可导入本地 PNG、JPEG、静态 WebP（最多 24 MiB、最长边 4096、最多 1200 万像素）。应用只保存最长边 1440 像素的本地副本，不保留原图路径、相机信息或定位信息，不上传文件。移除只清理应用自己的副本；切换浅色、深色不会删除另一套图。Windows 关闭透明效果时仍保留主动导入的图，关闭额外模糊；高对比度下不渲染图片。

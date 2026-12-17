@@ -10,12 +10,18 @@ pub(super) mod cover_motion;
 mod cover_pixels;
 #[path = "cover_transition.rs"]
 pub(super) mod cover_transition;
+#[path = "frost_canvas.rs"]
+mod frost_canvas;
+#[path = "frost_pixels.rs"]
+mod frost_pixels;
 #[path = "listen_notice.rs"]
 mod listen_notice;
 #[path = "lyric_follow.rs"]
 pub(super) mod lyric_follow;
 #[path = "lyrics_transition.rs"]
 pub(super) mod lyrics_transition;
+#[path = "wallpaper_pixels.rs"]
+mod wallpaper_pixels;
 pub(super) use listen_notice::{
     LISTEN_ACCEPT, LISTEN_DENY, LISTEN_DISMISS, LISTEN_ROOM, ListenRequestNotice,
 };
@@ -31,8 +37,12 @@ mod search_native;
 mod seekbar;
 #[path = "settings.rs"]
 pub(super) mod settings;
+#[path = "titlebar.rs"]
+pub(super) mod titlebar;
+#[path = "titlebar_pixels.rs"]
+pub(super) mod titlebar_pixels;
 #[path = "visual_metrics.rs"]
-mod visual_metrics;
+pub(super) mod visual_metrics;
 
 use super::*;
 use std::time::Instant;
@@ -42,12 +52,14 @@ use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
 }
-const BG: u32 = rgb(34, 34, 34);
-const SIDEBAR: u32 = rgb(37, 37, 37);
-const PANEL: u32 = rgb(38, 38, 38);
-const CONTROL: u32 = rgb(50, 50, 50);
-const HOVER: u32 = rgb(58, 58, 58);
-const BORDER: u32 = rgb(65, 65, 65);
+// Tagged theme roles are not literal COLORREFs. Artwork-derived shades can
+// have any RGB value, including the old palette values, without remapping.
+const BG: u32 = 0x0200_0000;
+const SIDEBAR: u32 = 0x0200_0001;
+const PANEL: u32 = 0x0200_0002;
+const CONTROL: u32 = 0x0200_0003;
+const HOVER: u32 = 0x0200_0004;
+const BORDER: u32 = 0x0200_0005;
 const TEXT: u32 = rgb(255, 255, 255);
 const MUTED: u32 = rgb(176, 176, 176);
 const DISABLED: u32 = rgb(116, 116, 116);
@@ -119,6 +131,7 @@ struct Visual {
     cjk: [HFONT; 4],
     layout: Geometry,
     query_height: i32,
+    footer_axis: i32,
     search: search_native::SearchVisual,
     artists: artist_cards::Artists,
     view: View,
@@ -158,6 +171,7 @@ struct Visual {
     home_sections: Vec<Section>,
     covers: HashMap<u64, (String, Cover)>,
     track_cover: Option<Cover>,
+    gallery_glass_art: Option<Cover>,
     scroll: i32,
     tile_hover: Option<u64>,
     explore_feed: HomeFeed,
@@ -177,6 +191,7 @@ impl Default for Visual {
             cjk: [null_mut(); 4],
             layout: Geometry::default(),
             query_height: 19,
+            footer_axis: 0,
             search: search_native::SearchVisual::default(),
             artists: artist_cards::Artists::default(),
             view: View::Local,
@@ -216,6 +231,7 @@ impl Default for Visual {
             home_sections: Vec::new(),
             covers: HashMap::new(),
             track_cover: None,
+            gallery_glass_art: None,
             scroll: 0,
             tile_hover: None,
             explore_feed: HomeFeed::Recommended,
@@ -228,7 +244,7 @@ impl Default for Visual {
 thread_local! {
     static VISUAL: RefCell<Visual> = RefCell::new(Visual::default());
     static ROWS: RefCell<Vec<Row>> = const { RefCell::new(Vec::new()) };
-    static EDIT_BRUSH: Cell<HBRUSH> = Cell::new(unsafe { CreateSolidBrush(CONTROL) });
+    static EDIT_BRUSH: Cell<HBRUSH> = Cell::new(unsafe { CreateSolidBrush(visual_metrics::player_surfaces(true).control) });
     static PALETTE: Cell<(bool, Accent)> = const { Cell::new((false, Accent::Mint)) };
     static QUERY_COMPOSING: Cell<bool> = const { Cell::new(false) };
     static POINTER: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -313,8 +329,8 @@ impl Native {
             0,
             (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
         );
-        SendMessageW(list, LVM_SETBKCOLOR, 0, BG as isize);
-        SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, BG as isize);
+        SendMessageW(list, LVM_SETBKCOLOR, 0, themed(BG) as isize);
+        SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, themed(BG) as isize);
         SendMessageW(list, LVM_SETTEXTCOLOR, 0, TEXT as isize);
         for column in 0..4 {
             let definition = LVCOLUMNW {
@@ -602,11 +618,7 @@ impl Native {
         let p = |px| px * dpi / 96;
         let width = client.right * 96 / dpi;
         let height = client.bottom * 96 / dpi;
-        let margin = if width <= 1336 {
-            (width / 20).max(62)
-        } else {
-            width / 10
-        };
+        let margin = visual_metrics::player_margin(width);
         let geometry = Geometry {
             width,
             height,
@@ -615,9 +627,16 @@ impl Native {
             footer: height - 64,
             lyrics: self.show_lyrics,
         };
+        let axis = visual_metrics::footer_icon_axis(
+            dpi,
+            geometry.footer,
+            client.bottom,
+            titlebar::bottom_gutter(self.window),
+        );
         let (view, method, connected, count, cloud, query_height) =
             VISUAL.with_borrow_mut(|state| {
                 state.layout = geometry;
+                state.footer_axis = axis;
                 artist_cards::fit(state);
                 (
                     state.view,
@@ -628,22 +647,14 @@ impl Native {
                     state.query_height,
                 )
             });
-        // Repaint the final child rectangles together instead of copying pixels
-        // from each control's old position while its neighbors are still moving.
-        let position_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW;
+        let batch = RefCell::new(ChildBatch::new());
         let place = |hwnd, x, y, w: i32, h: i32| {
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                p(x),
-                p(y),
-                p(w.max(1)),
-                p(h.max(1)),
-                position_flags,
-            );
+            batch
+                .borrow_mut()
+                .position(hwnd, [p(x), p(y), p(w.max(1)), p(h.max(1))]);
         };
         let button = |id, x, y, w, h| place(self.button(id), x, y, w, h);
-        let show = |hwnd, visible| ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+        let show = |hwnd, visible| batch.borrow_mut().show(hwnd, visible);
         let show_button = |id, show_it| show(self.button(id), show_it);
         let middle = width / 2;
         let right = geometry.right;
@@ -669,7 +680,8 @@ impl Native {
         }
         button(NAV_BACK, margin, 10, 38, 40);
         button(NAV_FORWARD, margin + 48, 10, 38, 40);
-        button(PROFILE, right - 32, 13, 32, 32);
+        let toolbar = titlebar_pixels::toolbar_right(width, right);
+        button(PROFILE, toolbar - 32, 13, 32, 32);
         let (input_x, input_y, input_w, input_h) = if searching {
             button(
                 FIND,
@@ -692,19 +704,19 @@ impl Native {
                 search_native::FIELD_H,
             )
         } else {
-            button(FIND, right - 235, 17, 23, 24);
-            (right - 213, 13, 155, 32)
+            button(FIND, toolbar - 235, 17, 23, 24);
+            (toolbar - 213, 13, 155, 32)
         };
         // A single-line EDIT lays its text out at its top edge. Center the actual
         // font line, which also centers the system caret and IME composition.
-        SetWindowPos(
+        batch.borrow_mut().position(
             self.query,
-            null_mut(),
-            p(input_x),
-            (p(input_y) + p(input_y + input_h) - query_height) / 2,
-            p(input_w),
-            query_height + 1,
-            position_flags,
+            [
+                p(input_x),
+                (p(input_y) + p(input_y + input_h) - query_height) / 2,
+                p(input_w),
+                query_height + 1,
+            ],
         );
         show_button(SEARCH_CLEAR, searching);
         let pills_w = right - margin - 14;
@@ -732,7 +744,12 @@ impl Native {
         show_button(LYRICS_EXPAND, self.show_lyrics);
         show_button(LYRICS_ADD, self.show_lyrics);
         button(LYRICS_EXPAND, 28, 13, 34, 34);
-        button(SETTINGS, width - 108, 13, 34, 34);
+        let lyric_right = if self.lyrics_fullscreen() {
+            width
+        } else {
+            width - 108
+        };
+        button(SETTINGS, lyric_right - 108, 13, 34, 34);
         show_button(SETTINGS, self.show_lyrics);
         for id in [NETEASE, ACCOUNT] {
             show_button(id, false);
@@ -804,22 +821,20 @@ impl Native {
             list_w,
             (footer - list_top - 29).max(32),
         );
-        for (index, width) in columns(list_w).into_iter().enumerate() {
-            SendMessageW(self.list, LVM_SETCOLUMNWIDTH, index, p(width) as LPARAM);
-        }
-        button(PREVIOUS, middle - 74, footer + 9, 40, 45);
-        button(TOGGLE, middle - 22, footer + 9, 44, 45);
-        button(NEXT, middle + 34, footer + 9, 40, 45);
-        button(
-            FAVORITE_NOW,
-            (middle - 172).max(margin + 210),
-            footer + 13,
-            36,
-            38,
-        );
-        button(QUEUE, right - 288, footer + 13, 31, 38);
-        button(MODE, right - 248, footer + 13, 31, 38);
-        button(SHUFFLE, right - 208, footer + 13, 31, 38);
+        let footer_icon = |id, x, w, h| {
+            let h = p(h);
+            let y = visual_metrics::ink_origin(axis * 2, h, 0);
+            batch
+                .borrow_mut()
+                .position(self.button(id), [p(x), y, p(w), h]);
+        };
+        footer_icon(PREVIOUS, middle - 74, 40, 45);
+        footer_icon(TOGGLE, middle - 22, 44, 45);
+        footer_icon(NEXT, middle + 34, 40, 45);
+        footer_icon(FAVORITE_NOW, (middle - 172).max(margin + 210), 36, 38);
+        footer_icon(QUEUE, right - 288, 31, 38);
+        footer_icon(MODE, right - 248, 31, 38);
+        footer_icon(SHUFFLE, right - 208, 31, 38);
         let locate_size = 42;
         let locate_x = right + (width - right - locate_size) / 2;
         let locate_y = footer - 63;
@@ -835,7 +850,7 @@ impl Native {
             LOCATE_TRACK,
             !self.show_lyrics && VISUAL.with_borrow(|state| !state.provider.is_empty()),
         );
-        button(LYRICS, right - 32, footer + 13, 32, 38);
+        footer_icon(LYRICS, right - 32, 32, 38);
         place(self.seek, 0, footer - 9, width, 20);
         place(self.volume, right - 138, footer + 21, 92, 24);
         if self.show_lyrics {
@@ -853,13 +868,13 @@ impl Native {
             ] {
                 button(id, middle + offset - 20, y, 40, 38);
             }
-            button(LYRICS, width - 65, 13, 38, 34);
+            button(LYRICS, lyric_right - 65, 13, 38, 34);
             button(FAVORITE_NOW, end - 68, page.metadata_y() - 2, 32, 31);
             button(LYRICS_ADD, end - 31, page.metadata_y() - 2, 31, 31);
             place(self.seek, x + 34, page.seek_y(), page.artwork - 72, 20);
             place(self.volume, end - 133, page.metadata_y() + 3, 58, 22);
         }
-        self.layout_detail();
+        self.layout_detail(Some(&batch));
         if account {
             let card = account_card::Card::login(geometry, connected);
             if connected {
@@ -882,14 +897,9 @@ impl Native {
                 {
                     let (x, y, w, h) = right.field(index);
                     let top = (p(y) + p(y + h) - query_height) / 2;
-                    SetWindowPos(
+                    batch.borrow_mut().position(
                         entry,
-                        null_mut(),
-                        p(x + 12),
-                        top,
-                        p(x + w - 12) - p(x + 12),
-                        query_height + 1,
-                        position_flags,
+                        [p(x + 12), top, p(x + w - 12) - p(x + 12), query_height + 1],
                     );
                 }
             }
@@ -905,12 +915,21 @@ impl Native {
             show(hwnd, form && method == LoginMethod::Phone);
         }
         show_button(AUTH_LOGOUT, account && connected);
+        batch.into_inner().commit();
+        if list {
+            for (index, width) in columns(list_w).into_iter().enumerate() {
+                let width = p(width);
+                if SendMessageW(self.list, LVM_GETCOLUMNWIDTH, index, 0) != width as isize {
+                    SendMessageW(self.list, LVM_SETCOLUMNWIDTH, index, width as LPARAM);
+                }
+            }
+        }
         listen_notice::layout(self.listen_card, self.button(LISTEN_ROOM), client, dpi);
         self.repaint_layout(false);
     }
 
     pub unsafe fn repaint_layout(&self, immediate: bool) {
-        let flags = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN;
+        let flags = RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN;
         RedrawWindow(
             self.window,
             null(),
@@ -1073,10 +1092,19 @@ impl Native {
                 return None;
             }
             state.lyrics_surface = pages::lyrics_color(cover.as_ref());
+            let field_changed = cover.as_ref().is_some_and(|new| {
+                !state
+                    .gallery_glass_art
+                    .as_ref()
+                    .is_some_and(|old| Arc::ptr_eq(&old.bgra, &new.bgra))
+            });
+            if field_changed {
+                state.gallery_glass_art = cover.clone();
+            }
             state.track_cover = cover;
-            Some(state.layout.lyrics)
+            Some((state.layout.lyrics, field_changed))
         });
-        if lyrics == Some(true) {
+        if matches!(lyrics, Some((true, _))) {
             self.update_caption_theme();
             RedrawWindow(
                 self.window,
@@ -1084,15 +1112,25 @@ impl Native {
                 null_mut(),
                 RDW_INVALIDATE | RDW_ALLCHILDREN,
             );
-        } else if lyrics == Some(false) {
-            self.repaint_footer();
+        } else if let Some((false, field_changed)) = lyrics {
+            if field_changed
+                && VISUAL.with_borrow(|state| state.view.gallery() && !pages::detail_visible(state))
+            {
+                // Cover-only changes in the gallery update one cached matte.
+                // Changing which song plays in a detail page keeps its own art.
+                self.repaint_layout(false);
+            } else {
+                self.repaint_footer();
+            }
         }
     }
 
     pub unsafe fn release_covers(&self) {
+        frost_canvas::clear();
         VISUAL.with_borrow_mut(|state| {
             state.covers = HashMap::new();
             state.track_cover = None;
+            state.gallery_glass_art = None;
             Self::release_detail(state);
             Self::release_search_art(state);
             artist_cards::release(state);
@@ -1475,13 +1513,15 @@ impl Native {
             },
         );
         caption(self.button(MODE), mode.label());
-        caption(
-            self.window,
-            &track.map_or_else(
-                || "Kumori Music".into(),
-                |track| format!("{} - Kumori Music", track.name),
-            ),
+        let title = track.map_or_else(
+            || "Kumori Music".into(),
+            |track| format!("{} - Kumori Music", track.name),
         );
+        // Buffering -> playing does not change the song title. Do not re-enter
+        // native caption handling for each change of the transport state.
+        if value(self.window) != title {
+            caption(self.window, &title);
+        }
         EnableWindow(
             self.button(LYRICS_ADD),
             i32::from(track.is_some_and(|track| {
@@ -1704,15 +1744,39 @@ impl Native {
         !PALETTE.with(|colors| colors.get().0)
     }
 
-    pub unsafe fn theme(&self, appearance: Appearance, accent: Accent) {
-        let light = match appearance {
-            Appearance::Auto => system_uses_light(),
-            Appearance::Light => true,
-            Appearance::Dark => false,
+    pub(super) unsafe fn theme_image_file(&self, owner: HWND) -> Option<PathBuf> {
+        use windows_sys::Win32::UI::Controls::Dialogs::*;
+        let mut path = [0u16; 4096];
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: if owner.is_null() { self.window } else { owner },
+            lpstrFilter: windows_sys::w!("背景图片\0*.png;*.jpg;*.jpeg;*.webp\0\0"),
+            lpstrFile: path.as_mut_ptr(),
+            nMaxFile: path.len() as u32,
+            lpstrTitle: windows_sys::w!("选择本地背景图"),
+            Flags: OFN_NOCHANGEDIR
+                | OFN_PATHMUSTEXIST
+                | OFN_FILEMUSTEXIST
+                | OFN_DONTADDTORECENT
+                | OFN_NODEREFERENCELINKS,
+            ..zeroed()
         };
+        if GetOpenFileNameW(&mut dialog) == 0 {
+            return None;
+        }
+        let end = path.iter().position(|c| *c == 0)?;
+        Some(PathBuf::from(OsString::from_wide(&path[..end])))
+    }
+
+    pub unsafe fn theme(&self, preferences: &music::Preferences) {
+        let accent = preferences.accent;
+        let slot = preferences.appearance.background_slot(system_uses_light());
+        let light = !slot.dark();
         let old = PALETTE.with(|colors| colors.replace((light, accent)));
+        let changed_skin = frost_canvas::use_profile(slot, preferences.themes.get(slot));
+        frost_canvas::update_preference();
         lan_room::update_theme(self.window, !light);
-        if old != (light, accent) {
+        if old != (light, accent) || changed_skin {
             EDIT_BRUSH.with(|slot| {
                 DeleteObject(slot.replace(CreateSolidBrush(themed(CONTROL))));
             });
@@ -1734,35 +1798,34 @@ impl Native {
             self.window,
             null(),
             null_mut(),
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
         );
     }
 
     unsafe fn update_caption_theme(&self) {
         let light = PALETTE.with(|palette| palette.get().0);
         let (background, foreground) = if self.show_lyrics {
-            (
-                VISUAL.with_borrow(|state| state.lyrics_surface),
-                rgb(235, 230, 238),
-            )
+            (VISUAL.with_borrow(lyrics_base), rgb(235, 230, 238))
         } else {
             (themed(BG), themed(MUTED))
         };
-        for (attribute, value) in [
-            (
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                u32::from(!light || self.show_lyrics),
-            ),
-            (DWMWA_CAPTION_COLOR, background),
-            (DWMWA_TEXT_COLOR, foreground),
-        ] {
-            DwmSetWindowAttribute(
-                self.window,
-                attribute as u32,
-                (&value as *const u32).cast(),
-                size_of::<u32>() as u32,
-            );
-        }
+        let dark = u32::from(!light || self.show_lyrics);
+        DwmSetWindowAttribute(
+            self.window,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&dark as *const u32).cast(),
+            4,
+        );
+        titlebar::player(
+            self.window,
+            background,
+            foreground,
+            if self.show_lyrics {
+                background
+            } else {
+                themed(PANEL)
+            },
+        );
     }
 
     pub unsafe fn prompt(&self, title: &str, initial: &str) -> Option<String> {
@@ -2045,6 +2108,20 @@ unsafe extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp);
             let prompt = &*(lp as *const Prompt<'_>);
             caption(hwnd, prompt.title);
+            // Keep the original dialog-unit content size and keyboard routing.
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client);
+            titlebar::adjust(&mut client, GetDpiForWindow(hwnd));
+            titlebar::theme(hwnd, themed(BG), themed(MUTED), GetSysColor(COLOR_3DFACE));
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                client.right - client.left,
+                client.bottom - client.top,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+            );
             let edit = GetDlgItem(hwnd, 1001);
             if prompt.secret {
                 SendMessageW(edit, EM_SETPASSWORDCHAR, 0x2022, 0);
@@ -2108,6 +2185,20 @@ pub(super) unsafe fn keyboard_focus(window: HWND, visible: bool) {
     );
 }
 
+/// Leave track artwork independent. The native controls, the caption and
+/// the wallpaper all use the same stable base while a local image is shown.
+fn lyrics_base(state: &Visual) -> u32 {
+    if frost_canvas::has_wallpaper() {
+        if PALETTE.get().0 {
+            rgb(37, 42, 46)
+        } else {
+            rgb(25, 29, 35)
+        }
+    } else {
+        state.lyrics_surface
+    }
+}
+
 fn themed(color: u32) -> u32 {
     PALETTE.with(|slot| {
         let (light, accent) = slot.get();
@@ -2119,20 +2210,22 @@ fn themed(color: u32) -> u32 {
                 Accent::Forest => rgb(202, 231, 160),
             };
         }
-        if !light {
-            return color;
-        }
+        let surface = frost_canvas::player_skin(!light);
         match color {
-            BG => rgb(250, 250, 251),
-            SIDEBAR => rgb(241, 242, 244),
-            PANEL => rgb(245, 246, 248),
-            CONTROL => rgb(231, 233, 236),
-            HOVER => rgb(217, 221, 227),
-            BORDER => rgb(207, 210, 215),
-            TEXT => rgb(31, 34, 37),
-            MUTED => rgb(80, 86, 93),
-            DISABLED => rgb(121, 127, 136),
-            SELECTED => rgb(215, 235, 227),
+            BG => surface.canvas,
+            SIDEBAR => surface.list_slot,
+            PANEL => surface.footer,
+            CONTROL => surface.control,
+            HOVER => surface.hover,
+            BORDER => surface.divider,
+            TEXT if light => rgb(31, 34, 37),
+            MUTED if light && frost_canvas::has_wallpaper() => rgb(39, 41, 44),
+            MUTED if light => rgb(80, 86, 93),
+            MUTED if frost_canvas::has_wallpaper() => rgb(235, 237, 241),
+            PINK if light && frost_canvas::has_wallpaper() => rgb(92, 13, 43),
+            PINK if !light && frost_canvas::has_wallpaper() => rgb(255, 223, 238),
+            DISABLED if light => rgb(121, 127, 136),
+            SELECTED if light => rgb(215, 235, 227),
             _ => color,
         }
     })
@@ -2211,7 +2304,7 @@ unsafe fn paint_volume(slider: HWND, hdc: HDC) {
     );
     let volume = SendMessageW(slider, TBM_GETPOS, 0, 0) as i32;
     let (dpi, lyrics, surface) =
-        VISUAL.with_borrow(|state| (state.dpi, state.layout.lyrics, state.lyrics_surface));
+        VISUAL.with_borrow(|state| (state.dpi, state.layout.lyrics, lyrics_base(state)));
     let center = (client.bottom + client.top) / 2;
     let radius = (2 * dpi / 96).max(1);
     let rail = RECT {
@@ -2228,6 +2321,9 @@ unsafe fn paint_volume(slider: HWND, hdc: HDC) {
     let primary = if lyrics { rgb(218, 214, 222) } else { MUTED };
     buffer_paint(hdc, client, |hdc| {
         fill(hdc, &client, if lyrics { surface } else { PANEL });
+        if lyrics {
+            VISUAL.with_borrow(|state| frost_canvas::paint_control(hdc, state, slider, &client));
+        }
         let enabled = IsWindowEnabled(slider) != 0;
         draw_volume_rail(hdc, rail, if enabled { volume } else { 0 }, base, primary);
         if enabled && GetFocus() == slider && KEYBOARD_FOCUS.get() {
@@ -2313,7 +2409,7 @@ fn volume_paint_has_no_interior_seam_when_reversing_direction() {
                         "lower edge at {dpi} DPI, {width} width, {volume} percent"
                     );
                     for x in rail.left + radius..rail.right - radius {
-                        let expected = if x < edge { MUTED } else { BORDER };
+                        let expected = themed(if x < edge { MUTED } else { BORDER });
                         assert_eq!(
                             GetPixel(dc, x, 16),
                             themed(expected),
@@ -2833,7 +2929,7 @@ unsafe fn draw_button_contents(draw: &DRAWITEMSTRUCT, id: i32, hdc: HDC) {
         } else {
             BG
         };
-        fill(hdc, &rect, surface);
+        paint_button_surface(hdc, draw, state, surface);
         if pressed && id == TOGGLE && client_motion_enabled() {
             let inset_x = ((rect.right - rect.left) as f32 * 0.015).round() as i32;
             let inset_y = ((rect.bottom - rect.top) as f32 * 0.015).round() as i32;
@@ -2882,9 +2978,8 @@ unsafe fn draw_button_contents(draw: &DRAWITEMSTRUCT, id: i32, hdc: HDC) {
     });
 }
 
-unsafe fn draw_mark(hdc: HDC, x: i32, y: i32, size: i32, dpi: i32, mark: &str, color: u32) {
-    let px = size * dpi / 96;
-    let font = CreateFontW(
+unsafe fn mark_font(px: i32) -> HFONT {
+    CreateFontW(
         -px,
         0,
         0,
@@ -2899,7 +2994,12 @@ unsafe fn draw_mark(hdc: HDC, x: i32, y: i32, size: i32, dpi: i32, mark: &str, c
         ANTIALIASED_QUALITY as u32,
         0,
         windows_sys::w!("Segoe MDL2 Assets"),
-    );
+    )
+}
+
+unsafe fn draw_mark(hdc: HDC, x: i32, y: i32, size: i32, dpi: i32, mark: &str, color: u32) {
+    let px = size * dpi / 96;
+    let font = mark_font(px);
     let r = RECT {
         left: x * dpi / 96 - px,
         top: y * dpi / 96 - px,
@@ -2908,6 +3008,74 @@ unsafe fn draw_mark(hdc: HDC, x: i32, y: i32, size: i32, dpi: i32, mark: &str, c
     };
     text(hdc, mark, r, font, color, DT_CENTER);
     DeleteObject(font);
+}
+
+/// Segoe MDL2 icons do not fill the font's line box symmetrically. Use the
+/// actual ink rectangle and a baseline origin, rather than DT_VCENTER.
+unsafe fn draw_centered_footer_mark(
+    hdc: HDC,
+    area: RECT,
+    size: i32,
+    dpi: i32,
+    mark: &str,
+    color: u32,
+) {
+    let px = (size * dpi / 96).max(1);
+    let Some(symbol) = mark.encode_utf16().next() else {
+        return;
+    };
+    let font = mark_font(px);
+    if font.is_null() {
+        return;
+    }
+    let old = SelectObject(hdc, font);
+    let mut ink = GLYPHMETRICS::default();
+    let mut matrix = MAT2::default();
+    matrix.eM11.value = 1;
+    matrix.eM22.value = 1;
+    let result = GetGlyphOutlineW(
+        hdc,
+        u32::from(symbol),
+        GGO_METRICS,
+        &mut ink,
+        0,
+        null_mut(),
+        &matrix,
+    );
+    if result == GDI_ERROR as u32 || ink.gmBlackBoxX == 0 || ink.gmBlackBoxY == 0 {
+        SelectObject(hdc, old);
+        text(hdc, mark, area, font, color, DT_CENTER);
+    } else {
+        // Only correct the vertical optical alignment; keep the original
+        // horizontal advance so toggling play and pause does not shift it.
+        let x = visual_metrics::ink_origin(area.left + area.right, i32::from(ink.gmCellIncX), 0);
+        let y = visual_metrics::ink_origin(
+            area.top + area.bottom,
+            ink.gmBlackBoxY as i32,
+            -ink.gmptGlyphOrigin.y,
+        );
+        let alignment = SetTextAlign(hdc, TA_LEFT | TA_BASELINE);
+        let mode = SetBkMode(hdc, TRANSPARENT as i32);
+        let previous = SetTextColor(hdc, themed(color));
+        ExtTextOutW(hdc, x, y, ETO_CLIPPED, &area, &symbol, 1, null());
+        SetTextColor(hdc, previous);
+        SetBkMode(hdc, mode);
+        SetTextAlign(hdc, alignment);
+        SelectObject(hdc, old);
+    }
+    DeleteObject(font);
+}
+
+unsafe fn paint_button_surface(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, color: u32) {
+    let rect = draw.rcItem;
+    fill(hdc, &rect, color);
+    if state.layout.lyrics {
+        frost_canvas::paint_control(hdc, state, draw.hwndItem, &rect);
+    } else if color == BG {
+        let mut origin = POINT::default();
+        MapWindowPoints(draw.hwndItem, GetParent(draw.hwndItem), &mut origin, 1);
+        frost_canvas::paint(hdc, state, &rect, origin);
+    }
 }
 
 unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: i32) -> bool {
@@ -3003,7 +3171,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
         PREVIOUS | TOGGLE | NEXT | FAVORITE_NOW | QUEUE | MODE | SHUFFLE | LYRICS
     );
     let surface = if state.layout.lyrics {
-        state.lyrics_surface
+        lyrics_base(state)
     } else if footer {
         PANEL
     } else if matches!(id, FIND | SEARCH_CLEAR) {
@@ -3011,7 +3179,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
     } else {
         BG
     };
-    fill(hdc, &rect, surface);
+    paint_button_surface(hdc, draw, state, surface);
     let hovered = button_hovered(draw.hwndItem);
     if id == DETAIL_PLAY {
         let color = if PALETTE.with(|p| p.get().0) {
@@ -3052,7 +3220,7 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
             rect,
             10 * state.dpi / 96,
             if state.layout.lyrics {
-                state.lyrics_surface + rgb(16, 16, 16)
+                lyrics_base(state) + rgb(23, 23, 23)
             } else {
                 HOVER
             },
@@ -3160,7 +3328,11 @@ unsafe fn draw_main_button(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, id: 
             } else {
                 size
             };
-            draw_mark(hdc, x, y, size, state.dpi, mark, color);
+            if footer && !state.layout.lyrics {
+                draw_centered_footer_mark(hdc, rect, size, state.dpi, mark, color);
+            } else {
+                draw_mark(hdc, x, y, size, state.dpi, mark, color);
+            }
         }
     }
     button_focus(hdc, draw, state.dpi);
@@ -3176,6 +3348,9 @@ unsafe extern "system" fn button_proc(
     _: usize,
 ) -> LRESULT {
     match msg {
+        // Each owner-drawn button paints its own complete buffered base.
+        // Letting BUTTON erase first exposes the theme's white system brush.
+        WM_ERASEBKGND => return 1,
         WM_MOUSEMOVE => {
             let previous = POINTER.with(|slot| slot.replace(hwnd));
             if previous != hwnd {
@@ -3326,6 +3501,90 @@ unsafe fn invalidate_tile(window: HWND, state: &Visual, id: u64) {
                 bottom: p(bottom) + 1,
             };
             InvalidateRect(window, &region, 0);
+        }
+    }
+}
+
+pub(super) fn theme_background(slot: crate::appearance::Slot, cover: Option<Cover>) {
+    frost_canvas::set_image(slot, cover);
+}
+
+pub(super) fn theme_sheet_colors(dark: bool) -> visual_metrics::SheetSurfaces {
+    frost_canvas::sheet_skin(dark)
+}
+
+pub(super) fn frost_window_resizing(active: bool) {
+    frost_canvas::set_resizing(active);
+}
+
+#[derive(Clone, Copy)]
+struct ChildChange {
+    hwnd: HWND,
+    position: Option<[i32; 4]>,
+    visible: Option<bool>,
+}
+
+struct ChildBatch(Vec<ChildChange>);
+
+impl ChildBatch {
+    fn new() -> Self {
+        Self(Vec::with_capacity(64))
+    }
+    fn item(&mut self, hwnd: HWND) -> &mut ChildChange {
+        if let Some(index) = self.0.iter().position(|item| item.hwnd == hwnd) {
+            return &mut self.0[index];
+        }
+        self.0.push(ChildChange {
+            hwnd,
+            position: None,
+            visible: None,
+        });
+        self.0.last_mut().unwrap()
+    }
+    fn position(&mut self, hwnd: HWND, position: [i32; 4]) {
+        self.item(hwnd).position = Some(position);
+    }
+    fn show(&mut self, hwnd: HWND, shown: bool) {
+        self.item(hwnd).visible = Some(shown);
+    }
+    unsafe fn commit(self) {
+        let mut changes = Vec::with_capacity(self.0.len());
+        for change in self.0.into_iter().filter(|c| !c.hwnd.is_null()) {
+            let flags =
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS | SWP_NOSENDCHANGING;
+            let visibility = change.visible.and_then(|shown| {
+                let current = GetWindowLongW(change.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+                (current != shown).then_some(if shown {
+                    SWP_SHOWWINDOW
+                } else {
+                    SWP_HIDEWINDOW
+                })
+            });
+            if let Some([x, y, w, h]) = change.position {
+                changes.push((change.hwnd, [x, y, w, h], flags | visibility.unwrap_or(0)));
+            } else if let Some(visibility) = visibility {
+                changes.push((
+                    change.hwnd,
+                    [0; 4],
+                    flags | visibility | SWP_NOSIZE | SWP_NOMOVE,
+                ));
+            }
+        }
+        if changes.is_empty() {
+            return;
+        }
+        let mut batch = BeginDeferWindowPos(changes.len() as i32);
+        for &(hwnd, [x, y, w, h], flags) in &changes {
+            if batch.is_null() {
+                break;
+            }
+            batch = DeferWindowPos(batch, hwnd, null_mut(), x, y, w, h, flags);
+        }
+        if !batch.is_null() && EndDeferWindowPos(batch) != 0 {
+            return;
+        }
+        for (hwnd, [x, y, w, h], flags) in changes {
+            SetWindowPos(hwnd, null_mut(), x, y, w, h, flags);
         }
     }
 }
@@ -3904,8 +4163,19 @@ unsafe fn paint_view(hdc: HDC, dirty: RECT, buffered: bool, owner: Option<HWND>,
                 return;
             }
             fill(hdc, &dirty, BG);
+            frost_canvas::paint(hdc, state, &dirty, POINT::default());
             if state.view != View::Search {
-                rounded(hdc, rect(g.right - 240, 13, 201, 32), p(12), CONTROL);
+                rounded(
+                    hdc,
+                    rect(
+                        titlebar_pixels::toolbar_right(g.width, g.right) - 240,
+                        13,
+                        201,
+                        32,
+                    ),
+                    p(12),
+                    CONTROL,
+                );
             }
             if state.view == View::Search {
                 search_native::paint_search(hdc, state);
@@ -4138,10 +4408,16 @@ unsafe fn paint_view(hdc: HDC, dirty: RECT, buffered: bool, owner: Option<HWND>,
                     0,
                 );
             }
-            draw_mark(
+            let x = p(g.right - 155);
+            let radius = p(15);
+            draw_centered_footer_mark(
                 hdc,
-                g.right - 155,
-                g.footer + 33,
+                RECT {
+                    left: x - radius,
+                    right: x + radius,
+                    top: state.footer_axis - radius,
+                    bottom: state.footer_axis + radius,
+                },
                 15,
                 state.dpi,
                 "\u{e767}",
@@ -4152,12 +4428,14 @@ unsafe fn paint_view(hdc: HDC, dirty: RECT, buffered: bool, owner: Option<HWND>,
     if buffered {
         buffer_paint(hdc, dirty, |memory| {
             draw(memory);
+            titlebar::paint_inline(owner, memory, dirty);
             if let Some(hwnd) = owner {
                 cover_transition::remember_gallery(hwnd, memory, dirty);
             }
         });
     } else {
         draw(hdc);
+        titlebar::paint_inline(owner, hdc, dirty);
     }
 }
 
