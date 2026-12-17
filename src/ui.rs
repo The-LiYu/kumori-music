@@ -75,6 +75,7 @@ const QR_TIMER: usize = 2;
 const QR_POLL_MS: u32 = 2300;
 const LYRICS_FOLLOW_TIMER: usize = 4;
 const GALLERY_RETRY_TIMER: usize = 5;
+const SAVE_TIMER: usize = 11;
 const POPUP_ONLINE_FIRST: i32 = 400;
 const POPUP_DETAIL_FIRST: i32 = 430;
 // Home covers expose Daily and Radio. The Library bar already exposes
@@ -361,6 +362,27 @@ enum ArtistAlbumState {
 type PrefetchKey = (u64, u64, Mode, Option<u64>, Quality);
 type OnlineAttempt = prefetch::Attempt<music::Prepared>;
 
+const SAVE_DELAY: Duration = Duration::from_millis(400);
+
+#[derive(Default)]
+struct SaveTimer {
+    due: Option<Instant>,
+}
+
+impl SaveTimer {
+    fn touch(&mut self, now: Instant) {
+        self.due = Some(now + SAVE_DELAY);
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.due.is_some_and(|due| now >= due)
+    }
+
+    fn clear(&mut self) {
+        self.due = None;
+    }
+}
+
 struct App {
     catalog: Option<Arc<crate::authorized::Catalog>>,
     links: authorized_link::State,
@@ -417,6 +439,7 @@ struct App {
     scrub: bool,
     volume_dirty: bool,
     volume_wheel_delta: i32,
+    save_timer: SaveTimer,
     media_keys: Option<media_keys::MediaKeys>,
     listened: std::time::Duration,
     listening_since: Option<std::time::Instant>,
@@ -452,6 +475,7 @@ fn can_navigate_back(online: bool, history: bool, linked: bool, previous_feed: b
 impl App {
     unsafe fn new(window: HWND) -> Self {
         let state_file = music::data_path();
+        covers::init(state_file.with_file_name("covers"));
         let (mut library, status) = match File::open(&state_file) {
             Ok(file) => match serde_json::from_reader(std::io::BufReader::new(file)) {
                 Ok(library) => (library, String::new()),
@@ -537,6 +561,7 @@ impl App {
             scrub: false,
             volume_dirty: false,
             volume_wheel_delta: 0,
+            save_timer: SaveTimer::default(),
             media_keys: None,
             listened: std::time::Duration::ZERO,
             listening_since: None,
@@ -1102,6 +1127,26 @@ impl App {
         self.ui.status(&self.status);
     }
 
+    unsafe fn save_soon(&mut self) {
+        self.save_timer.touch(Instant::now());
+        if SetTimer(
+            self.ui.window,
+            SAVE_TIMER,
+            SAVE_DELAY.as_millis() as u32,
+            None,
+        ) == 0
+        {
+            self.save();
+        }
+    }
+
+    unsafe fn flush_save(&mut self) {
+        if !self.save_timer.due(Instant::now()) {
+            return;
+        }
+        self.save();
+    }
+
     unsafe fn save(&mut self) {
         let (queue, position_ms) = self.lan.personal.as_ref().map_or_else(
             || {
@@ -1147,8 +1192,13 @@ impl App {
         }
         if music::save(&self.state_file, &self.library).is_err() {
             self.set_status("曲库或音量设置保存失败。");
+        } else {
+            if self.save_timer.due.is_some() {
+                KillTimer(self.ui.window, SAVE_TIMER);
+                self.save_timer.clear();
+            }
+            self.volume_dirty = false;
         }
-        self.volume_dirty = false;
     }
 
     unsafe fn add(&mut self, paths: Vec<PathBuf>, auto: bool) {
@@ -1452,7 +1502,7 @@ impl App {
                 self.clear_prefetch();
                 self.queue.tracks.extend(self.online.iter().cloned());
                 self.set_status("已添加到播放队列。");
-                self.save();
+                self.save_soon();
             }
             1 => self.edit_playlist(netease::Edit::Follow(origin, true), false),
             2 => self.edit_playlist(netease::Edit::Follow(origin, false), false),
@@ -1743,7 +1793,7 @@ impl App {
         } else {
             self.set_status("已取消收藏。");
         }
-        self.save();
+        self.save_soon();
         self.refresh_detail_likes();
         self.render_search();
         self.refresh_player();
@@ -2838,7 +2888,7 @@ impl App {
                         format!("已添加 {added} 首歌曲。")
                     });
                     if added > 0 {
-                        self.save();
+                        self.save_soon();
                     }
                     if self.screen == View::Library {
                         self.render_sections();
@@ -3694,7 +3744,7 @@ impl App {
                     native::account_menu::settle_motion();
                     settings::settle_motion();
                 }
-                self.save();
+                self.save_soon();
                 return;
             }
             Setting::ResetShortcuts => {
@@ -3816,7 +3866,7 @@ impl App {
         self.ui.theme(preferences.appearance, preferences.accent);
         self.update_lyrics(true);
         self.register_shortcuts();
-        self.save();
+        self.save_soon();
     }
 
     unsafe fn settings_output(&mut self, device: Option<String>) -> bool {
@@ -3829,7 +3879,7 @@ impl App {
         }
         self.library.preferences.output_device = device;
         self.refresh_player();
-        self.save();
+        self.save_soon();
         true
     }
 
@@ -3876,7 +3926,7 @@ impl App {
         if let Some(player) = &mut self.player {
             player.set_volume(volume);
         }
-        self.save();
+        self.save_soon();
     }
 
     unsafe fn scroll_volume(&mut self, delta: i32) {
@@ -4492,6 +4542,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 }
             }
             WM_TIMER if wp == TIMER => app.tick(),
+            WM_TIMER if wp == SAVE_TIMER => app.flush_save(),
             WM_TIMER if wp == lan_playback::TIMER_ID => app.lan_tick(),
             lan_playback::MESSAGE => app.lan_actions(),
             WM_TIMER if wp == LYRICS_FOLLOW_TIMER => app.ui.follow_lyrics(),
@@ -5027,5 +5078,25 @@ mod tests {
         assert_eq!(queue.step(true, true, Mode::Loop), Some(0));
         assert_eq!(queue.step(true, true, Mode::Repeat), Some(1));
         assert_eq!(queue.step(true, true, Mode::Shuffle), Some(0));
+    }
+
+    #[test]
+    fn save_timer_holds_writes_until_the_debounce_window_ends() {
+        let mut timer = SaveTimer::default();
+        let start = Instant::now();
+        assert!(!timer.due(start));
+
+        timer.touch(start);
+        assert!(!timer.due(start + Duration::from_millis(399)));
+        assert!(timer.due(start + SAVE_DELAY));
+        assert!(timer.due(start + Duration::from_secs(5)));
+
+        let later = start + Duration::from_millis(100);
+        timer.touch(later);
+        assert!(!timer.due(start + Duration::from_millis(450)));
+        assert!(timer.due(later + SAVE_DELAY));
+
+        timer.clear();
+        assert!(!timer.due(later + SAVE_DELAY));
     }
 }

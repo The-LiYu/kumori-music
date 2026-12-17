@@ -620,11 +620,14 @@ pub fn parse_lyrics(text: &str, translated: &str, readings: &str) -> Vec<LyricLi
 
 const NETEASE: &str = "https://music.163.com";
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(22))
-        .redirects(6)
-        .build()
+fn agent() -> &'static ureq::Agent {
+    static HTTP: OnceLock<ureq::Agent> = OnceLock::new();
+    HTTP.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(22))
+            .redirects(6)
+            .build()
+    })
 }
 
 fn json(request: ureq::Request) -> Result<serde_json::Value> {
