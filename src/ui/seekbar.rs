@@ -85,7 +85,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, dirty: RECT) {
     GetClientRect(hwnd, &mut client);
     let (units, dragging, hover) = SEEK_BAR.with_borrow(|bar| (bar.units, bar.dragging, bar.hover));
     let (dpi, lyrics, surface) =
-        VISUAL.with_borrow(|state| (state.dpi, state.layout.lyrics, state.lyrics_surface));
+        VISUAL.with_borrow(|state| (state.dpi, state.layout.lyrics, lyrics_base(state)));
     let p = |n| n * dpi / 96;
     let (left, right) = rail(client, dpi);
     let center = (client.top + client.bottom) / 2;
@@ -100,6 +100,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, dirty: RECT) {
     buffer_paint(hdc, dirty, |hdc| {
         if lyrics {
             fill(hdc, &client, surface);
+            VISUAL.with_borrow(|state| frost_canvas::paint_control(hdc, state, hwnd, &dirty));
         } else {
             fill(
                 hdc,

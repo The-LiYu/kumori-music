@@ -285,7 +285,7 @@ fn anchor_surface(state: &Visual) -> u32 {
     // pixels must match the actual canvas at this position. In lyrics mode,
     // this is the same cover tint used by pages::paint_lyrics, not flat BG.
     if state.layout.lyrics {
-        state.lyrics_surface
+        lyrics_base(state)
     } else {
         BG
     }
@@ -359,14 +359,35 @@ pub(super) unsafe fn draw_anchor(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual
     } else {
         (CONTROL, MUTED)
     };
-    let backdrop = anchor_surface(state);
+    let backdrop = themed(anchor_surface(state));
+    let ink = rgb(246, 240, 237);
+    let (face, glyph) = if state.layout.lyrics && !high_contrast_enabled() {
+        // The room button is a quiet monoline control on the lyric sheet.
+        // Keep its hit area and unread badge; only hover/press gains a disk.
+        (
+            titlebar_pixels::mix(
+                backdrop,
+                ink,
+                if down {
+                    42
+                } else if hot {
+                    27
+                } else {
+                    0
+                },
+            ),
+            titlebar_pixels::mix(backdrop, ink, if down || hot { 255 } else { 223 }),
+        )
+    } else {
+        (themed(surface), themed(mark))
+    };
     let key = AnchorKey {
         width,
         height,
         palette: IconPalette {
-            backdrop: themed(backdrop),
-            face: themed(surface),
-            glyph: themed(mark),
+            backdrop,
+            face,
+            glyph,
             dot: themed(rgb(240, 66, 88)),
             focus: themed(ACCENT),
         },
@@ -620,8 +641,24 @@ unsafe fn paint_anchor_case(hdc: HDC, draw: &DRAWITEMSTRUCT, state: &Visual, exp
             assert_eq!(GetPixel(hdc, x, y), expected, "corner at {x},{y}");
         }
     }
-    assert_ne!(
-        GetPixel(hdc, (r.left + r.right) / 2, (r.top + r.bottom) / 2),
-        expected
-    );
+    let middle = (r.left + r.right) / 2;
+    let center = (r.top + r.bottom) / 2;
+    // The lyric control is intentionally monoline at rest: its center stays
+    // transparent. Detect the actual glyph ink instead of requiring the old
+    // filled button, and keep the exact background/corner assertions above.
+    let mut painted = 0;
+    let mut backdrop = 0;
+    for y in center - 15..=center + 15 {
+        for x in middle - 15..=middle + 15 {
+            let pixel = GetPixel(hdc, x, y);
+            assert_ne!(pixel, CLR_INVALID);
+            painted += usize::from(pixel != expected);
+            backdrop += usize::from(pixel == expected);
+        }
+    }
+    assert!(painted > 24, "headphone glyph missing: {painted} pixels");
+    if state.layout.lyrics {
+        assert_eq!(GetPixel(hdc, middle, center), expected);
+        assert!(backdrop > 160, "lyrics headphone should have no solid disk");
+    }
 }

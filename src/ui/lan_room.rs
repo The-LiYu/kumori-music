@@ -1,6 +1,7 @@
 //! Modeless Kumori listening room. The lobby joins by invitation; a separate form configures hosting.
 //! queue and permission state; this window only reports explicit user actions.
 use super::forward_port::{complete_same_port, external_port};
+use super::native::{theme_brand_for, titlebar, titlebar_pixels::CORNER};
 use crate::{
     covers::{self, Cover},
     lan_room::{ChatMessage, Member, ParsedInvitation, parse_invitation},
@@ -15,14 +16,14 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::{Dwm::*, Gdi::*},
+    Graphics::Gdi::*,
     System::{
         LibraryLoader::GetModuleHandleW,
         SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX},
     },
     UI::{
         Controls::*,
-        HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+        HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::*,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
@@ -129,7 +130,6 @@ const REQUEST: i32 = 230;
 const STATUS: i32 = 231;
 const ROLE: i32 = 232;
 const HINT: i32 = 233;
-const LOBBY_TITLE: i32 = 234;
 const FOOTER: i32 = 235;
 const ENDPOINT: i32 = 236;
 const CONNECTION: i32 = 237;
@@ -141,7 +141,6 @@ const SHARING_NOTE: i32 = 242;
 const HEADING: i32 = 243;
 const JOIN_GUIDE: i32 = 244;
 const JOIN_TITLE: i32 = 245;
-const APPNAME: i32 = 246;
 const LOCAL_NOTE: i32 = 247;
 const BIND_LABEL: i32 = 248;
 const GUEST_NOTE: i32 = 249;
@@ -149,15 +148,13 @@ const PORT_NOTE: i32 = 250;
 const SPLIT_NOTE: i32 = 251;
 const TUNNEL_GUIDANCE: i32 = 252;
 const OPEN_TIMER: usize = 4;
-const CORNER: i32 = 12;
-const OFFLINE_CARD: [i32; 4] = [194, 14, 646, 544];
 const ONLINE_CARD: [i32; 4] = [236, 14, 604, 524];
 const ACTION_LIMIT: usize = 32;
 const MEMBER_HEIGHT: i32 = 60;
 const MAX_CHAT: usize = 256;
 const AVATAR_READY: u32 = WM_APP + 108;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Palette {
     bg: u32,
     panel: u32,
@@ -177,27 +174,26 @@ struct Palette {
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
 }
-// Match Kumori Settings' 12px sheets, Control, rose(), pressed items,
-// default text and active-tab colours. Never borrow the system EDIT brush.
+// Use the same preset as the player and Settings, including changes within
+// the same light/dark mode. Destructive actions keep their own semantic color.
 impl Palette {
     fn new(dark: bool) -> Self {
         let tone = |night, day| if dark { night } else { day };
-        let rose = tone(rgb(255, 109, 159), rgb(155, 37, 88));
-        let active = tone(rgb(54, 45, 52), rgb(248, 225, 236));
+        let theme = theme_brand_for(dark);
         Self {
-            bg: tone(rgb(34, 34, 34), rgb(250, 250, 251)),
-            panel: tone(rgb(41, 41, 43), rgb(242, 243, 246)),
-            button: tone(rgb(50, 50, 50), rgb(231, 233, 236)),
-            hover: tone(rgb(58, 58, 58), rgb(217, 221, 227)),
-            border: tone(rgb(65, 65, 65), rgb(207, 210, 215)),
-            press: tone(rgb(68, 63, 69), rgb(225, 214, 222)),
+            bg: theme.sheet.canvas,
+            panel: theme.sheet.card,
+            button: theme.sheet.control,
+            hover: theme.player.hover,
+            border: blend(theme.sheet.card, theme.ink, 34),
+            press: theme.pressed,
             text: tone(rgb(255, 255, 255), rgb(31, 34, 37)),
-            focus: rose,
-            muted: tone(rgb(176, 176, 176), rgb(80, 86, 93)),
-            mine: active,
-            avatar: active,
-            alert: rose,
-            primary: active,
+            focus: theme.ink,
+            muted: tone(rgb(187, 189, 195), rgb(80, 86, 93)),
+            mine: theme.selected,
+            avatar: theme.selected,
+            alert: tone(rgb(255, 142, 151), rgb(167, 43, 65)),
+            primary: theme.selected,
             dark,
         }
     }
@@ -567,129 +563,141 @@ const fn v(id: i32, text: &'static str, rect: [i32; 4], kind: Kind, group: Show)
 // Input rectangles also include their padded, owner-painted surround.
 // The editable child is inset at layout time so IME, focus and Ctrl+V remain native.
 const VIEWS: &[View] = &[
-    v(LOBBY_TITLE, "一起听", [32, 24, 142, 42], Label, Offline),
-    v(APPNAME, "Kumori Music", [32, 510, 142, 34], Label, Offline),
-    v(JOIN_TITLE, "加入房间", [220, 37, 594, 41], Label, Entry),
+    // The two lobby pages share a single card. Page navigation sits beside
+    // the inline caption, leaving the 38 DIP close target unobstructed.
+    v(
+        JOIN_TITLE,
+        "一起听  ·  加入房间",
+        [40, 24, 300, 38],
+        Label,
+        Entry,
+    ),
+    v(ENTER_CREATE, "创建房间", [654, 26, 122, 34], Button, Entry),
     v(
         JOIN_GUIDE,
         "粘贴房主发来的完整邀请，直接加入。",
-        [220, 98, 594, 29],
+        [40, 76, 776, 29],
         Label,
         Entry,
     ),
     v(
         INVITE_INPUT,
         "粘贴完整邀请",
-        [220, 141, 452, 42],
+        [40, 114, 776, 42],
         Input(768),
         Entry,
     ),
-    v(JOIN, "加入房间", [684, 141, 130, 42], Button, Entry),
-    v(JOIN_NOTE, "", [220, 195, 594, 26], Label, Entry),
-    v(ENTER_CREATE, "创建房间", [220, 264, 149, 40], Button, Entry),
+    v(JOIN_NOTE, "", [40, 164, 776, 26], Label, Entry),
     v(
-        TUNNEL_GUIDANCE,
-        "使用别人搭建的隧道？向搭建者索取公网地址和端口。",
-        [220, 379, 582, 19],
+        HEADING,
+        "一起听  ·  创建房间",
+        [40, 24, 300, 38],
         Label,
-        Forwarded,
+        Creation,
     ),
     v(
         BACK_TO_JOIN,
         "‹  返回加入",
-        [16, 90, 162, 42],
+        [654, 26, 122, 34],
         Button,
         Creation,
     ),
-    v(HEADING, "创建房间", [220, 26, 594, 41], Label, Creation),
-    v(LAN, "局域网", [220, 79, 134, 37], Button, Creation),
-    v(REMOTE, "异地联机", [366, 79, 134, 37], Button, Creation),
-    v(VPN, "虚拟组网", [220, 133, 134, 34], Button, Remote),
-    v(TCP, "TCP 转发", [366, 133, 134, 34], Button, Remote),
+    v(LAN, "局域网", [40, 76, 382, 38], Button, Creation),
+    v(REMOTE, "异地联机", [434, 76, 382, 38], Button, Creation),
+    v(VPN, "虚拟组网", [40, 124, 250, 34], Button, Remote),
+    v(TCP, "TCP 转发", [302, 124, 252, 34], Button, Remote),
     v(
         SPLIT_MODE,
         "高级：共用一个入口",
-        [524, 133, 268, 34],
+        [566, 124, 250, 34],
         Button,
         Remote,
     ),
-    v(SUBTITLE, "", [220, 178, 594, 29], Label, Creation),
+    v(SUBTITLE, "", [40, 166, 776, 29], Label, Creation),
     v(
         BIND_LABEL,
         "局域网地址",
-        [220, 221, 116, 38],
+        [40, 203, 116, 38],
         Label,
         Creation,
     ),
     v(
         ADDRESS,
         "IPv4:端口",
-        [348, 221, 324, 38],
+        [168, 203, 648, 38],
         Input(55),
         Creation,
     ),
-    v(HOST, "创建房间", [684, 221, 130, 38], Button, Creation),
     v(
         ENDPOINT_LABEL,
         "对外入口",
-        [220, 273, 115, 38],
+        [40, 251, 116, 38],
         Label,
         Advertised,
     ),
     v(
         ENDPOINT,
         "转发域名或 IPv4:端口，例如 room.example.org:22001",
-        [348, 273, 466, 38],
+        [168, 251, 648, 38],
         Input(260),
         Advertised,
     ),
-    v(LOCAL_NOTE, "", [220, 281, 594, 25], Label, Direct),
-    v(BIND_NOTE, "", [220, 318, 594, 25], Label, Direct),
-    v(PORT_NOTE, "", [220, 327, 452, 22], Label, Forwarded),
+    v(LOCAL_NOTE, "", [40, 252, 776, 25], Label, Direct),
+    v(BIND_NOTE, "", [40, 280, 776, 25], Label, Direct),
+    v(PORT_NOTE, "", [40, 298, 612, 28], Label, Forwarded),
     v(
         APPLY_PORT,
         "用对外端口",
-        [684, 325, 130, 31],
+        [666, 297, 150, 31],
         Button,
         Forwarded,
     ),
-    v(SPLIT_NOTE, "", [220, 325, 452, 25], Label, Split),
+    v(SPLIT_NOTE, "", [40, 298, 612, 28], Label, Split),
     v(
         OPEN_SPLITTER,
         "打开分流器",
-        [684, 325, 130, 31],
+        [666, 297, 150, 31],
         Button,
         Split,
     ),
-    v(2, "我的昵称（选填）", [220, 424, 125, 38], Label, Offline),
+    v(
+        TUNNEL_GUIDANCE,
+        "使用别人搭建的隧道？向搭建者索取公网地址和端口。",
+        [40, 331, 776, 22],
+        Label,
+        Forwarded,
+    ),
+    v(2, "我的昵称（选填）", [40, 375, 125, 38], Label, Offline),
     v(
         NICK,
         "留空则显示访客",
-        [348, 424, 466, 38],
+        [168, 375, 648, 38],
         Input(40),
         Offline,
     ),
     v(
         3,
         "已登录时，房间会展示你的网易云 ID 和头像。",
-        [348, 469, 466, 23],
+        [168, 417, 648, 23],
         Label,
         Offline,
     ),
     v(
         SHARING_NOTE,
         "各自播放，不传音频或登录凭据。请只把邀请发给可信好友。",
-        [220, 510, 594, 27],
+        [40, 461, 612, 21],
         Label,
         Offline,
     ),
+    v(JOIN, "加入房间", [666, 463, 150, 43], Button, Entry),
+    v(HOST, "创建房间", [666, 463, 150, 43], Button, Creation),
     v(ONLINE_COUNT, "在线 0 人", [26, 21, 192, 38], Label, Online),
     v(CONNECTION, "", [26, 62, 198, 26], Label, Online),
     v(MEMBERS, "房间成员", [12, 95, 213, 438], List, Online),
-    v(ROLE, "房间聊天", [258, 20, 218, 46], Label, Online),
-    v(COPY, "复制邀请", [494, 25, 100, 36], Button, Host),
-    v(RENEW, "换邀请码", [604, 25, 100, 36], Button, Host),
-    v(LEAVE, "退出房间", [714, 25, 102, 36], Button, Online),
+    v(ROLE, "房间聊天", [258, 20, 182, 46], Label, Online),
+    v(COPY, "复制邀请", [458, 25, 100, 36], Button, Host),
+    v(RENEW, "换邀请码", [568, 25, 100, 36], Button, Host),
+    v(LEAVE, "退出房间", [678, 25, 102, 36], Button, Online),
     v(CHATS, "聊天记录", [248, 76, 580, 257], List, Online),
     v(
         MESSAGE,
@@ -752,18 +760,70 @@ fn shown(group: Show, role: Role, route: Route, page: LobbyPage) -> bool {
         Guest => role == Role::Guest,
     }
 }
-fn in_card(id: i32) -> bool {
-    !matches!(
-        id,
-        BACK_TO_JOIN
-            | APPNAME
-            | LOBBY_TITLE
-            | ONLINE_COUNT
-            | CONNECTION
-            | MEMBERS
-            | STATUS
-            | FOOTER
-    )
+// One geometry source for the HWNDs, edit surrounds, focus invalidation,
+// rules and window height. The longest route is the canonical form. Remove
+// only rows not used on this page, without moving the mode selector itself.
+#[derive(Clone, Copy, Default)]
+struct RoomLayout {
+    role: Role,
+    route: Route,
+    page: LobbyPage,
+}
+impl RoomLayout {
+    fn trim(self) -> i32 {
+        if self.page == LobbyPage::Join {
+            return 160;
+        }
+        match self.route {
+            Route::Local => 90, // no remote selector, endpoint or tunnel note
+            Route::Virtual => 46,
+            Route::Split => 22,
+            Route::Forward => 0,
+        }
+    }
+    fn height(self) -> i32 {
+        if self.role == Role::Offline {
+            536 - self.trim()
+        } else {
+            HEIGHT
+        }
+    }
+    fn card(self) -> [i32; 4] {
+        if self.role == Role::Offline {
+            [16, 14, WIDTH - 32, self.height() - 28]
+        } else {
+            ONLINE_CARD
+        }
+    }
+    fn rect(self, view: &View) -> [i32; 4] {
+        let mut r = view.rect;
+        if self.role == Role::Offline {
+            match view.id {
+                STATUS => r = [40, 482 - self.trim(), 612, 24],
+                2 | NICK | 3 | SHARING_NOTE | JOIN | HOST => r[1] -= self.trim(),
+                SUBTITLE | BIND_LABEL | ADDRESS | LOCAL_NOTE | BIND_NOTE
+                    if self.route == Route::Local =>
+                {
+                    r[1] -= 44
+                }
+                _ => {}
+            }
+        }
+        r
+    }
+    fn in_card(self, id: i32) -> bool {
+        self.role == Role::Offline
+            || !matches!(id, ONLINE_COUNT | CONNECTION | MEMBERS | STATUS | FOOTER)
+    }
+}
+impl Pane {
+    fn layout(&self) -> RoomLayout {
+        RoomLayout {
+            role: self.model.as_ref().map(|m| m.role).unwrap_or_default(),
+            route: self.route,
+            page: self.page,
+        }
+    }
 }
 
 unsafe fn find(owner: HWND) -> Option<HWND> {
@@ -795,15 +855,15 @@ fn set_text(hwnd: HWND, value: &str) {
 
 fn style_font(id: i32, p: &Pane) -> HFONT {
     match id {
-        LOBBY_TITLE | HEADING | JOIN_TITLE | ONLINE_COUNT | ROLE => p.heading,
+        HEADING | JOIN_TITLE | ONLINE_COUNT | ROLE => p.heading,
         JOIN_GUIDE => p.bold,
         HINT | FOOTER | CONNECTION | SHARING_NOTE | BIND_NOTE | PORT_NOTE | TUNNEL_GUIDANCE
-        | SPLIT_NOTE | JOIN_NOTE | LOCAL_NOTE | APPNAME | 3 => p.small,
+        | SPLIT_NOTE | JOIN_NOTE | LOCAL_NOTE | 3 => p.small,
         _ => p.font,
     }
 }
-fn layout_rect(view: &View, dpi: u32) -> [i32; 4] {
-    let [x, y, w, h] = view.rect;
+fn layout_rect(view: &View, dpi: u32, layout: RoomLayout) -> [i32; 4] {
+    let [x, y, w, h] = layout.rect(view);
     let [mut left, mut top, mut right, mut bottom] = [x, y, x + w, y + h].map(|n| px(n, dpi));
     if let Input(_) = view.kind {
         left += px(11, dpi);
@@ -816,16 +876,7 @@ fn layout_rect(view: &View, dpi: u32) -> [i32; 4] {
     [left, top, right - left, bottom - top]
 }
 unsafe fn caption_theme(hwnd: HWND, palette: Palette) {
-    let mode = i32::from(palette.dark);
-    let corner = DWMWCP_ROUND;
-    for (what, data) in [
-        (DWMWA_USE_IMMERSIVE_DARK_MODE, mode as u32),
-        (DWMWA_WINDOW_CORNER_PREFERENCE, corner as u32),
-        (DWMWA_CAPTION_COLOR, palette.bg),
-        (DWMWA_TEXT_COLOR, palette.text),
-    ] {
-        let _ = DwmSetWindowAttribute(hwnd, what as u32, (&data as *const u32).cast(), 4);
-    }
+    titlebar::sheet(hwnd, palette.bg, palette.muted, palette.panel, WIDTH);
     for id in [CHATS, MEMBERS] {
         let child = GetDlgItem(hwnd, id);
         if !child.is_null() {
@@ -845,10 +896,10 @@ pub(super) fn update_theme(owner: HWND, dark: bool) {
     let Some(hwnd) = (unsafe { find(owner) }) else {
         return;
     };
-    if read(hwnd, |p| p.palette.dark) == Some(dark) {
+    let palette = Palette::new(dark);
+    if read(hwnd, |p| p.palette) == Some(palette) {
         return;
     }
-    let palette = Palette::new(dark);
     unsafe {
         change(hwnd, |p| {
             for (brush, color) in [
@@ -961,14 +1012,15 @@ unsafe fn resize_room(hwnd: HWND, suggested: RECT, dpi: u32) {
     }
     let a = monitor.rcWork;
     let mut bounds = RECT::default();
-    AdjustWindowRectExForDpi(&mut bounds, STYLE, 0, WS_EX_CONTROLPARENT, dpi);
+    titlebar::adjust_sheet(&mut bounds, dpi);
     let fw = bounds.right - bounds.left;
     let fh = bounds.bottom - bounds.top;
     let scale = (dpi as i32)
         .min((a.right - a.left - fw) * 96 / WIDTH)
         .min((a.bottom - a.top - fh) * 96 / HEIGHT)
         .max(48) as u32;
-    let (w, h) = (px(WIDTH, scale) + fw, px(HEIGHT, scale) + fh);
+    let layout = read(hwnd, Pane::layout).unwrap_or_default();
+    let (w, h) = (px(WIDTH, scale) + fw, px(layout.height(), scale) + fh);
     let pos = (
         suggested.left.max(a.left).min((a.right - w).max(a.left)),
         suggested.top.max(a.top).min((a.bottom - h).max(a.top)),
@@ -996,7 +1048,7 @@ unsafe fn resize_room(hwnd: HWND, suggested: RECT, dpi: u32) {
     );
     for view in VIEWS {
         let child = objects[&view.id];
-        let [x, y, width, height] = layout_rect(view, scale);
+        let [x, y, width, height] = layout_rect(view, scale, layout);
         if let Some(font) = read(hwnd, |p| style_font(view.id, p)) {
             SendMessageW(child, WM_SETFONT, font as usize, 0);
         }
@@ -1074,7 +1126,7 @@ pub(super) fn open(owner: HWND, dark: bool, notify_message: u32) -> bool {
             right: 0,
             bottom: 0,
         };
-        AdjustWindowRectExForDpi(&mut frame, STYLE, 0, WS_EX_CONTROLPARENT, native_dpi);
+        titlebar::adjust_sheet(&mut frame, native_dpi);
         let fw = frame.right - frame.left;
         let fh = frame.bottom - frame.top;
         let mut parent: RECT = std::mem::zeroed();
@@ -1095,7 +1147,8 @@ pub(super) fn open(owner: HWND, dark: bool, notify_message: u32) -> bool {
             native_dpi
         };
         let wr = px(WIDTH, dpi) + fw;
-        let hr = px(HEIGHT, dpi) + fh;
+        let layout = RoomLayout::default();
+        let hr = px(layout.height(), dpi) + fh;
         let mut x = (parent.left + parent.right - wr) / 2;
         let mut y = (parent.top + parent.bottom - hr) / 2;
         if has_monitor {
@@ -1166,7 +1219,7 @@ pub(super) fn open(owner: HWND, dark: bool, notify_message: u32) -> bool {
                 List => ("KumoriLanList", WS_VSCROLL | WS_TABSTOP),
                 Button => ("BUTTON", WS_TABSTOP | BS_OWNERDRAW as u32),
             };
-            let [x, y, w, h] = layout_rect(view, dpi);
+            let [x, y, w, h] = layout_rect(view, dpi, layout);
             let label = if matches!(view.kind, Input(_)) {
                 ""
             } else {
@@ -1341,7 +1394,8 @@ unsafe extern "system" fn edit_proc(
             });
             if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS) {
                 if let Some(v) = VIEWS.iter().find(|v| v.id == edit) {
-                    let [x, y, w, h] = v.rect.map(|z| px(z, room_dpi(parent)));
+                    let layout = read(parent, Pane::layout).unwrap_or_default();
+                    let [x, y, w, h] = layout.rect(v).map(|z| px(z, room_dpi(parent)));
                     InvalidateRect(parent, &rect(x, y, w + 2, h + 2), 0);
                 }
             }
@@ -1606,18 +1660,69 @@ fn select_page(hwnd: HWND, objects: &HashMap<i32, HWND>, model: &Model, page: Lo
 
 fn apply_visibility(hwnd: HWND, objects: &HashMap<i32, HWND>, role: Role, route: Route) {
     let page = read(hwnd, |p| p.page).unwrap_or_default();
+    let layout = RoomLayout { role, route, page };
+    let dpi = room_dpi(hwnd);
+    // Keep the header anchored when switching routes. Grow downwards unless
+    // the longer form would cross the work area (including the taskbar).
+    unsafe {
+        let mut bounds = RECT::default();
+        let client_height = client(hwnd).bottom;
+        if GetWindowRect(hwnd, &mut bounds) != 0 && client_height != px(layout.height(), dpi) {
+            let height = bounds.bottom - bounds.top - client_height + px(layout.height(), dpi);
+            let mut top = bounds.top;
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            ) != 0
+            {
+                top = top
+                    .min(monitor.rcWork.bottom - height)
+                    .max(monitor.rcWork.top);
+            }
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                bounds.left,
+                top,
+                bounds.right - bounds.left,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS,
+            );
+        }
+    }
     for view in VIEWS {
         let child = objects[&view.id];
         // The action is only revealed when the current text can be completed.
         let show = view.id != APPLY_PORT && shown(view.group, role, route, page);
         unsafe {
+            if show {
+                let [x, y, w, h] = layout_rect(view, dpi, layout);
+                SetWindowPos(
+                    child,
+                    null_mut(),
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+                );
+            }
             if (GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE != 0) != show {
                 ShowWindow(child, if show { SW_SHOWNA } else { SW_HIDE });
             }
         }
     }
     unsafe {
-        InvalidateRect(hwnd, std::ptr::null(), 0);
+        RedrawWindow(
+            hwnd,
+            std::ptr::null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME,
+        );
     }
 }
 fn lobby(hwnd: HWND, objects: &HashMap<i32, HWND>, route: Route) {
@@ -2675,31 +2780,27 @@ unsafe fn paint_surface(hwnd: HWND) {
     }) {
         let s = |z| px(z, dpi);
         let logical = |[x, y, w, h]: [i32; 4]| rect(s(x), s(y), s(x + w) - s(x), s(y + h) - s(y));
+        let layout = RoomLayout { role, route, page };
         let offline = role == Role::Offline;
         buffered(target, ps.rcPaint, |dc| {
             fill(dc, ps.rcPaint, palette.bg);
-            let card = logical(if offline { OFFLINE_CARD } else { ONLINE_CARD });
+            let card = logical(layout.card());
             soft(dc, card, s(CORNER), palette.panel, palette.bg);
-            let lines: &[i32] = if !offline {
-                &[69, 391, 483]
-            } else if page == LobbyPage::Join {
-                &[240, 406, 499]
+            titlebar::paint_inline(Some(hwnd), dc, ps.rcPaint);
+            if offline {
+                for y in [361, 450] {
+                    fill(dc, logical([40, y - layout.trim(), 776, 1]), palette.border);
+                }
             } else {
-                &[406, 499]
-            };
-            for &y in lines {
-                let strip = logical(if offline {
-                    [220, y, 594, 1]
-                } else {
-                    [258, y, 558, 1]
-                });
-                fill(dc, strip, palette.border);
+                for y in [69, 391, 483] {
+                    fill(dc, logical([258, y, 558, 1]), palette.border);
+                }
             }
             for v in VIEWS {
                 if !matches!(v.kind, Input(_)) || !shown(v.group, role, route, page) {
                     continue;
                 }
-                let mut r = logical(v.rect);
+                let mut r = logical(layout.rect(v));
                 if focus == v.id {
                     soft(dc, r, s(CORNER), palette.focus, palette.panel);
                     InflateRect(&mut r, -s(1).max(1), -s(1).max(1));
@@ -2713,8 +2814,8 @@ unsafe fn paint_surface(hwnd: HWND) {
     EndPaint(hwnd, &ps);
 }
 unsafe fn paint_control(hwnd: HWND, draw: &DRAWITEMSTRUCT) {
-    let Some((p, dpi, font, route, hover)) = read(hwnd, |pane| {
-        (pane.palette, pane.dpi, pane.font, pane.route, pane.hover)
+    let Some((p, dpi, font, layout, hover)) = read(hwnd, |pane| {
+        (pane.palette, pane.dpi, pane.font, pane.layout(), pane.hover)
     }) else {
         return;
     };
@@ -2724,10 +2825,9 @@ unsafe fn paint_control(hwnd: HWND, draw: &DRAWITEMSTRUCT) {
     let pressed = draw.itemState & ODS_SELECTED != 0;
     let focus = draw.itemState & ODS_FOCUS != 0 && draw.itemState & ODS_NOFOCUSRECT == 0;
     let disabled = draw.itemState & ODS_DISABLED != 0;
-    let active = route.active(id);
-    let nav = id == BACK_TO_JOIN;
+    let active = layout.route.active(id);
     let primary = active || matches!(id, SEND | HOST | JOIN | SUBMIT | APPROVE);
-    let base = if in_card(id) { p.panel } else { p.bg };
+    let base = if layout.in_card(id) { p.panel } else { p.bg };
     let fill_color = if disabled {
         p.button
     } else if pressed {
@@ -2740,8 +2840,6 @@ unsafe fn paint_control(hwnd: HWND, draw: &DRAWITEMSTRUCT) {
         }
     } else if hover == id {
         p.hover
-    } else if nav {
-        p.bg
     } else {
         p.button
     };
@@ -2751,8 +2849,6 @@ unsafe fn paint_control(hwnd: HWND, draw: &DRAWITEMSTRUCT) {
         p.focus
     } else if id == LEAVE {
         p.alert
-    } else if nav {
-        p.muted
     } else {
         p.text
     };
@@ -2767,18 +2863,7 @@ unsafe fn paint_control(hwnd: HWND, draw: &DRAWITEMSTRUCT) {
         } else {
             soft(dc, r, s(CORNER), fill_color, base);
         }
-        let mut area = r;
-        if nav {
-            area.left += s(16);
-        }
-        text(
-            dc,
-            area,
-            &title,
-            font,
-            color,
-            if nav { DT_LEFT } else { DT_CENTER },
-        );
+        text(dc, r, &title, font, color, DT_CENTER);
     });
 }
 
@@ -2828,9 +2913,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
-            let Some((palette, bg, panel, ctrl)) =
-                read(hwnd, |p| (p.palette, p.background, p.panel, p.control))
-            else {
+            let Some((palette, bg, panel, ctrl, layout)) = read(hwnd, |p| {
+                (p.palette, p.background, p.panel, p.control, p.layout())
+            }) else {
                 return DefWindowProcW(hwnd, msg, wp, lp);
             };
             let dc = wp as HDC;
@@ -2840,7 +2925,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 dc,
                 match id {
                     HINT | FOOTER | 3 | SUBTITLE | BIND_NOTE | PORT_NOTE | TUNNEL_GUIDANCE
-                    | SPLIT_NOTE | LOCAL_NOTE | JOIN_NOTE | SHARING_NOTE | APPNAME | CONNECTION => {
+                    | SPLIT_NOTE | LOCAL_NOTE | JOIN_NOTE | SHARING_NOTE | CONNECTION => {
                         palette.muted
                     }
                     STATUS => palette.focus,
@@ -2849,7 +2934,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             );
             let (surface, color) = if input {
                 (ctrl, palette.button)
-            } else if in_card(id) {
+            } else if layout.in_card(id) {
                 (panel, palette.panel)
             } else {
                 (bg, palette.bg)
@@ -3257,6 +3342,7 @@ mod tests {
         for role in [Role::Offline, Role::Host, Role::Guest] {
             for page in [LobbyPage::Join, LobbyPage::Create] {
                 for route in [Route::Local, Route::Virtual, Route::Forward, Route::Split] {
+                    let layout = RoomLayout { role, route, page };
                     let visible: Vec<_> = VIEWS
                         .iter()
                         .filter(|v| shown(v.group, role, route, page))
@@ -3275,10 +3361,10 @@ mod tests {
                         role == Role::Offline && page == LobbyPage::Create && route.remote()
                     );
                     for (i, a) in visible.iter().enumerate() {
-                        let [x, y, w, h] = layout_rect(a, 96);
-                        assert!(x >= 0 && y >= 0 && x + w <= WIDTH && y + h <= HEIGHT);
+                        let [x, y, w, h] = layout_rect(a, 96, layout);
+                        assert!(x >= 0 && y >= 0 && x + w <= WIDTH && y + h <= layout.height());
                         for b in &visible[i + 1..] {
-                            let [u, v, a_w, b_h] = layout_rect(b, 96);
+                            let [u, v, a_w, b_h] = layout_rect(b, 96, layout);
                             assert!(
                                 x + w <= u || u + a_w <= x || y + h <= v || v + b_h <= y,
                                 "{role:?}: ids {} and {} overlap",
@@ -3309,19 +3395,15 @@ mod tests {
                     );
                     for dpi in [48, 72, 96, 120, 144, 168, 192, 240] {
                         for v in &visible {
-                            let [x, y, w, h] = layout_rect(v, dpi);
+                            let [x, y, w, h] = layout_rect(v, dpi, layout);
                             assert!(
                                 w > 0
                                     && h > 0
                                     && x + w <= px(WIDTH, dpi)
-                                    && y + h <= px(HEIGHT, dpi)
+                                    && y + h <= px(layout.height(), dpi)
                             );
-                            if in_card(v.id) {
-                                let [cx, cy, cw, ch] = if role == Role::Offline {
-                                    OFFLINE_CARD
-                                } else {
-                                    ONLINE_CARD
-                                };
+                            if layout.in_card(v.id) {
+                                let [cx, cy, cw, ch] = layout.card();
                                 assert!(
                                     x >= px(cx, dpi)
                                         && y >= px(cy, dpi)
@@ -3547,18 +3629,75 @@ mod tests {
     }
 
     #[test]
+    fn compact_lobby_keeps_native_controls_inside_their_painted_rows() {
+        for (page, route, expected) in [
+            (LobbyPage::Join, Route::Forward, 376),
+            (LobbyPage::Create, Route::Local, 446),
+            (LobbyPage::Create, Route::Virtual, 490),
+            (LobbyPage::Create, Route::Split, 514),
+            (LobbyPage::Create, Route::Forward, 536),
+        ] {
+            let layout = RoomLayout {
+                role: Role::Offline,
+                route,
+                page,
+            };
+            assert_eq!(layout.height(), expected);
+            let [cx, cy, cw, ch] = layout.card();
+            assert_eq!(WIDTH - cw, 2 * cx);
+            assert_eq!(expected - ch, 2 * cy);
+            let controls: Vec<_> = VIEWS
+                .iter()
+                .filter(|v| shown(v.group, Role::Offline, route, page))
+                .collect();
+            for dpi in 48..=288 {
+                for (i, view) in controls.iter().enumerate() {
+                    let [l, t, w, h] = layout.rect(view);
+                    let [x, y, a, b] = layout_rect(view, dpi, layout);
+                    assert!(x >= px(l, dpi) && y >= px(t, dpi));
+                    assert!(x + a <= px(l + w, dpi) && y + b <= px(t + h, dpi));
+                    if t < 62 {
+                        // The close button shares this line. Allow rounding at both edges.
+                        assert!(x + a + 1 < px(WIDTH, dpi) - px(26, dpi) - px(38, dpi));
+                    }
+                    if matches!(view.id, HOST | JOIN) {
+                        assert_eq!(expected - (t + h), 30);
+                    }
+                    for next in &controls[i + 1..] {
+                        let [u, v, w2, h2] = layout.rect(next);
+                        assert!(
+                            px(l + w, dpi) <= px(u, dpi)
+                                || px(u + w2, dpi) <= px(l, dpi)
+                                || px(t + h, dpi) <= px(v, dpi)
+                                || px(v + h2, dpi) <= px(t, dpi),
+                            "overlapping rows at {dpi} dpi: {} and {}",
+                            view.id,
+                            next.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn forward_listen_field_uses_full_width_and_action_is_below_at_any_dpi() {
+        let layout = RoomLayout {
+            role: Role::Offline,
+            route: Route::Forward,
+            page: LobbyPage::Create,
+        };
         let field = VIEWS.iter().find(|v| v.id == ADDRESS).unwrap();
         let apply = VIEWS.iter().find(|v| v.id == APPLY_PORT).unwrap();
         let note = VIEWS.iter().find(|v| v.id == PORT_NOTE).unwrap();
         for dpi in 48..=240 {
-            let [x, y, w, h] = layout_rect(field, dpi);
-            let [nx, _, nw, _] = layout_rect(note, dpi);
-            let [ax, ay, aw, ah] = layout_rect(apply, dpi);
+            let [x, y, w, h] = layout_rect(field, dpi, layout);
+            let [nx, _, nw, _] = layout_rect(note, dpi, layout);
+            let [ax, ay, aw, ah] = layout_rect(apply, dpi, layout);
             let [l, _, ww, _] = field.rect;
             assert_eq!(x + w, px(l + ww, dpi) - px(11, dpi));
             assert!(y + h < ay && nx + nw < ax && ax + aw < px(WIDTH, dpi));
-            assert!(ay + ah < px(379, dpi), "tunnel guidance safe");
+            assert!(ay + ah < px(331, dpi), "tunnel guidance safe");
         }
     }
 
@@ -3566,30 +3705,12 @@ mod tests {
     fn application_style_and_motion_are_consistent() {
         for dark in [true, false] {
             let p = Palette::new(dark);
-            assert_eq!(
-                p.bg,
-                if dark {
-                    rgb(34, 34, 34)
-                } else {
-                    rgb(250, 250, 251)
-                }
-            );
-            assert_eq!(
-                p.panel,
-                if dark {
-                    rgb(41, 41, 43)
-                } else {
-                    rgb(242, 243, 246)
-                }
-            );
-            assert_eq!(
-                p.focus,
-                if dark {
-                    rgb(255, 109, 159)
-                } else {
-                    rgb(155, 37, 88)
-                }
-            );
+            let theme = theme_brand_for(dark);
+            assert_eq!(p.bg, theme.sheet.canvas);
+            assert_eq!(p.panel, theme.sheet.card);
+            assert_eq!(p.focus, theme.ink);
+            assert_eq!(p.primary, theme.selected);
+            assert_ne!(p.focus, p.primary);
             assert_eq!(blend(p.bg, p.focus, 0), p.bg);
             assert_eq!(blend(p.bg, p.focus, 255), p.focus);
         }

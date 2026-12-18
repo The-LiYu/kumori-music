@@ -137,6 +137,17 @@ pub enum Appearance {
     Dark,
 }
 
+impl Appearance {
+    pub(crate) fn background_slot(self, system_light: bool) -> crate::appearance::Slot {
+        use crate::appearance::Slot;
+        match self {
+            Self::Auto if system_light => Slot::Light,
+            Self::Light => Slot::Light,
+            Self::Auto | Self::Dark => Slot::Dark,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Accent {
     #[default]
@@ -226,6 +237,7 @@ impl AnimationMode {
 #[serde(default)]
 pub struct Preferences {
     pub appearance: Appearance,
+    pub(crate) themes: crate::appearance::Profiles,
     pub accent: Accent,
     pub quality: Quality,
     pub translation: bool,
@@ -263,6 +275,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             appearance: Appearance::default(),
+            themes: Default::default(),
             accent: Accent::default(),
             quality: Quality::default(),
             translation: true,

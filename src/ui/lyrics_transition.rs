@@ -2,6 +2,9 @@
 //! layouts are rendered once off-screen, then composited without opacity or
 //! repositioning live controls on every tick.
 use super::*;
+#[path = "lyrics_edge.rs"]
+mod lyrics_edge;
+use lyrics_edge::Insets;
 use page_transition::{Snapshot, snapshot};
 
 use windows_sys::Win32::{
@@ -84,6 +87,7 @@ struct Sheet {
     window: HWND,
     origin: POINT,
     bounds: RECT,
+    inset: Insets,
     before: Snapshot,
     opening: bool,
     motion: Option<Motion>,
@@ -353,6 +357,57 @@ pub(in crate::ui) unsafe fn cancel(owner: HWND) {
     drop(old);
 }
 
+/// Copy the exact page as before, then extend its own edge pixels into
+/// the measured non-client bands. Never cover a bright/dark seam with a
+/// fixed color. Both directions use the same exact visible footprint
+/// without changing their original timing or content positions.
+unsafe fn padded_snapshot(owner: HWND, bounds: RECT, inset: Insets) -> Option<Snapshot> {
+    let live = snapshot(owner, bounds)?;
+    if inset == Insets::default() {
+        return Some(live);
+    }
+    let (w, h) = (live.size.cx, live.size.cy);
+    let (width, height) = inset.size(w, h);
+    if i64::from(width) * i64::from(height) > MAX_PIXELS {
+        return None;
+    }
+    let padded = page_transition::buffer(
+        owner,
+        SIZE {
+            cx: width,
+            cy: height,
+        },
+    )?;
+    let dest = padded.dc;
+    let (x, y) = (inset.left, inset.top);
+    if BitBlt(dest, x, y, w, h, live.dc, 0, 0, SRCCOPY) == 0 {
+        return None;
+    }
+    for (dx, band, sx) in [(0, inset.left, 0), (x + w, inset.right, w - 1)] {
+        if band > 0 && StretchBlt(dest, dx, y, band, h, live.dc, sx, 0, 1, h, SRCCOPY) == 0 {
+            return None;
+        }
+    }
+    for (dy, band, sy) in [(0, inset.top, y), (y + h, inset.bottom, y + h - 1)] {
+        if band > 0 && StretchBlt(dest, 0, dy, width, band, dest, 0, sy, width, 1, SRCCOPY) == 0 {
+            return None;
+        }
+    }
+    Some(padded)
+}
+
+unsafe fn match_normal_window_clip(owner: HWND, sheet: HWND) {
+    if IsZoomed(owner) != 0 {
+        return;
+    }
+    let region = CreateRectRgn(0, 0, 0, 0);
+    if !region.is_null() {
+        if GetWindowRgn(owner, region) == 0 || SetWindowRgn(sheet, region, 0) == 0 {
+            DeleteObject(region);
+        }
+    }
+}
+
 pub(in crate::ui) unsafe fn begin(owner: HWND, opening: bool) -> bool {
     page_transition::cancel(owner);
     cancel(owner);
@@ -371,9 +426,26 @@ pub(in crate::ui) unsafe fn begin(owner: HWND, opening: bool) -> bool {
     {
         return false;
     }
-    let Some(before) = snapshot(owner, bounds) else {
+    let mut origin = POINT::default();
+    if ClientToScreen(owner, &mut origin) == 0 {
+        return false;
+    }
+    let inset = titlebar::close_motion_outer_rect(owner).map_or(Insets::default(), |window| {
+        Insets::for_visible_frame(
+            [
+                origin.x,
+                origin.y,
+                origin.x + bounds.right,
+                origin.y + bounds.bottom,
+            ],
+            [window.left, window.top, window.right, window.bottom],
+        )
+    });
+    let Some(before) = padded_snapshot(owner, bounds, inset) else {
         return false;
     };
+    origin.x -= inset.left;
+    origin.y -= inset.top;
     let instance = GetModuleHandleW(null());
     if !REGISTERED.get() {
         let class = WNDCLASSW {
@@ -386,10 +458,6 @@ pub(in crate::ui) unsafe fn begin(owner: HWND, opening: bool) -> bool {
             return false;
         }
         REGISTERED.set(true);
-    }
-    let mut origin = POINT::default();
-    if ClientToScreen(owner, &mut origin) == 0 {
-        return false;
     }
     let window = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -408,11 +476,15 @@ pub(in crate::ui) unsafe fn begin(owner: HWND, opening: bool) -> bool {
     if window.is_null() {
         return false;
     }
+    if inset != Insets::default() {
+        match_normal_window_clip(owner, window);
+    }
     let sheet = Sheet {
         owner,
         window,
         origin,
         bounds,
+        inset,
         before,
         opening,
         motion: None,
@@ -445,7 +517,14 @@ pub(in crate::ui) unsafe fn finish(owner: HWND) {
     if sheet.owner != owner || GetForegroundWindow() != owner {
         return;
     }
-    let Some(after) = snapshot(owner, sheet.bounds) else {
+    let mut live = RECT::default();
+    if GetClientRect(owner, &mut live) == 0
+        || live.right != sheet.bounds.right
+        || live.bottom != sheet.bounds.bottom
+    {
+        return;
+    }
+    let Some(after) = padded_snapshot(owner, sheet.bounds, sheet.inset) else {
         return;
     };
     let Some(canvas) = Canvas::new(after.dc, after.size) else {

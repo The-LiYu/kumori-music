@@ -1,5 +1,6 @@
 //! Independent, opt-in localhost port splitting window. This process owns its
 //! own service and never edits Sakura, firewall rules or player settings.
+use super::native::titlebar;
 use crate::port_split::{Config, Service};
 use std::{
     cell::RefCell,
@@ -484,7 +485,7 @@ unsafe fn fit_window(hwnd: HWND, suggested: RECT, native_dpi: u32) {
             }
         });
     let mut edges = RECT::default();
-    AdjustWindowRectExForDpi(&mut edges, STYLE, 0, WS_EX_CONTROLPARENT, native_dpi);
+    titlebar::adjust(&mut edges, native_dpi);
     let (fw, fh) = (edges.right - edges.left, edges.bottom - edges.top);
     let mut monitor = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -1030,7 +1031,7 @@ pub(super) fn run() {
             right: px(WIDTH, dpi),
             bottom: px(HEIGHT, dpi),
         };
-        AdjustWindowRectExForDpi(&mut bounds, STYLE, 0, WS_EX_CONTROLPARENT, dpi);
+        titlebar::adjust(&mut bounds, dpi);
         let (w, h) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
         let mut work: RECT = zeroed();
         let known =
@@ -1092,6 +1093,7 @@ pub(super) fn run() {
                 tray_phase: None,
             })
         });
+        titlebar::theme(hwnd, skin.bg, skin.minor, skin.bg);
         let mode = i32::from(skin.dark);
         let _ = DwmSetWindowAttribute(
             hwnd,

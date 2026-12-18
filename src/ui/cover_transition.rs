@@ -512,7 +512,14 @@ pub(super) unsafe fn begin(
         layer.surfaces.detail.dc
     };
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
-    if !upload(&layer, before, None)
+    let presented = upload(&layer, before, None);
+    if presented && direction == Direction::Close {
+        // The overlay already contains the complete starting frame. Before
+        // switching the live page, record its actual matte without the hero;
+        // a flat BG erase would expose a solid rectangle as the hero shrinks.
+        capture(owner, &layer.surfaces.detail, bounds, false);
+    }
+    if !presented
         || !layer.clock.arm(owner, TIMER)
         || SetWindowPos(overlay, HWND_TOP, 0, 0, 0, 0, flags) == 0
     {
@@ -544,17 +551,8 @@ pub(in crate::ui) unsafe fn tick(owner: HWND) {
             capture(owner, &layer.surfaces.detail, layer.bounds, false);
         } else {
             capture(owner, &layer.surfaces.gallery, layer.bounds, true);
-            let [left, top, right, bottom] = local(layer.hero, layer.bounds).edges;
-            fill(
-                layer.surfaces.detail.dc,
-                &RECT {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                },
-                BG,
-            );
+            // The detail backing already contains the original blurred
+            // background captured without the hero in begin().
         }
         // One unscaled initialization. Subsequent frames only change the
         // expanding/shrinking panel and the actual area the cover moves in.

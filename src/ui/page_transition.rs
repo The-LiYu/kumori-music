@@ -666,7 +666,12 @@ mod tests {
             ];
             DestroyWindow(owner);
             UnregisterClassW(name, instance);
-            assert_eq!(actual, [BG, rgb(123, 12, 48), rgb(123, 12, 48), BG, BG]);
+            // GDI stores resolved COLORREFs, not a palette-role tag.
+            // Keep the pixel checks on both sides and one row below the crop.
+            let canvas = themed(BG);
+            let child = rgb(123, 12, 48);
+            assert_ne!(canvas, child);
+            assert_eq!(actual, [canvas, child, child, canvas, canvas]);
         }
     }
 }
